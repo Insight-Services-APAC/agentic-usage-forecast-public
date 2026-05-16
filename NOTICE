@@ -1,0 +1,16 @@
+AEUF — Agentic Engineering Usage & Forecast
+============================================
+
+Copyright © 2026 Insight Enterprises Australia Pty Ltd. All rights reserved.
+
+This software is proprietary to Insight Enterprises Australia Pty Ltd and is
+made available for internal use within the your organisation group only.
+
+No part of this software may be reproduced, distributed, or transmitted
+outside the organisation in any form or by any means without prior written
+permission. Re-use of the source within the organisation is encouraged subject to
+internal information-classification policies.
+
+Third-party components used by this software retain their respective
+licences. See `pyproject.toml` for the Python dependency list and the
+`package.json` files under `node_modules/` for the JavaScript dependencies.

@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>AEUF — Practices</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <style>
+    .prac-tabs {
+      display: flex; gap: 8px; flex-wrap: wrap;
+      padding: 6px; background: var(--s-overlay); border: 1px solid var(--b-light);
+      border-radius: var(--r-pill); width: max-content; max-width: 100%;
+    }
+    .prac-tabs button {
+      border: none; background: transparent;
+      padding: 9px 16px; font-size: 0.85rem; font-weight: 500;
+      color: var(--t-muted); border-radius: var(--r-pill); cursor: pointer;
+      display: inline-flex; align-items: center; gap: 8px;
+      transition: background .15s, color .15s;
+    }
+    .prac-tabs button:hover { color: var(--t-primary); }
+    .prac-tabs button .swatch { width: 10px; height: 10px; border-radius: 3px; }
+    .prac-tabs button.active {
+      background: var(--s-surface); color: var(--t-primary); font-weight: 600;
+      box-shadow: 0 1px 3px rgba(88,40,115,0.12);
+    }
+
+    .prac-hero {
+      background: var(--s-card-glass); backdrop-filter: blur(8px);
+      border: 1px solid var(--b-light); border-radius: var(--r-card);
+      padding: 28px 32px; box-shadow: var(--sh-card);
+      position: relative; overflow: hidden;
+    }
+    .prac-hero::before {
+      content: ""; position: absolute; top: 0; left: 0; right: 0; height: 4px;
+      background: var(--practice-color, var(--grad-brand));
+    }
+    .prac-hero .pname { font-size: 1.8rem; font-weight: 700; letter-spacing: -0.025em; color: var(--t-primary); }
+    .prac-hero .ptag  { font-size: 0.8rem; color: var(--t-muted); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 4px; }
+    .prac-hero .row { display: flex; gap: 36px; align-items: baseline; margin-top: 18px; flex-wrap: wrap; }
+    .prac-hero .row .stat { display: flex; flex-direction: column; gap: 2px; }
+    .prac-hero .row .stat .v { font-size: 1.4rem; font-weight: 700; color: var(--t-primary); font-variant-numeric: tabular-nums; }
+    .prac-hero .row .stat .l { font-size: 0.72rem; color: var(--t-muted); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+
+    .compare-bar { width: 100%; height: 10px; background: var(--b-light); border-radius: 5px; overflow: hidden; display: flex; }
+    .compare-bar > div { height: 100%; }
+
+    .tbl tr.user-row td { vertical-align: middle; }
+    .spark-cell { width: 90px; }
+  </style>
+</head>
+<body data-screen-label="03 Practices">
+  <header id="app-nav"></header>
+
+  <main class="page">
+    <section class="page-header">
+      <div class="titlebox">
+        <div class="crumb">Practices · BU view</div>
+        <h1>How is each Business Unit using agentic tools?</h1>
+        <div class="divider-bar"></div>
+        <p class="subtitle">
+          Business Unit - scoped roll-ups for BU owners: spend, vendor mix, model preferences, and a ranked
+          user table. Switch practice via the tabs below or the global scope dropdown.
+        </p>
+      </div>
+    </section>
+
+    <!-- Practice tabs -->
+    <section class="mb-6">
+      <div class="prac-tabs" id="prac-tabs"></div>
+    </section>
+
+    <!-- Hero card -->
+    <section class="prac-hero mb-6" id="prac-hero"></section>
+
+    <!-- Headline metrics -->
+    <section class="grid g-4 mb-6" id="metrics"></section>
+
+    <!-- 2-col: vendor donut + plan mix -->
+    <section class="grid g-2 mb-6">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Spend by vendor</h2>
+            <div class="text-xs text-muted mt-2">Practice-scoped, native cost</div>
+          </div>
+        </div>
+        <div class="grid" style="grid-template-columns: 1fr 1.1fr; align-items: center; gap: 18px;">
+          <div id="vendor-donut" style="height: 220px;"></div>
+          <div id="vendor-rows"></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Claude Code plan mix</h2>
+            <div class="text-xs text-muted mt-2">Subscription distribution</div>
+          </div>
+        </div>
+        <div class="grid" style="grid-template-columns: 1fr 1.1fr; align-items: center; gap: 18px;">
+          <div id="plan-donut" style="height: 220px;"></div>
+          <div id="plan-rows"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Daily trend area -->
+    <section class="card mb-6">
+      <div class="card-head">
+        <div>
+          <h2>Spend trend</h2>
+          <div class="text-xs text-muted mt-2">14-week rolling window, vendor-coloured</div>
+        </div>
+      </div>
+      <div id="trend" style="height: 280px;"></div>
+    </section>
+
+    <!-- Top users + top models -->
+    <section class="grid mb-6" style="grid-template-columns: 1.1fr 1fr; gap: 20px;">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Users in this practice</h2>
+            <div class="text-xs text-muted mt-2">Top 15 by spend · click to drill in</div>
+          </div>
+          <a href="users.html" class="text-xs text-magenta fw-700" style="text-decoration: underline;">Open user view →</a>
+        </div>
+        <table class="tbl" id="users-tbl"></table>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Top models</h2>
+            <div class="text-xs text-muted mt-2">Scaled to this practice's spend</div>
+          </div>
+        </div>
+        <div id="model-bar"></div>
+      </div>
+    </section>
+
+    <!-- Practice comparison -->
+    <section class="card mb-6">
+      <div class="card-head">
+        <div>
+          <h2>How does this compare?</h2>
+          <div class="text-xs text-muted mt-2">All four practices side by side · Copilot vs Claude split</div>
+        </div>
+      </div>
+      <div id="compare-list" class="flex-col gap-3"></div>
+    </section>
+  </main>
+
+  <script src="assets/data.js"></script>
+  <script src="assets/charts.js"></script>
+  <script src="assets/shell.js"></script>
+  <script>
+    AEUFShell.mount({ page: "practices" });
+    const A = window.AEUF, C = window.AEUFCharts;
+
+    let activePracticeId = (new URLSearchParams(location.search)).get("p") ||
+                           (AEUFShell.getPractice() !== "all" ? AEUFShell.getPractice() : A.PRACTICES[1].id);
+
+    function setPractice(id) {
+      activePracticeId = id;
+      AEUFShell.setPractice(id);
+      const url = new URL(location.href); url.searchParams.set("p", id); history.replaceState(null, "", url);
+      renderTabs(); render();
+    }
+
+    function renderTabs() {
+      const host = document.getElementById("prac-tabs");
+      host.innerHTML = A.PRACTICES.map(p => {
+        // Some practices may have zero spend in this period → no rollup row;
+        // surface them as "$0" so the tab still appears.
+        const rollSpend = (A.PRACTICE_ROLLUP.find(r => r.id === p.id) || {}).spend || 0;
+        return `<button data-id="${p.id}" class="${p.id === activePracticeId ? 'active' : ''}">
+          <span class="swatch" style="background:${p.color}"></span>${p.name}
+          <span class="text-muted text-xs" style="margin-left:4px;">${A.fmtUsd(rollSpend)}</span>
+        </button>`;
+      }).join("");
+      host.querySelectorAll("button").forEach(b => b.addEventListener("click", () => setPractice(b.dataset.id)));
+    }
+
+    function render() {
+      const p = A.practiceById(activePracticeId);
+      // Default to a zero-spend placeholder rollup when the practice has no
+      // events in the current period (avoids `.spend of undefined`).
+      const roll = A.PRACTICE_ROLLUP.find(r => r.id === activePracticeId)
+                || { id: activePracticeId, spend: 0, spend_copilot: 0, spend_cc: 0, users: 0 };
+      const users = A.USERS.filter(u => u.practice_id === activePracticeId);
+
+      document.documentElement.style.setProperty("--practice-color", p.color);
+
+      // Hero
+      const enterpriseTotal = A.totals.native_usd;
+      const pctOfTotal = enterpriseTotal ? (roll.spend / enterpriseTotal * 100).toFixed(1) : '0.0';
+      const avgPerUser = roll.spend / Math.max(roll.users, 1);
+      const enterpriseAvg = enterpriseTotal / A.USERS.length;
+      const dvAvg = ((avgPerUser - enterpriseAvg) / enterpriseAvg * 100);
+      document.getElementById("prac-hero").innerHTML = `
+        <div class="ptag" style="color:${p.color}">Practice · ${p.short}</div>
+        <div class="pname">${p.name}</div>
+        <div class="row">
+          <div class="stat"><div class="v">${A.fmtUsd(roll.spend)}</div><div class="l">Inference cost</div></div>
+          <div class="stat"><div class="v">${pctOfTotal}%</div><div class="l">of enterprise usage</div></div>
+          <div class="stat"><div class="v">${A.fmtInt(roll.users)}</div><div class="l">users</div></div>
+          <div class="stat"><div class="v">${A.fmtUsd(avgPerUser)}</div><div class="l">avg / user</div></div>
+          <div class="stat">
+            <div class="v" style="color:${dvAvg>=0?'var(--warning)':'var(--success)'}">${dvAvg>=0?'+':''}${dvAvg.toFixed(0)}%</div>
+            <div class="l">vs enterprise avg</div>
+          </div>
+        </div>`;
+
+      // Metrics — practices share the org-pooled bill by inference share
+      // (licence fees aren't attributable per practice).
+      const orgInf  = A.BILLING.inference_total_usd || A.totals.native_usd || 1;
+      const shareCur = (roll.spend / orgInf) * (A.BILLING.current_total_usd || 0);
+      const shareUse = (roll.spend / orgInf) * (A.BILLING.usage_total_usd   || 0);
+      document.getElementById("metrics").innerHTML = `
+        ${metric("Users",                          A.fmtInt(roll.users),  "Copilot + Claude Code", "users")}
+        ${metric("Share of current bill",          A.fmtUsd(shareCur),    `${pctOfTotal}% of org inference × $${A.fmtUsd(A.BILLING.current_total_usd||0,0).slice(1)} bill`, "dollar", "brand")}
+        ${metric("Share of usage-based bill",      A.fmtUsd(shareUse),    `from ${A.BILLING.transition_date || '2026-06-01'}`, "scale")}
+        ${metric("Inference cost (usage signal)",  A.fmtUsd(roll.spend),  `Copilot ${A.fmtUsd(roll.spend_copilot)} · Claude ${A.fmtUsd(roll.spend_cc)}`, "cc")}
+      `;
+
+      // Vendor donut
+      const vData = [
+        { vendor: "copilot",     spend: roll.spend_copilot, users: users.filter(u => u.vendors.includes("copilot")).length },
+        { vendor: "claude-code", spend: roll.spend_cc,      users: users.filter(u => u.vendors.includes("claude-code")).length },
+      ];
+      C.donut(document.getElementById("vendor-donut"), vData, { height: 220 });
+      document.getElementById("vendor-rows").innerHTML = vData.map(d => `
+        <div class="row-line">
+          <span class="name"><span class="vsw vsw-${d.vendor === 'copilot' ? 'copilot' : 'cc'}"></span>${A.VENDORS[d.vendor].label}</span>
+          <span class="meta">${A.fmtInt(d.users)} users</span>
+          <span class="val">${A.fmtUsd(d.spend)}</span>
+        </div>`).join("");
+
+      // Plan donut
+      const planMix = ["pro","max","max20","api"].map(k => ({
+        label: A.PLANS[k].label, plan: k, color: A.PLANS[k].color,
+        users: users.filter(u => u.plan_cc === k).length,
+        spend: users.filter(u => u.plan_cc === k).reduce((s,u) => s + u.spend_cc, 0),
+      })).filter(r => r.users > 0);
+      const planColors = Object.fromEntries(planMix.map(p => [p.label, p.color]));
+      if (planMix.length === 0) {
+        document.getElementById("plan-donut").innerHTML = '<div class="empty">No Claude Code users in this practice</div>';
+        document.getElementById("plan-rows").innerHTML = "";
+      } else {
+        C.donut(document.getElementById("plan-donut"),
+          planMix.map(p => ({ label: p.label, spend: p.users })),
+          { value: "spend", height: 220, colors: planColors });
+        document.getElementById("plan-rows").innerHTML = planMix.map(p => `
+          <div class="row-line">
+            <span class="name"><span class="vsw" style="background:${p.color}"></span>${p.label}</span>
+            <span class="meta">${A.fmtInt(p.users)} users</span>
+            <span class="val">${A.fmtUsd(p.spend)}</span>
+          </div>`).join("");
+      }
+
+      // Weekly trend (scaled)
+      C.weeklyTrend(document.getElementById("trend"), A.practiceWeekly(activePracticeId));
+
+      // Models (scaled by practice share)
+      const factor = roll.spend / enterpriseTotal;
+      const ms = A.MODELS.map(m => ({ ...m, spend: m.spend * factor })).filter(m => m.spend > 50);
+      C.modelBar(document.getElementById("model-bar"), ms);
+
+      // Users table
+      const top = users.slice(0, 15);
+      document.getElementById("users-tbl").innerHTML = `
+        <thead><tr><th>User</th><th>Vendors</th><th>Plan</th><th class="right">Spend</th></tr></thead>
+        <tbody>
+          ${top.map(u => {
+            const planChip = u.plan_cc ? `<span class="pill outline">${A.PLANS[u.plan_cc].label}</span>` : `<span class="text-faint text-xs">—</span>`;
+            const vBadges = u.vendors.map(v => `<span class="vsw vsw-${v==='copilot'?'copilot':'cc'}" title="${A.VENDORS[v].label}"></span>`).join("");
+            return `<tr class="user-row">
+              <td><a href="users.html?u=${u.user_key}" class="name" style="text-decoration:none;">${u.display_name}</a></td>
+              <td>${vBadges}</td>
+              <td>${planChip}</td>
+              <td class="right tnum fw-700" style="color:var(--t-primary);">${A.fmtUsd(u.spend_total)}</td>
+            </tr>`;
+          }).join("")}
+        </tbody>`;
+
+      // Comparison
+      const maxSpend = Math.max(...A.PRACTICE_ROLLUP.map(r => r.spend));
+      const compareHost = document.getElementById("compare-list");
+      compareHost.innerHTML = A.PRACTICE_ROLLUP.map(r => {
+        const cpPct = r.spend ? r.spend_copilot / r.spend * 100 : 0;
+        const ccPct = r.spend ? r.spend_cc / r.spend * 100 : 0;
+        const widthPct = r.spend / maxSpend * 100;
+        const isActive = r.id === activePracticeId;
+        return `<a href="?p=${r.id}" data-id="${r.id}" style="text-decoration:none; display:block; padding: 10px 12px; border-radius: 10px; ${isActive ? 'background: var(--harmony-sheer);' : ''}">
+          <div class="flex items-center between mb-2">
+            <div class="flex items-center gap-2">
+              <span class="vsw" style="background:${r.color}"></span>
+              <span style="color:var(--t-primary); font-weight:${isActive?700:600}; font-size: 0.92rem;">${r.name}</span>
+              ${isActive ? '<span class="pill outline text-xs">selected</span>' : ''}
+            </div>
+            <div class="tnum text-primary fw-700">${A.fmtUsd(r.spend)}</div>
+          </div>
+          <div class="compare-bar" style="width:${widthPct}%; min-width: 12px;">
+            <div style="background:var(--v-copilot); width:${cpPct}%;" title="Copilot ${cpPct.toFixed(0)}%"></div>
+            <div style="background:var(--v-cc); width:${ccPct}%;" title="Claude Code ${ccPct.toFixed(0)}%"></div>
+          </div>
+          <div class="text-xs text-muted mt-2">${A.fmtInt(r.users)} users · Copilot ${A.fmtUsd(r.spend_copilot)} · Claude ${A.fmtUsd(r.spend_cc)}</div>
+        </a>`;
+      }).join("");
+      compareHost.querySelectorAll("a").forEach(a => {
+        a.addEventListener("click", e => { e.preventDefault(); setPractice(a.dataset.id); });
+      });
+    }
+
+    function metric(label, value, sub, icon, mod) {
+      const icons = {
+        users:   `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="7" r="4"/><path d="M5 21a7 7 0 0 1 14 0"/></svg>`,
+        dollar:  `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>`,
+        copilot: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="9" cy="11" r="1.5" fill="currentColor"/><circle cx="15" cy="11" r="1.5" fill="currentColor"/></svg>`,
+        cc:      `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>`,
+      };
+      const modClass = mod === "brand" ? "brand" : "";
+      const iconStyle = mod === "brand" ? "" : icon === "copilot" ? "background: rgba(89,144,240,0.14); color: #5990f0;" : icon === "cc" ? "background: rgba(212,14,140,0.10); color: #d40e8c;" : "";
+      return `<div class="card metric ${modClass}">
+        <div class="label"><span class="ico" style="${iconStyle}">${icons[icon] || ""}</span><span>${label}</span></div>
+        <div class="value">${value}</div>
+        <div class="sub">${sub}</div>
+      </div>`;
+    }
+
+    renderTabs(); render();
+    window.addEventListener("aeuf:practice", () => {
+      const p = AEUFShell.getPractice();
+      if (p && p !== "all" && p !== activePracticeId) {
+        activePracticeId = p; renderTabs(); render();
+      }
+    });
+  </script>
+</body>
+</html>

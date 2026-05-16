@@ -1,0 +1,60 @@
+# AEUF licence + billing-model configuration
+#
+# Both GitHub Copilot AND Claude move to a usage-based billing model on
+# 2026-06-01. Before that date, all users are on subscription/seat licences.
+# This config drives both views in the dashboard:
+#   - "Current billing"      — subscription-based (valid until billing_transition_date)
+#   - "Usage-based billing"  — what the bill would be / will be under the new model
+#
+# Admin edits this YAML to reflect the org's actual licence counts and
+# negotiated rates. Auto-detected fallbacks kick in if a value is unset.
+
+billing_transition_date: "2026-06-01"
+
+vendors:
+  copilot:
+    plan_label: "GitHub Copilot Enterprise"
+    monthly_fee_per_seat_usd: 39.00
+    # Defaults — used for any month without a periods entry.
+    licence_count: 78
+    usage_model:
+      cost_per_aic_overage_usd: 0.01
+      pool_per_seat:
+        promo_through_2026_09_01: 7000
+        standard_after_2026_09_01: 3900
+      # Default override (null = use raw CSV total). Per-period overrides
+      # below take precedence.
+      consumed_aics_override: null
+    # Per-period overrides (YYYY-MM keys). Vendor billing engines apply
+    # filters (suspended seats, internal SKUs, licence transfers) that
+    # we can't always replicate from the CSV — paste the number from
+    # GitHub's official billing calculator for that month so the dashboard
+    # matches the invoice exactly. Keys not specified fall back to defaults.
+    periods:
+      "2026-04":
+        # Reference: CSV reports 780,000 AICs; GitHub's simulator shows
+        # 700,000 (≈ 17% they exclude). Override lets the usage-based
+        # bill match GitHub's $4,582 figure exactly.
+        consumed_aics_override: 700000
+    notes: >
+      Source: GitHub Copilot Enterprise billing docs (May 2026).
+      Subscription model: PRUs included per seat absorb most usage so the
+      monthly bill rarely shows overage. Usage-based model: licence fee
+      stays, AICs above the pooled allowance are billed at $0.01/AIC.
+
+  claude-code:
+    plan_label: "Claude Enterprise"
+    # PLACEHOLDER — confirm with Anthropic CSM. All Claude subs in our org
+    # transition to Claude Enterprise.
+    monthly_fee_per_seat_usd: 60.00
+    licence_count: null         # admin: set explicitly once known
+    usage_model:
+      cost_per_aic_overage_usd: 0.01    # placeholder
+      pool_per_seat:
+        promo_through_2026_09_01: 0     # no announced promo yet
+        standard_after_2026_09_01: 0    # admin: set once Anthropic publishes
+    notes: >
+      Anthropic's published rate for Claude Enterprise + usage-based pricing
+      is not fully fixed as of 2026-05-16. Defaults here are placeholders so
+      the UI renders something sensible; bring them in line with your CSM's
+      quote before relying on the forecasted numbers.

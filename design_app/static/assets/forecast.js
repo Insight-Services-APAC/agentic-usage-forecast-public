@@ -1,0 +1,126 @@
+/* AEUF — Forecast math, ported from src/aeuf/dashboard/lib/forecast.py.
+   Compute baseline + scenario across two cost views (API-equivalent and Actual paid). */
+(function () {
+  const PLAN_PRICE = { pro: 20, max: 100, max20: 200, api: null, enterprise: 39 };
+  const COPILOT_OVERAGE = 0.05;
+
+  function compound(savings) {
+    let m = 1;
+    for (const s of savings) m *= 1 - Math.max(0, Math.min(s, 1));
+    return 1 - m;
+  }
+
+  function actualPaid(cp30, cc30, planCounts, cpUsers, months, overage = COPILOT_OVERAGE) {
+    const ccTotal = Math.max(Object.values(planCounts).reduce((s, v) => s + v, 0), 1);
+    const ccSub = Object.entries(planCounts).reduce((s, [p, n]) => s + ((PLAN_PRICE[p] || 0) * n), 0);
+    const apiUsers = planCounts.api || 0;
+    const apiShare = apiUsers / ccTotal;
+    const ccApi = cc30 * apiShare * months;
+    const ccActual = ccSub * months + ccApi;
+    const cpSeat = cpUsers * (PLAN_PRICE.enterprise) * months;
+    const cpOver = cp30 * overage * months;
+    return ccActual + cpSeat + cpOver;
+  }
+
+  // selected: [{ code, savings, applies }]
+  function forecast({
+    baselineCopilot30d, baselineCc30d, ccUserCount, ccPlanCounts,
+    copilotUserCount, horizonDays, copilotShare, selected,
+  }) {
+    const months = horizonDays / 30;
+    const baselineTotal30d = baselineCopilot30d + baselineCc30d;
+    const baselineApi = baselineTotal30d * months;
+    const baselineActual = actualPaid(baselineCopilot30d, baselineCc30d, ccPlanCounts, copilotUserCount, months);
+
+    let scCp = baselineTotal30d * copilotShare;
+    let scCc = baselineTotal30d * (1 - copilotShare);
+
+    const cpOpts = selected.filter(o => o.applies === "copilot" || o.applies === "all").map(o => o.savings);
+    const ccOpts = selected.filter(o => o.applies === "claude-code" || o.applies === "all").map(o => o.savings);
+    const cpSavings = compound(cpOpts);
+    const ccSavings = compound(ccOpts);
+
+    const scCpAfter = scCp * (1 - cpSavings);
+    const scCcAfter = scCc * (1 - ccSavings);
+
+    const scenarioApi = (scCpAfter + scCcAfter) * months;
+    const scenarioActual = actualPaid(scCpAfter, scCcAfter, ccPlanCounts, copilotUserCount, months);
+
+    return {
+      horizonDays, months,
+      baselineCopilot30d, baselineCc30d,
+      scenarioCopilot30d: scCpAfter, scenarioCc30d: scCcAfter,
+      scenarioMixCopilot: scCp, scenarioMixCc: scCc, // post-mix, pre-optimisations
+      baselineApi, baselineActual,
+      scenarioApi, scenarioActual,
+      cpSavings, ccSavings,
+      copilotShare, ccPlanCounts, copilotUserCount,
+    };
+  }
+
+  // Per-optimisation breakdown — dollar saved per R-code applied independently
+  // against the post-mix Claude-Code baseline (since all R1–R6 apply to CC only).
+  function perOptImpact(scenarioMixCc, optsApplied, horizonDays) {
+    const months = horizonDays / 30;
+    // Marginal savings (additive view): each saving fraction × CC base × months.
+    // Note: actual combined savings compound, so the waterfall uses sequential.
+    const out = [];
+    let running = scenarioMixCc;
+    for (const o of optsApplied) {
+      const before = running;
+      running = running * (1 - o.savings);
+      out.push({ code: o.code, label: o.label, savings: o.savings, saved: (before - running) * months });
+    }
+    return out;
+  }
+
+  /* Bill forecast — projects the org's ACTUAL bill (subscription + usage-based
+     models) given a baseline/scenario inference cost and the BILLING config
+     emitted by the server. inferenceMonthly is in $; AICs are derived at $0.01.
+
+     Returns { current_total, usage_total, per_vendor: {...} } per scenario.
+
+     Per-user scope: bills are pooled at the org level, so we scale this user's
+     impact into the org math — the *delta* from baseline shows the bill impact
+     of their behaviour change. */
+  function billingForecast({ inferenceMonthly, months, billing, userShare = 1.0 }) {
+    const out = { current_total: 0, usage_total: 0, per_vendor: {} };
+    if (!billing || !billing.vendors) return out;
+
+    // Org-wide scaling factor: this scenario's inference vs the period the
+    // billing snapshot was computed for. We compare monthly rates.
+    const billingMonths = billing.months || 1;
+    const orgMonthlyInference = (billing.inference_total_usd || 0) / billingMonths;
+    const scaleFactor = orgMonthlyInference > 0
+      ? (inferenceMonthly * userShare) / orgMonthlyInference
+      : 0;
+
+    for (const v of Object.values(billing.vendors)) {
+      const monthlyInference = (v.inference_cost_usd / billingMonths) * scaleFactor;
+      const monthlyAICs = monthlyInference / 0.01;
+      // Pool entitlement scales with seats — when the scenario implies fewer
+      // seats (per-user view, scaleFactor << 1), so does the included pool.
+      const monthlyIncluded = (v.aics_included / billingMonths) * scaleFactor;
+      // Licence fee scales the same way: this scope's *share* of the licence
+      // cost is proportional to its share of inference. For aggregate scope
+      // scaleFactor=1.0 so this is the full org licence bill.
+      const monthlyLicence = (v.licence_fee_usd / billingMonths) * scaleFactor;
+      const monthlyOverageAICs = Math.max(0, monthlyAICs - monthlyIncluded);
+      const monthlyOverageCost = monthlyOverageAICs * 0.01;
+
+      const current = monthlyLicence * months;
+      const usage = (monthlyLicence + monthlyOverageCost) * months;
+      const inference = monthlyInference * months;
+      out.per_vendor[v.vendor] = {
+        current, usage, inference,
+        plan_label: v.plan_label, licence_count: v.licence_count,
+        overage_cost_total: monthlyOverageCost * months,
+      };
+      out.current_total += current;
+      out.usage_total   += usage;
+    }
+    return out;
+  }
+
+  window.AEUFForecast = { forecast, perOptImpact, billingForecast, PLAN_PRICE };
+})();

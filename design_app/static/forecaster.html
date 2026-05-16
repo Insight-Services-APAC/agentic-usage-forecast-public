@@ -1,0 +1,678 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>AEUF — Forecaster</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <style>
+    .fc-layout { display: grid; grid-template-columns: 1fr 360px; gap: 24px; align-items: start; }
+    @media (max-width: 1180px) { .fc-layout { grid-template-columns: 1fr; } }
+
+    .ctrl-rail {
+      position: sticky; top: calc(var(--nav-h) + 24px);
+      background: var(--s-card-glass); backdrop-filter: blur(12px);
+      border: 1px solid var(--b-light); border-radius: var(--r-card);
+      box-shadow: var(--sh-card); padding: 18px 20px;
+      max-height: calc(100vh - var(--nav-h) - 48px); overflow: auto;
+    }
+    .ctrl-rail h3 { font-size: 0.82rem; font-weight: 700; color: var(--t-primary); letter-spacing: -0.005em; }
+    .ctrl-section { padding: 16px 0; border-bottom: 1px dashed var(--b-light); }
+    .ctrl-section:first-child { padding-top: 4px; }
+    .ctrl-section:last-child { border-bottom: none; padding-bottom: 0; }
+    .ctrl-section .lbl { font-size: 0.7rem; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--t-muted); margin-bottom: 8px; }
+    .ctrl-section .hint { font-size: 0.72rem; color: var(--t-muted); margin-top: 6px; line-height: 1.5; }
+
+    .mix-display {
+      display: flex; justify-content: space-between; align-items: baseline;
+      margin-bottom: 6px;
+    }
+    .mix-display .left  { color: var(--vision); font-weight: 600; font-size: 0.92rem; }
+    .mix-display .right { color: var(--harmony); font-weight: 600; font-size: 0.92rem; }
+    .mix-bar {
+      width: 100%; height: 8px; border-radius: 4px;
+      background: var(--vision); position: relative; overflow: hidden;
+    }
+    .mix-bar .cc { position: absolute; top: 0; right: 0; bottom: 0; background: var(--harmony); }
+
+    /* R-card list */
+    .rcard {
+      border: 1px solid var(--b-light); border-radius: 12px;
+      padding: 12px 14px; margin-bottom: 10px;
+      background: var(--s-surface);
+      transition: border-color .15s, box-shadow .15s, background .15s;
+    }
+    .rcard.active { border-color: var(--harmony); background: linear-gradient(180deg, var(--harmony-sheer), var(--s-surface)); }
+    .rcard.suggested .rcode { background: var(--success-lite); color: var(--success); }
+    .rcard .top { display: flex; align-items: flex-start; gap: 10px; }
+    .rcard .rcode {
+      flex: 0 0 32px; width: 32px; height: 32px; border-radius: 8px;
+      background: var(--s-overlay); color: var(--t-muted);
+      display: inline-flex; align-items: center; justify-content: center;
+      font-weight: 700; font-size: 0.78rem;
+    }
+    .rcard.active .rcode { background: var(--harmony); color: white; }
+    .rcard .nameline { font-weight: 600; color: var(--t-primary); font-size: 0.88rem; line-height: 1.25; }
+    .rcard .desc { color: var(--t-muted); font-size: 0.74rem; margin-top: 3px; line-height: 1.45; }
+    .rcard .impact {
+      display: inline-flex; align-items: center; gap: 4px;
+      font-size: 0.78rem; font-weight: 700; color: var(--success);
+      padding: 3px 8px; border-radius: 6px; background: var(--success-lite);
+      margin-left: auto; flex-shrink: 0; font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .rcard.suggested .badge-suggested {
+      display: inline-block; font-size: 0.62rem; font-weight: 700;
+      letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--success); background: var(--success-lite);
+      padding: 2px 6px; border-radius: 4px; margin-left: 6px; vertical-align: 1px;
+    }
+    .rcard .saver { padding: 8px 0 0; display: none; }
+    .rcard.active .saver { display: block; }
+    .rcard .saver .row { display: flex; justify-content: space-between; align-items: center; font-size: 0.74rem; color: var(--t-muted); }
+    .rcard .saver .row b { color: var(--harmony); font-variant-numeric: tabular-nums; }
+
+    /* Scenario card row */
+    .scen-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 18px; }
+    @media (max-width: 760px) { .scen-row { grid-template-columns: 1fr; } }
+
+    .scen-block { background: var(--s-card-solid); border: 1px solid var(--b-light); border-radius: var(--r-card); padding: 18px 22px; }
+    .scen-block.highlight { background: linear-gradient(140deg, var(--harmony-sheer), var(--s-card-solid) 70%); border-color: var(--b-medium); }
+    .scen-block .lbl { font-size: 0.7rem; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--t-muted); }
+    .scen-block .val { font-size: 2.2rem; font-weight: 700; letter-spacing: -0.025em; color: var(--t-primary); margin-top: 6px; font-variant-numeric: tabular-nums; line-height: 1.05; }
+    .scen-block.highlight .val { background: var(--grad-brand); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
+    .scen-block .delta { display: inline-flex; align-items: center; gap: 6px; font-size: 0.8rem; font-weight: 700; padding: 4px 10px; border-radius: var(--r-pill); margin-top: 10px; }
+    .scen-block .delta.savings { background: var(--success-lite); color: var(--success); }
+    .scen-block .delta.growth  { background: var(--warning-lite); color: var(--warning); }
+    .scen-block .delta.flat    { background: var(--s-overlay); color: var(--t-muted); }
+
+    .view-card {
+      background: var(--s-card-glass); backdrop-filter: blur(8px);
+      border: 1px solid var(--b-light); border-radius: var(--r-card);
+      box-shadow: var(--sh-card); padding: 22px 24px; margin-bottom: 20px;
+    }
+    .view-card h2 { font-size: 1.1rem; }
+    .view-card .desc { font-size: 0.82rem; color: var(--t-muted); margin-top: 4px; }
+
+    .r-chip-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; }
+  </style>
+</head>
+<body data-screen-label="04 Forecaster">
+  <header id="app-nav"></header>
+
+  <main class="page">
+    <section class="page-header">
+      <div class="titlebox">
+        <div class="crumb">Forecaster · Scenario simulator</div>
+        <h1 id="title">Cost forecaster - all business units</h1>
+        <div class="divider-bar"></div>
+        <p class="subtitle" id="subtitle">
+          Project forward spend under tool-mix and optimisation scenarios. Adjust the dials on the right
+          and the scenario updates live.
+        </p>
+        <div class="r-chip-row" id="rec-chips"></div>
+      </div>
+
+      <div class="seg" id="scope-toggle" role="tablist">
+        <button class="active" data-scope="aggregate">Aggregate</button>
+        <button data-scope="user">Single user</button>
+      </div>
+    </section>
+
+    <!-- User-mode subheader -->
+    <section id="user-sub" style="display: none;" class="card mb-6" style="padding: 14px 18px;">
+      <div class="flex items-center between gap-3" style="flex-wrap: wrap;">
+        <div class="flex items-center gap-3">
+          <div id="user-avatar" class="" style="width:42px; height:42px; border-radius:12px; background: var(--grad-brand-135); color:white; display:flex; align-items:center; justify-content:center; font-weight:700;"></div>
+          <div>
+            <div id="user-name" style="font-weight:700; color: var(--t-primary);"></div>
+            <div id="user-meta" class="text-xs text-muted"></div>
+          </div>
+        </div>
+        <select class="input" id="user-select" style="max-width: 320px;"></select>
+      </div>
+    </section>
+
+    <!-- Two-column main -->
+    <section class="fc-layout">
+      <div>
+        <!-- Scenario cards -->
+        <div class="view-card">
+          <div class="card-head">
+            <div>
+              <h2 id="proj-header">Projected over 90 days</h2>
+              <div class="desc">Actual enterprise bill projection: current subscription model (until 2026-06-01) and usage-based model (after). Inference cost shown as diagnostic only.</div>
+            </div>
+          </div>
+
+          <div class="text-xs text-muted fw-700 mb-2" style="letter-spacing:0.08em; text-transform:uppercase; margin-top:6px;">Current bill (subscription)</div>
+          <div class="scen-row" id="scen-current"></div>
+
+          <div class="text-xs text-muted fw-700 mb-2 mt-3" style="letter-spacing:0.08em; text-transform:uppercase;">Usage-based bill (from <span id="transition-date">2026-06-01</span>)</div>
+          <div class="scen-row" id="scen-usage"></div>
+
+          <div class="text-xs text-muted fw-700 mb-2 mt-3" style="letter-spacing:0.08em; text-transform:uppercase;">Inference cost (diagnostic — what providers were paid)</div>
+          <div class="scen-row" id="scen-inference"></div>
+        </div>
+
+        <!-- Vendor diff -->
+        <div class="view-card">
+          <div class="card-head">
+            <div>
+              <h2>Vendor decomposition · live diff</h2>
+              <div class="desc">Translucent bars = baseline (today's mix), solid bars = scenario after mix + optimisations</div>
+            </div>
+          </div>
+          <div id="vendor-diff" style="height: 200px;"></div>
+          <table class="tbl mt-3" id="vendor-tbl"></table>
+        </div>
+
+        <!-- Savings waterfall -->
+        <div class="view-card">
+          <div class="card-head">
+            <div>
+              <h2>Savings waterfall</h2>
+              <div class="desc">How each optimisation contributes to the scenario · sequential compound order</div>
+            </div>
+          </div>
+          <div id="waterfall" style="height: 280px;"></div>
+        </div>
+
+        <!-- Projection chart -->
+        <div class="view-card">
+          <div class="card-head">
+            <div>
+              <h2>Projection</h2>
+              <div class="desc">14-week historical actuals + dashed forecast at scenario weekly rate</div>
+            </div>
+          </div>
+          <div id="projection" style="height: 300px;"></div>
+        </div>
+
+        <!-- Assumptions -->
+        <div class="diag info">
+          <div class="ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></div>
+          <div style="flex:1;">
+            <div class="head"><div class="title">Forecast assumptions</div></div>
+            <p class="verdict" id="assumptions"></p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right rail -->
+      <aside class="ctrl-rail" id="ctrl-rail">
+        <div class="ctrl-section">
+          <div class="lbl">Horizon</div>
+          <div class="seg" id="horizon-seg">
+            <button data-v="30">30 d</button>
+            <button data-v="90" class="active">90 d</button>
+            <button data-v="365">12 mo</button>
+          </div>
+        </div>
+
+        <div class="ctrl-section">
+          <div class="lbl">Tool mix · Copilot share</div>
+          <div class="mix-display">
+            <span class="left"><span class="vsw vsw-copilot"></span>Copilot <span id="mix-cp">0</span>%</span>
+            <span class="right"><span class="vsw vsw-cc"></span>Claude <span id="mix-cc">0</span>%</span>
+          </div>
+          <div class="mix-bar"><div class="cc" id="mix-bar-cc" style="width: 50%;"></div></div>
+          <input type="range" min="0" max="100" step="1" value="50" class="slider mt-3" id="mix-slider">
+          <div class="hint">Re-allocates total spend between vendors at dollar parity. Baseline = today's split.</div>
+        </div>
+
+        <div class="ctrl-section">
+          <div class="lbl">Optimisations</div>
+          <div class="hint" style="margin-bottom: 10px;" id="opt-hint">Compound multiplicatively. All R1–R6 apply to Claude Code only — Copilot's premium-request opacity blocks per-token optimisation.</div>
+          <div id="opt-list"></div>
+        </div>
+
+        <div class="ctrl-section" style="padding-top: 18px;">
+          <button class="btn btn-ghost btn-block" id="reset-btn">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+            Reset to baseline
+          </button>
+        </div>
+      </aside>
+    </section>
+  </main>
+
+  <script src="assets/data.js"></script>
+  <script src="assets/charts.js"></script>
+  <script src="assets/forecast.js"></script>
+  <script src="assets/shell.js"></script>
+  <script>
+    AEUFShell.mount({ page: "forecaster" });
+    const A = window.AEUF, C = window.AEUFCharts, F = window.AEUFForecast;
+
+    // ─── State ───
+    const HORIZON_LABEL = { 30: "30 days", 90: "90 days", 365: "12 months" };
+    const params = new URLSearchParams(location.search);
+    const initialScope = params.get("scope") === "user" ? "user" : "aggregate";
+    const initialUserKey = params.get("u") || A.USERS[0].user_key;
+
+    const state = {
+      scope: initialScope,                 // aggregate | user
+      userKey: initialUserKey,
+      horizon: 90,
+      copilotShare: 0.5,                   // recomputed from baseline below
+      opts: {},                            // code → savings fraction (when active)
+      vendorDiffMounted: false,
+    };
+
+    // ─── Build baseline based on scope ───
+    // cp30/cc30 are normalised 30-day inference rates. Compute by dividing
+    // the observed spend by the data window's length in months (from BILLING).
+    const dataMonths = (A.BILLING && A.BILLING.months) ? A.BILLING.months : 1.0;
+    function baseline() {
+      if (state.scope === "user") {
+        const u = A.userById(state.userKey);
+        const cp30 = u.spend_copilot / dataMonths;
+        const cc30 = u.spend_cc / dataMonths;
+        const plans = u.plan_cc ? { [u.plan_cc]: 1 } : {};
+        const cpUsers = u.vendors.includes("copilot") ? 1 : 0;
+        const ccUsers = u.vendors.includes("claude-code") ? 1 : 0;
+        return { cp30, cc30, plans, cpUsers, ccUsers, total30: cp30 + cc30, user: u };
+      } else {
+        const pid = AEUFShell.getPractice();
+        const us = pid === "all" ? A.USERS : A.USERS.filter(u => u.practice_id === pid);
+        const factor = us.length / Math.max(A.USERS.length, 1);
+        const cp30 = (A.totals.spend_copilot * factor) / dataMonths;
+        const cc30 = (A.totals.spend_cc      * factor) / dataMonths;
+        const plans = {};
+        us.forEach(u => { if (u.plan_cc) plans[u.plan_cc] = (plans[u.plan_cc] || 0) + 1; });
+        const cpUsers = us.filter(u => u.vendors.includes("copilot")).length;
+        const ccUsers = us.filter(u => u.vendors.includes("claude-code")).length;
+        return { cp30, cc30, plans, cpUsers, ccUsers, total30: cp30 + cc30, users: us };
+      }
+    }
+
+    function selected() {
+      return A.OPTIMISATIONS.filter(o => state.opts[o.code] != null)
+        .map(o => ({ code: o.code, label: o.label, savings: state.opts[o.code], applies: o.applies }));
+    }
+
+    function compute() {
+      const b = baseline();
+      const fc = F.forecast({
+        baselineCopilot30d: b.cp30, baselineCc30d: b.cc30,
+        ccUserCount: b.ccUsers, ccPlanCounts: b.plans,
+        copilotUserCount: b.cpUsers, horizonDays: state.horizon,
+        copilotShare: state.copilotShare, selected: selected(),
+      });
+      return { b, fc };
+    }
+
+    // ─── Render ───
+    function render(initial = false) {
+      const { b, fc } = compute();
+
+      // Title + subtitle
+      if (state.scope === "user") {
+        const u = b.user;
+        // Practice may be unassigned (e.g. auto-created Copilot users before
+        // an admin maps them); render a neutral pill instead of throwing.
+        const pr = A.practiceById(u.practice_id) || { pillClass: "pill-slate", short: "—", name: "Unassigned", color: "#94A3B8" };
+        document.getElementById("title").textContent = `User forecast — ${u.display_name}`;
+        document.getElementById("subtitle").innerHTML = `Per-user projection. Optimisations preselected from this user's diagnostic — toggle anything on or off in the right rail.`;
+        document.getElementById("user-sub").style.display = "";
+        const initials = u.display_name.split(" ").map(s => s[0]).slice(0,2).join("").toUpperCase();
+        document.getElementById("user-avatar").textContent = initials;
+        document.getElementById("user-name").innerHTML = `${u.display_name} <span class="pill ${pr.pillClass}" style="margin-left:8px;">${pr.short}</span>`;
+        const planLabel = (u.plan_cc && A.PLANS[u.plan_cc]) ? A.PLANS[u.plan_cc].label : '—';
+        document.getElementById("user-meta").innerHTML = `30-day baseline · Copilot ${A.fmtUsd(b.cp30)} · Claude ${A.fmtUsd(b.cc30)} · Plan ${planLabel}`;
+        // recommended chips
+        const recs = [...A.recommendedCodes(u)].sort();
+        document.getElementById("rec-chips").innerHTML = recs.length
+          ? `<span class="text-xs text-muted">Suggested: </span>` + recs.map(c => `<span class="pill success">${c}</span>`).join("")
+          : "";
+      } else {
+        const pid = AEUFShell.getPractice();
+        const label = pid === "all" ? "all business units" : A.practiceById(pid).name;
+        document.getElementById("title").textContent = `Cost forecaster - ${label}`;
+        document.getElementById("subtitle").innerHTML = `Project forward spend under tool-mix and optimisation scenarios. Adjust the dials on the right.`;
+        document.getElementById("user-sub").style.display = "none";
+        document.getElementById("rec-chips").innerHTML = "";
+      }
+
+      document.getElementById("proj-header").textContent = `Projected over ${HORIZON_LABEL[state.horizon]}`;
+
+      // Mix display
+      const cpPct = Math.round(state.copilotShare * 100);
+      document.getElementById("mix-cp").textContent = cpPct;
+      document.getElementById("mix-cc").textContent = 100 - cpPct;
+      document.getElementById("mix-bar-cc").style.width = (100 - cpPct) + "%";
+      document.getElementById("mix-slider").value = cpPct;
+      document.getElementById("mix-slider").style.setProperty("--p", cpPct + "%");
+
+      // Scenario cards — current vs usage-based bill (the headline numbers),
+      // plus inference cost as a diagnostic third row. Bills are computed off
+      // the org-pooled billing model, scaled by this scope's inference share.
+      function deltaPayload(d, base) {
+        const pct = base ? d / base * 100 : 0;
+        if (Math.abs(pct) < 0.1) return `<span class="delta flat">≈ baseline</span>`;
+        const cls = d < 0 ? "savings" : "growth";
+        const sign = d < 0 ? "−" : "+";
+        return `<span class="delta ${cls}">${sign} ${A.fmtUsd(Math.abs(d))} · ${sign}${Math.abs(pct).toFixed(1)}%</span>`;
+      }
+      document.getElementById("transition-date").textContent = (A.BILLING && A.BILLING.transition_date) || "2026-06-01";
+
+      // For user scope, project this user's share scaled to the org level so
+      // the bill delta is meaningful. For aggregate, share = 1.
+      const userShare = state.scope === "user" ? 1.0 : 1.0;
+      const baselineBill = F.billingForecast({
+        inferenceMonthly: (b.cp30 + b.cc30),
+        months: fc.months, billing: A.BILLING, userShare,
+      });
+      const scenarioBill = F.billingForecast({
+        inferenceMonthly: (fc.scenarioCopilot30d + fc.scenarioCc30d),
+        months: fc.months, billing: A.BILLING, userShare,
+      });
+
+      const dCurrent   = scenarioBill.current_total - baselineBill.current_total;
+      const dUsage     = scenarioBill.usage_total   - baselineBill.usage_total;
+      const dInference = fc.scenarioApi - fc.baselineApi;
+
+      function renderScenRow(elId, base, scen, delta) {
+        document.getElementById(elId).innerHTML = `
+          <div class="scen-block">
+            <div class="lbl">Baseline · today's mix</div>
+            <div class="val">${A.fmtUsd(base)}</div>
+          </div>
+          <div class="scen-block highlight">
+            <div class="lbl">Scenario</div>
+            <div class="val">${A.fmtUsd(scen)}</div>
+            ${deltaPayload(delta, base)}
+          </div>`;
+      }
+      renderScenRow("scen-current",   baselineBill.current_total,  scenarioBill.current_total,  dCurrent);
+      renderScenRow("scen-usage",     baselineBill.usage_total,    scenarioBill.usage_total,    dUsage);
+      renderScenRow("scen-inference", fc.baselineApi,              fc.scenarioApi,              dInference);
+
+      // Vendor diff
+      const diffHost = document.getElementById("vendor-diff");
+      if (!state.vendorDiffMounted) {
+        C.vendorDiff(diffHost, b.cp30 * fc.months, b.cc30 * fc.months,
+          fc.scenarioCopilot30d * fc.months, fc.scenarioCc30d * fc.months);
+        state.vendorDiffMounted = true;
+      } else {
+        C.vendorDiffUpdate(diffHost, fc.scenarioCopilot30d * fc.months, fc.scenarioCc30d * fc.months);
+      }
+
+      // Vendor decomposition table
+      document.getElementById("vendor-tbl").innerHTML = `
+        <thead><tr>
+          <th>Vendor</th><th class="right">Baseline (${state.horizon}d)</th><th class="right">Scenario (${state.horizon}d)</th>
+          <th class="right">Δ</th><th class="right">Opt. factor remaining</th><th class="right">Users</th>
+        </tr></thead>
+        <tbody>
+          <tr>
+            <td><span class="vsw vsw-copilot"></span><b style="color:var(--t-primary);">Copilot</b></td>
+            <td class="right">${A.fmtUsd(b.cp30 * fc.months)}</td>
+            <td class="right">${A.fmtUsd(fc.scenarioCopilot30d * fc.months)}</td>
+            <td class="right text-${fc.scenarioCopilot30d < b.cp30 ? 'success' : fc.scenarioCopilot30d > b.cp30 ? 'warning' : 'muted'}">${fc.scenarioCopilot30d === b.cp30 ? '≈' : (fc.scenarioCopilot30d < b.cp30 ? '−' : '+') + A.fmtUsd(Math.abs((fc.scenarioCopilot30d - b.cp30) * fc.months))}</td>
+            <td class="right">${((1 - fc.cpSavings) * 100).toFixed(1)}%</td>
+            <td class="right">${b.cpUsers}</td>
+          </tr>
+          <tr>
+            <td><span class="vsw vsw-cc"></span><b style="color:var(--t-primary);">Claude Code</b></td>
+            <td class="right">${A.fmtUsd(b.cc30 * fc.months)}</td>
+            <td class="right">${A.fmtUsd(fc.scenarioCc30d * fc.months)}</td>
+            <td class="right text-${fc.scenarioCc30d < b.cc30 ? 'success' : fc.scenarioCc30d > b.cc30 ? 'warning' : 'muted'}">${fc.scenarioCc30d === b.cc30 ? '≈' : (fc.scenarioCc30d < b.cc30 ? '−' : '+') + A.fmtUsd(Math.abs((fc.scenarioCc30d - b.cc30) * fc.months))}</td>
+            <td class="right">${((1 - fc.ccSavings) * 100).toFixed(1)}%</td>
+            <td class="right">${b.ccUsers}</td>
+          </tr>
+        </tbody>`;
+
+      // Waterfall — start from API-equivalent baseline, apply mix, then each optimisation
+      const baseApi = fc.baselineApi;
+      const postMixApi = (fc.scenarioMixCopilot + fc.scenarioMixCc) * fc.months;
+      const segments = [];
+      const mixDelta = baseApi - postMixApi;
+      if (Math.abs(mixDelta) > 1) {
+        segments.push({ code: "Mix shift", label: "Mix shift", saved: mixDelta }); // saved can be negative; waterfall handles sign
+      }
+      const optsApplied = selected();
+      const optSegs = F.perOptImpact(fc.scenarioMixCc, optsApplied, state.horizon);
+      // expand into segments — Mix line above already covers post-mix CC base
+      let runningTotal = postMixApi;
+      for (const seg of optSegs) {
+        segments.push({ code: seg.code, label: seg.code, saved: seg.saved });
+        runningTotal -= seg.saved;
+      }
+      const finalAmt = fc.scenarioApi;
+      // Build waterfall data: handle negative savings (mix shift growth) as red increments
+      const wfLabels = ["Baseline"]; const wfValues = [baseApi]; const wfMeasure = ["absolute"];
+      for (const s of segments) {
+        wfLabels.push(s.code);
+        wfValues.push(-s.saved); // saved positive = drop (negative bar)
+        wfMeasure.push("relative");
+      }
+      wfLabels.push("Scenario"); wfValues.push(finalAmt); wfMeasure.push("total");
+
+      Plotly.react(document.getElementById("waterfall"), [{
+        type: "waterfall", orientation: "v",
+        measure: wfMeasure, x: wfLabels, y: wfValues,
+        text: wfValues.map((v, i) =>
+          i === 0 || i === wfValues.length - 1
+            ? A.fmtUsd(v)
+            : (v < 0 ? "−" : "+") + A.fmtUsd(Math.abs(v))),
+        textposition: "outside",
+        textfont: { color: C.V().muted, size: 11, family: "Inter" },
+        connector: { line: { color: C.V().grid, width: 1, dash: "dot" } },
+        increasing: { marker: { color: C.V().warning } },
+        decreasing: { marker: { color: C.V().success } },
+        totals:     { marker: { color: C.V().heart } },
+        hovertemplate: "<b>%{x}</b><br>$%{y:,.0f}<extra></extra>",
+      }], {
+        paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
+        font: { family: "Inter, sans-serif", size: 12, color: C.V().text },
+        margin: { t: 28, b: 36, l: 60, r: 16 }, height: 280,
+        xaxis: { showgrid: false, color: C.V().text, tickfont: { size: 11 } },
+        yaxis: { showgrid: true, gridcolor: C.V().grid, tickprefix: "$", tickformat: ",.0f", color: C.V().muted },
+        showlegend: false,
+      }, { displayModeBar: false });
+
+      // Projection chart
+      const pid = AEUFShell.getPractice();
+      let history;
+      if (state.scope === "user") {
+        // Use a synthesised history for the user — scale enterprise weeks down
+        const u = b.user;
+        const scaleCp = u.spend_copilot / Math.max(A.totals.spend_copilot, 1);
+        const scaleCc = u.spend_cc / Math.max(A.totals.spend_cc, 1);
+        history = A.WEEKS.map(w => ({
+          week: w.week,
+          copilot: Math.round(w.copilot * scaleCp),
+          "claude-code": Math.round(w["claude-code"] * scaleCc),
+        }));
+      } else if (pid && pid !== "all") {
+        history = A.practiceWeekly(pid);
+      } else {
+        history = A.WEEKS;
+      }
+      const scenarioWeekly = (fc.scenarioCopilot30d + fc.scenarioCc30d) * 7 / 30;
+      C.projection(document.getElementById("projection"), history, scenarioWeekly, state.horizon);
+
+      // Assumptions
+      const billingV = A.BILLING.vendors || {};
+      const cpV = billingV.copilot;
+      const ccV = billingV["claude-code"];
+      document.getElementById("assumptions").innerHTML = `
+        <b>Run-rate basis</b>: 30 days of observed data scaled to ${state.horizon} day${state.horizon !== 1 ? 's' : ''} (${(state.horizon/30).toFixed(1)} months).
+        <b>Tool-mix slider</b> re-allocates the combined total at dollar parity — same work, different tool.
+        <b>Optimisations compound multiplicatively</b>: combined savings = 1 − Π(1 − sᵢ). R1–R6 apply to Claude Code only; Copilot's premium-request rate hides per-token economics.
+        <b>Current bill</b>: subscription model. ${cpV ? `${cpV.plan_label}: ${cpV.licence_count} seats × $${F.PLAN_PRICE.enterprise}/mo.` : ''} ${ccV ? `${ccV.plan_label}: ${ccV.licence_count} seats × subscription fee.` : ''} Valid until 2026-06-01.
+        <b>Usage-based bill</b>: licence fees + max(0, projected AICs − pooled allowance) × $0.01. Promo pool through 2026-09-01, then standard pool.
+        <b>Not yet modelled</b>: Anthropic 200k context tier, Claude Enterprise official rates (placeholder), time-varying usage.`;
+
+      // R-card values
+      renderOpts(b, fc);
+    }
+
+    function renderOpts(b, fc) {
+      const host = document.getElementById("opt-list");
+      const recs = state.scope === "user" ? A.recommendedCodes(b.user) : new Set();
+      const months = state.horizon / 30;
+      host.innerHTML = A.OPTIMISATIONS.map(o => {
+        const active = state.opts[o.code] != null;
+        const sav = active ? state.opts[o.code] : o.default;
+        // Independent dollar impact: apply this opt alone to Claude-Code post-mix base
+        const ccBase = fc.scenarioMixCc * months;
+        const impact = ccBase * sav;
+        const isRec = recs.has(o.code);
+        return `<div class="rcard ${active ? 'active' : ''} ${isRec ? 'suggested' : ''}" data-code="${o.code}">
+          <div class="top">
+            <div class="rcode">${o.code}</div>
+            <div style="flex:1;">
+              <div class="nameline">${o.label}${isRec ? '<span class="badge-suggested">suggested</span>' : ''}</div>
+              <div class="desc">${o.short}</div>
+            </div>
+            <div class="impact" title="If this alone were applied">−${A.fmtUsd(impact)}</div>
+          </div>
+          <div class="saver">
+            <div class="row">
+              <span>Savings: <b>${(sav*100).toFixed(0)}%</b></span>
+              <span class="text-xs text-faint">${o.detail}</span>
+            </div>
+            <input type="range" class="slider mt-2" min="0" max="80" step="1" value="${Math.round(sav*100)}" data-slide="${o.code}">
+          </div>
+        </div>`;
+      }).join("");
+      host.querySelectorAll(".rcard").forEach(card => {
+        // Top toggles activation
+        card.querySelector(".top").addEventListener("click", () => {
+          const code = card.dataset.code;
+          if (state.opts[code] != null) {
+            delete state.opts[code];
+          } else {
+            const o = A.OPTIMISATIONS.find(x => x.code === code);
+            state.opts[code] = o.default;
+          }
+          render();
+        });
+        const sl = card.querySelector('input[type="range"]');
+        if (sl) {
+          sl.addEventListener("click", e => e.stopPropagation());
+          sl.addEventListener("input", e => {
+            e.stopPropagation();
+            const code = card.dataset.code;
+            state.opts[code] = parseInt(sl.value, 10) / 100;
+            sl.style.setProperty("--p", sl.value + "%");
+            // light update — re-render to keep waterfall/scenario in sync
+            render();
+          });
+          sl.style.setProperty("--p", sl.value + "%");
+        }
+      });
+    }
+
+    // ─── Wiring ───
+
+    // Initial copilot share from baseline
+    function setInitialMix() {
+      const b = baseline();
+      state.copilotShare = b.total30 ? b.cp30 / b.total30 : 0.5;
+    }
+
+    // Scope toggle
+    document.getElementById("scope-toggle").querySelectorAll("button").forEach(b => {
+      b.addEventListener("click", () => {
+        document.getElementById("scope-toggle").querySelectorAll("button").forEach(x => x.classList.remove("active"));
+        b.classList.add("active");
+        state.scope = b.dataset.scope;
+        state.opts = {};
+        if (state.scope === "user") {
+          // pre-check the recommended codes
+          const u = A.userById(state.userKey);
+          const recs = A.recommendedCodes(u);
+          recs.forEach(c => {
+            const o = A.OPTIMISATIONS.find(x => x.code === c);
+            if (o) state.opts[c] = o.default;
+          });
+        }
+        setInitialMix();
+        state.vendorDiffMounted = false;
+        renderUserSelect(); render();
+      });
+    });
+
+    // Horizon
+    document.getElementById("horizon-seg").querySelectorAll("button").forEach(b => {
+      b.addEventListener("click", () => {
+        document.getElementById("horizon-seg").querySelectorAll("button").forEach(x => x.classList.remove("active"));
+        b.classList.add("active");
+        state.horizon = parseInt(b.dataset.v, 10);
+        render();
+      });
+    });
+
+    // Mix slider
+    const mix = document.getElementById("mix-slider");
+    mix.addEventListener("input", () => {
+      state.copilotShare = parseInt(mix.value, 10) / 100;
+      mix.style.setProperty("--p", mix.value + "%");
+      render();
+    });
+
+    // Reset
+    document.getElementById("reset-btn").addEventListener("click", () => {
+      state.opts = {};
+      setInitialMix();
+      render();
+    });
+
+    // User select
+    function renderUserSelect() {
+      const sel = document.getElementById("user-select");
+      const us = AEUFShell.getPractice() === "all" ? A.USERS : A.USERS.filter(u => u.practice_id === AEUFShell.getPractice());
+      sel.innerHTML = us.map(u =>
+        `<option value="${u.user_key}">${u.display_name} · ${A.fmtUsd(u.spend_total)}</option>`).join("");
+      if (!us.find(u => u.user_key === state.userKey)) state.userKey = us[0].user_key;
+      sel.value = state.userKey;
+    }
+    document.getElementById("user-select").addEventListener("change", e => {
+      state.userKey = e.target.value;
+      state.opts = {};
+      const u = A.userById(state.userKey);
+      const recs = A.recommendedCodes(u);
+      recs.forEach(c => {
+        const o = A.OPTIMISATIONS.find(x => x.code === c);
+        if (o) state.opts[c] = o.default;
+      });
+      setInitialMix();
+      state.vendorDiffMounted = false;
+      render();
+    });
+
+    window.addEventListener("aeuf:practice", () => {
+      state.vendorDiffMounted = false;
+      renderUserSelect();
+      setInitialMix();
+      render();
+    });
+    window.addEventListener("aeuf:theme", () => { state.vendorDiffMounted = false; render(); });
+    window.addEventListener("aeuf:tweaks", () => render());
+
+    // ─── Init ───
+    setInitialMix();
+    if (state.scope === "user") {
+      // pre-check recommended codes
+      const u = A.userById(state.userKey);
+      const recs = A.recommendedCodes(u);
+      recs.forEach(c => {
+        const o = A.OPTIMISATIONS.find(x => x.code === c);
+        if (o) state.opts[c] = o.default;
+      });
+      // Visually set scope toggle
+      document.getElementById("scope-toggle").querySelectorAll("button").forEach(x => x.classList.toggle("active", x.dataset.scope === "user"));
+    }
+    renderUserSelect();
+    render(true);
+  </script>
+</body>
+</html>

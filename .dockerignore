@@ -1,0 +1,27 @@
+# Don't ship local state into the image
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+node_modules/
+.git/
+.github/
+dist/
+build/
+*.egg-info/
+
+# Data: only practices.csv ships baked-in; everything else is mounted at runtime
+data/*
+!data/practices.csv
+
+# Local-only docs / screenshots
+docs/
+.streamlit/
+src/aeuf/dashboard/   # the Streamlit dashboard isn't shipped; design_app is canonical
+
+# Tests + dev artefacts
+tests/
+scripts/
+.aider*
+.env*

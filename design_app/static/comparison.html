@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>AEUF — Period comparison</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <style>
+    .cmp-tbl { width: 100%; border-collapse: collapse; }
+    .cmp-tbl th, .cmp-tbl td { padding: 10px 14px; text-align: right; border-bottom: 1px solid var(--b-light); }
+    .cmp-tbl th { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--t-muted); font-weight: 600; }
+    .cmp-tbl td:first-child, .cmp-tbl th:first-child { text-align: left; }
+    .cmp-tbl tr.totals { font-weight: 700; background: var(--harmony-sheer); }
+    .cmp-tbl .delta-up   { color: var(--warning); }
+    .cmp-tbl .delta-down { color: var(--success); }
+    .cmp-tbl .delta-flat { color: var(--t-muted); }
+    .cmp-tbl .tnum { font-variant-numeric: tabular-nums; font-family: 'Cascadia Code', monospace; }
+  </style>
+</head>
+<body data-screen-label="Period Comparison">
+  <header id="app-nav"></header>
+
+  <main class="page" id="page-root">
+    <section class="page-header">
+      <div class="titlebox">
+        <div class="crumb">Forecaster · Period comparison</div>
+        <h1>Month-by-month billing comparison</h1>
+        <div class="divider-bar"></div>
+        <p class="subtitle">
+          Every billing period in the data, side-by-side. Each row reuses the per-period
+          overrides from <code>data/licenses.yaml</code>, so the headline column matches
+          GitHub's invoice for that month.
+        </p>
+      </div>
+    </section>
+
+    <section class="card mt-4 anim-fade">
+      <div class="card-head">
+        <div>
+          <h2>Bill trend</h2>
+          <div class="text-xs text-muted mt-2">Current subscription bill vs usage-based bill, per period.</div>
+        </div>
+      </div>
+      <div id="trend-chart" style="height: 320px;"></div>
+    </section>
+
+    <section class="card mt-6 anim-fade">
+      <div class="card-head">
+        <div>
+          <h2>Per-period breakdown</h2>
+          <div class="text-xs text-muted mt-2">All vendors aggregated. Δ = month-over-month change in the usage-based bill.</div>
+        </div>
+      </div>
+      <div style="overflow-x: auto;">
+        <table class="cmp-tbl" id="cmp-table">
+          <thead><tr>
+            <th>Period</th>
+            <th>Events</th>
+            <th>Seats</th>
+            <th>Current bill</th>
+            <th>Usage-based bill</th>
+            <th>Δ vs prev (usage)</th>
+            <th>Consumed AICs</th>
+            <th>Inference $</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="mt-6 anim-fade">
+      <div class="diag info">
+        <div class="ico">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        </div>
+        <div style="flex:1;">
+          <div class="head"><div class="title">How this view works</div></div>
+          <p class="verdict">
+            Each period is a calendar month with at least one event. The headline
+            <b>Current bill</b> = licence_count × monthly_fee × months (subscription
+            model, valid until <b>2026-06-01</b>). <b>Usage-based bill</b> = licence
+            fee + (consumed AICs − pooled allowance) × $0.01 (the model from June 1).
+            When a per-period <code>consumed_aics_override</code> is set, the
+            consumed-AIC value reflects that — paste GitHub's official number
+            into <b>Admin → Licences</b> to match their invoice exactly.
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="assets/data.js"></script>
+  <script src="assets/charts.js"></script>
+  <script src="assets/shell.js"></script>
+  <script>
+    AEUFShell.mount({ page: "comparison" });
+    const A = window.AEUF;
+
+    async function load() {
+      const res = await fetch("/api/comparison").then(r => r.json());
+      const rows = res.periods || [];
+      // Sort oldest → newest for natural reading + deltas
+      rows.sort((a, b) => a.period.localeCompare(b.period));
+
+      // Trend chart
+      const trace = (label, key, colour) => ({
+        type: "scatter", mode: "lines+markers",
+        name: label, x: rows.map(r => r.period),
+        y: rows.map(r => r[key]),
+        line: { width: 3, color: colour }, marker: { size: 8 },
+        hovertemplate: "<b>%{x}</b><br>$%{y:,.0f}<extra>" + label + "</extra>",
+      });
+      Plotly.react("trend-chart", [
+        trace("Current bill",    "current_total_usd", "#5990f0"),
+        trace("Usage-based bill", "usage_total_usd",  "#d40e8c"),
+      ], {
+        paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
+        font: { family: "Inter, sans-serif", size: 12 },
+        margin: { t: 24, b: 40, l: 64, r: 16 },
+        xaxis: { showgrid: false, type: "category" },
+        yaxis: { tickprefix: "$", tickformat: ",.0f", gridcolor: "rgba(148,163,184,0.15)" },
+        legend: { orientation: "h", y: -0.18 },
+      }, { displayModeBar: false });
+
+      // Per-period table
+      const tbody = document.querySelector("#cmp-table tbody");
+      let prevUsage = null;
+      tbody.innerHTML = rows.map(r => {
+        const cur   = r.current_total_usd;
+        const use   = r.usage_total_usd;
+        const inf   = r.inference_total_usd;
+        const seats = Object.values(r.vendors || {}).reduce((n, v) => n + (v.licence_count || 0), 0);
+        const aics  = Object.values(r.vendors || {}).reduce((n, v) => n + (v.aics_consumed || 0), 0);
+        let deltaHtml = '<span class="delta-flat">—</span>';
+        if (prevUsage != null) {
+          const d = use - prevUsage;
+          const pct = prevUsage ? d / prevUsage * 100 : 0;
+          const cls = d > 0 ? "delta-up" : d < 0 ? "delta-down" : "delta-flat";
+          const sign = d > 0 ? "+" : d < 0 ? "−" : "≈";
+          deltaHtml = `<span class="${cls}">${sign} ${A.fmtUsd(Math.abs(d))} · ${sign}${Math.abs(pct).toFixed(1)}%</span>`;
+        }
+        prevUsage = use;
+        return `<tr>
+          <td><a href="enterprise.html?period=${r.period}" style="color: var(--t-primary); font-weight: 700;">${r.period}</a></td>
+          <td class="tnum">${A.fmtInt(r.events)}</td>
+          <td class="tnum">${A.fmtInt(seats)}</td>
+          <td class="tnum">${A.fmtUsd(cur)}</td>
+          <td class="tnum fw-700" style="color: var(--harmony);">${A.fmtUsd(use)}</td>
+          <td>${deltaHtml}</td>
+          <td class="tnum">${A.fmtInt(aics)}</td>
+          <td class="tnum text-muted">${A.fmtUsd(inf)}</td>
+        </tr>`;
+      }).join("");
+
+      // Totals row
+      const all = res.all || {};
+      const allSeats = Object.values(all.vendors || {}).reduce((n, v) => n + (v.licence_count || 0), 0);
+      const allAics  = Object.values(all.vendors || {}).reduce((n, v) => n + (v.aics_consumed || 0), 0);
+      const allEvents = rows.reduce((n, r) => n + (r.events || 0), 0);
+      tbody.insertAdjacentHTML("beforeend", `
+        <tr class="totals">
+          <td>All periods</td>
+          <td class="tnum">${A.fmtInt(allEvents)}</td>
+          <td class="tnum">${A.fmtInt(allSeats)}</td>
+          <td class="tnum">${A.fmtUsd(all.current_total_usd || 0)}</td>
+          <td class="tnum" style="color: var(--harmony);">${A.fmtUsd(all.usage_total_usd || 0)}</td>
+          <td></td>
+          <td class="tnum">${A.fmtInt(allAics)}</td>
+          <td class="tnum text-muted">${A.fmtUsd(all.inference_total_usd || 0)}</td>
+        </tr>`);
+    }
+    load();
+  </script>
+</body>
+</html>

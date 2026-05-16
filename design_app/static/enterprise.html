@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>AEUF — Enterprise Overview</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+</head>
+<body data-screen-label="01 Enterprise Overview">
+  <header id="app-nav"></header>
+
+  <main class="page" id="page-root">
+    <section class="page-header">
+      <div class="titlebox">
+        <div class="crumb">Enterprise · Cost overview</div>
+        <h1>Unified agentic-engineering spend</h1>
+        <div class="divider-bar"></div>
+        <p class="subtitle" id="subtitle">
+          Cross-vendor usage across <b>GitHub Copilot</b> and <b>Claude Code</b>, with
+          a single canonical pricebook and one user identity per person.
+        </p>
+      </div>
+      <div class="flex gap-2 items-center">
+        <span id="period-pill" class="pill outline"><span class="dot"></span><span id="period-text">—</span></span>
+        <a href="forecaster.html" class="btn btn-primary">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><polyline points="14 7 21 7 21 14"/></svg>
+          Open forecaster
+        </a>
+      </div>
+    </section>
+
+    <!-- Headline metrics -->
+    <section class="grid g-4 anim-fade" id="metrics"></section>
+
+    <!-- Vendor + plan split -->
+    <section class="grid g-2 mt-6 anim-fade">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Billed spend by vendor</h2>
+            <div class="text-xs text-muted mt-2">Subscription fees + AIC overage, period-to-date</div>
+          </div>
+          <div class="flex gap-2">
+            <span class="pill indigo"><span class="vsw vsw-copilot"></span>Copilot</span>
+            <span class="pill magenta"><span class="vsw vsw-cc"></span>Claude Code</span>
+          </div>
+        </div>
+        <div class="grid g-2" style="grid-template-columns: 1fr 1.1fr; align-items: center; gap: 24px;">
+          <div id="vendor-donut" style="height: 240px;"></div>
+          <div id="vendor-rows"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Claude Code plan mix</h2>
+            <div class="text-xs text-muted mt-2">User count by subscription</div>
+          </div>
+        </div>
+        <div class="grid g-2" style="grid-template-columns: 1fr 1.1fr; align-items: center; gap: 24px;">
+          <div id="plan-donut" style="height: 240px;"></div>
+          <div id="plan-rows"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Weekly trend -->
+    <section class="card mt-6 anim-fade">
+      <div class="card-head">
+        <div>
+          <h2>Weekly spend trend</h2>
+          <div class="text-xs text-muted mt-2">Native cost, 14-week rolling window</div>
+        </div>
+        <div class="seg" id="trend-toggle">
+          <button class="active" data-mode="both">Both vendors</button>
+          <button data-mode="stacked">Stacked total</button>
+        </div>
+      </div>
+      <div id="weekly-trend" style="height: 280px;"></div>
+    </section>
+
+    <!-- Top models + top users -->
+    <section class="grid mt-6 anim-fade" style="grid-template-columns: 1.4fr 1fr; gap: 20px;">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Top models by spend</h2>
+            <div class="text-xs text-muted mt-2">Ranked, colour-coded by vendor</div>
+          </div>
+        </div>
+        <div id="model-bar"></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Top users</h2>
+            <div class="text-xs text-muted mt-2">By total normalised spend</div>
+          </div>
+          <a href="users.html" class="text-xs text-magenta fw-700" style="text-decoration: underline;">View all →</a>
+        </div>
+        <table class="tbl" id="top-users-tbl"></table>
+      </div>
+    </section>
+
+    <!-- Spend by business unit (only when scope = all) -->
+    <section class="card mt-6 anim-fade" id="practice-card">
+      <div class="card-head">
+        <div>
+          <h2>Spend by business unit</h2>
+          <div class="text-xs text-muted mt-2">Eight business units, colour-coded</div>
+        </div>
+        <a href="practices.html" class="text-xs text-magenta fw-700" style="text-decoration: underline;">Drill into a business unit →</a>
+      </div>
+      <div id="practice-cards" class="grid g-4" style="gap: 14px;"></div>
+    </section>
+
+    <!-- Diagnostic info card -->
+    <section class="mt-6 anim-fade">
+      <div class="diag info">
+        <div class="ico">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        </div>
+        <div style="flex:1;">
+          <div class="head">
+            <div class="title">How to read this view</div>
+          </div>
+          <p class="verdict">
+            Spend is unified across vendors after cross-vendor user identity has been resolved — a person
+            who appears in both Copilot and Claude Code counts once in the user total. Native cost is the
+            sum of what each vendor reports; normalised cost is recomputed against a single canonical
+            pricebook so totals are comparable across tools. Switch practice scope in the top-right to
+            filter every chart on this page; open <b>Forecaster</b> to project spend under tool-mix and
+            optimisation scenarios.
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="assets/data.js"></script>
+  <script src="assets/charts.js"></script>
+  <script src="assets/shell.js"></script>
+  <script>
+    AEUFShell.mount({ page: "enterprise" });
+
+    const A = window.AEUF;
+    const C = window.AEUFCharts;
+
+    function currentPractice() {
+      const p = AEUFShell.getPractice();
+      return p === "all" ? null : p;
+    }
+    function scoped() {
+      const pid = currentPractice();
+      const users = pid ? A.USERS.filter(u => u.practice_id === pid) : A.USERS;
+      const factor = pid ? users.reduce((s,u)=>s+u.spend_total,0) / Math.max(A.totals.native_usd,1) : 1;
+      const weeks = A.WEEKS.map(w => ({ week: w.week,
+        copilot: Math.round(w.copilot * factor),
+        "claude-code": Math.round(w["claude-code"] * factor),
+      }));
+      const cpUsers = users.filter(u => u.vendors.includes("copilot")).length;
+      const ccUsers = users.filter(u => u.vendors.includes("claude-code")).length;
+      const cpSpend = users.reduce((s,u) => s + u.spend_copilot, 0);
+      const ccSpend = users.reduce((s,u) => s + u.spend_cc, 0);
+      return { pid, users, weeks, cpUsers, ccUsers, cpSpend, ccSpend };
+    }
+
+    function render() {
+      const s = scoped();
+      const pid = s.pid;
+      const practiceLabel = pid ? A.practiceById(pid).name : "All practices";
+
+      document.getElementById("subtitle").innerHTML = pid
+        ? `Cost view scoped to <b style="color: ${A.practiceById(pid).color}">${practiceLabel}</b> — ${s.users.length} users across GitHub Copilot and Claude Code.`
+        : `Cross-vendor usage across <b>GitHub Copilot</b> and <b>Claude Code</b>, with a single canonical pricebook and one user identity per person.`;
+
+      document.getElementById("period-text").textContent = "Feb 9 → May 12, 2026 · 13 weeks";
+
+      // Metrics — headline shows actual BILLED cost (current subscription model
+      // + projected usage-based model). Inference cost is detail, surfaced as
+      // a tooltip on the relevant cards.
+      const totalSpend = s.cpSpend + s.ccSpend;                    // inference total
+      const billing    = A.BILLING || {};
+      const curBill    = billing.current_total_usd  ?? 0;
+      const usageBill  = billing.usage_total_usd    ?? 0;
+      const infBill    = billing.inference_total_usd ?? totalSpend;
+      const transition = billing.transition_date || "2026-06-01";
+      const periodMo   = billing.months ?? 1;
+      const avgPerUser = curBill / Math.max(s.users.length, 1);
+      const seatTotal  = Object.values(billing.vendors || {}).reduce((n, v) => n + (v.licence_count || 0), 0);
+      const seatLine   = seatTotal
+        ? `${A.fmtInt(seatTotal)} licensed seats across ${Object.keys(billing.vendors || {}).length} vendors`
+        : `${A.fmtInt(s.users.length)} active users`;
+
+      // Inference-tooltip vendor breakdown
+      const infBreakdown = Object.values(billing.vendors || {})
+        .map(v => `${v.plan_label}: ${A.fmtUsd(v.inference_cost_usd)}`)
+        .join(" · ") || "—";
+      const subCurrent   = `${periodMo.toFixed(2)} mo · ${seatTotal} seats × subscription fees`;
+      const subUsage     = `licence fees + AICs above pool (live ${transition})`;
+      const tooltipInf   = `Inference cost (what the model providers were paid):\n${A.fmtUsd(infBill)}\n${infBreakdown}`;
+
+      const metricsHost = document.getElementById("metrics");
+      metricsHost.innerHTML = `
+        ${metricCard("Active users / seats", `${A.fmtInt(s.users.length)} / ${A.fmtInt(seatTotal)}`, seatLine, "users")}
+        ${metricCard("Current bill (subscription)", A.fmtUsd(curBill), subCurrent, "dollar", "brand", null, tooltipInf)}
+        ${metricCard(`Usage-based bill (from ${transition})`, A.fmtUsd(usageBill), subUsage, "scale", null, null, tooltipInf)}
+        ${metricCard("Avg cost per active user", A.fmtUsd(avgPerUser, 0), "current bill ÷ active users", "trend")}
+      `;
+
+      // Vendor donut + rows — split by *billed* spend (subscription model).
+      // For all-practice scope we use billing.vendors directly; when scoped
+      // to a practice, fall back to inference cost proportions (we don't
+      // attribute licence fees per practice yet).
+      const vendorsBill = billing.vendors || {};
+      const vData = pid
+        ? [
+            { vendor: "copilot",     spend: s.cpSpend, users: s.cpUsers, sub: `${A.fmtInt(s.cpUsers)} users · inference proxy` },
+            { vendor: "claude-code", spend: s.ccSpend, users: s.ccUsers, sub: `${A.fmtInt(s.ccUsers)} users · inference proxy` },
+          ]
+        : Object.values(vendorsBill).map(v => ({
+            vendor: v.vendor,
+            spend:  v.current_total_usd,
+            users:  v.licence_count,
+            sub:    `${A.fmtInt(v.licence_count)} seats · ${A.fmtUsd(v.licence_fee_usd)} licence + ${A.fmtUsd(v.overage_cost_usd)} overage (usage-based)`,
+          }));
+      C.donut(document.getElementById("vendor-donut"), vData, { height: 240 });
+      const vendorHost = document.getElementById("vendor-rows");
+      vendorHost.innerHTML = vData.map(d => `
+        <div class="row-line">
+          <span class="name"><span class="vsw vsw-${d.vendor === 'copilot' ? 'copilot' : 'cc'}"></span>${A.VENDORS[d.vendor].label}</span>
+          <span class="meta">${d.sub || (A.fmtInt(d.users) + ' users')}</span>
+          <span class="val">${A.fmtUsd(d.spend)}</span>
+        </div>`).join("");
+
+      // Plan donut + rows
+      const planMix = ["pro","max","max20","api"].map(k => ({
+        plan: k, label: A.PLANS[k].label,
+        users: s.users.filter(u => u.plan_cc === k).length,
+        spend: s.users.filter(u => u.plan_cc === k).reduce((s,u) => s + u.spend_cc, 0),
+        color: A.PLANS[k].color,
+      })).filter(r => r.users > 0);
+
+      const planColors = Object.fromEntries(planMix.map(p => [p.label, p.color]));
+      C.donut(document.getElementById("plan-donut"),
+        planMix.map(p => ({ label: p.label, spend: p.users })),
+        { value: "spend", height: 240, colors: planColors });
+
+      document.getElementById("plan-rows").innerHTML = planMix.map(p => `
+        <div class="row-line">
+          <span class="name"><span class="vsw" style="background:${p.color}"></span>${p.label}</span>
+          <span class="meta">${A.fmtInt(p.users)} users</span>
+          <span class="val">${A.fmtUsd(p.spend)}</span>
+        </div>`).join("");
+
+      // Weekly trend
+      C.weeklyTrend(document.getElementById("weekly-trend"), s.weeks);
+
+      // Top models by spend (scaled by practice)
+      const factor = totalSpend / Math.max(A.totals.native_usd, 1);
+      const models = A.MODELS.map(m => ({ ...m, spend: Math.round(m.spend * factor) })).filter(m => m.spend > 0);
+      C.modelBar(document.getElementById("model-bar"), models);
+
+      // Top users table
+      const top = s.users.slice(0, 10);
+      document.getElementById("top-users-tbl").innerHTML = `
+        <thead><tr><th>User</th><th>Practice</th><th>Vendors</th><th class="right">Spend</th></tr></thead>
+        <tbody>
+          ${top.map(u => {
+            const pr = A.practiceById(u.practice_id) || { pillClass: "pill-slate", short: "—" };
+            const vBadges = u.vendors.map(v =>
+              `<span class="vsw vsw-${v==='copilot'?'copilot':'cc'}" title="${A.VENDORS[v].label}"></span>`
+            ).join("");
+            return `<tr>
+              <td><a href="users.html?u=${u.user_key}" class="name" style="text-decoration:none;">${u.display_name}</a></td>
+              <td><span class="pill ${pr.pillClass}">${pr.short}</span></td>
+              <td>${vBadges}</td>
+              <td class="right tnum fw-700" style="color:var(--t-primary);">${A.fmtUsd(u.spend_total)}</td>
+            </tr>`;
+          }).join("")}
+        </tbody>`;
+
+      // Practice cards
+      const card = document.getElementById("practice-card");
+      const cardsHost = document.getElementById("practice-cards");
+      if (pid) {
+        card.style.display = "none";
+      } else {
+        card.style.display = "";
+        cardsHost.innerHTML = A.PRACTICE_ROLLUP.map(p => {
+          const pct = (p.spend / A.totals.native_usd * 100).toFixed(0);
+          return `
+          <a class="card" href="practices.html?p=${p.id}" style="display:block; padding:18px 20px; text-decoration:none; border-top: 3px solid ${p.color};">
+            <div class="text-xs text-muted" style="text-transform:uppercase; letter-spacing:0.1em; font-weight:600;">${p.short}</div>
+            <div style="font-weight:700; color:var(--t-primary); margin-top:6px; font-size:0.95rem; line-height:1.3;">${p.name}</div>
+            <div style="display:flex; align-items:baseline; gap:10px; margin-top:14px;">
+              <span style="font-size:1.6rem; font-weight:700; color:${p.color}; letter-spacing:-0.02em;">${A.fmtUsd(p.spend)}</span>
+              <span class="text-xs text-muted">${pct}% of total</span>
+            </div>
+            <div class="text-xs text-muted mt-2">${A.fmtInt(p.users)} users · Copilot ${A.fmtUsd(p.spend_copilot)} · Claude ${A.fmtUsd(p.spend_cc)}</div>
+            <div style="background:var(--b-light); height:4px; border-radius:2px; margin-top:12px; overflow:hidden;">
+              <div style="background:${p.color}; height:100%; width:${pct}%;"></div>
+            </div>
+          </a>`;
+        }).join("");
+      }
+    }
+
+    function metricCard(label, value, sub, icon, mod, deltaPct, tooltip) {
+      const icons = {
+        users: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
+        dollar: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>`,
+        scale:  `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6l9-3 9 3M3 6v12l9 3 9-3V6M3 6l9 3 9-3M12 9v12"/></svg>`,
+        trend:  `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>`,
+      };
+      let subEl = `<div class="sub">${sub}</div>`;
+      if (typeof deltaPct === "number") {
+        const cls = deltaPct >= 0 ? "delta-up" : "delta-down";
+        const arrow = deltaPct >= 0 ? "▲" : "▼";
+        subEl = `<div class="sub ${cls}"><span>${arrow}</span><span>${Math.abs(deltaPct).toFixed(1)}%</span><span style="color:var(--t-muted);">vs previous week</span></div>`;
+      }
+      const tipAttr = tooltip ? ` title="${tooltip.replace(/"/g, "&quot;")}"` : "";
+      return `<div class="card metric ${mod || ''}"${tipAttr}>
+        <div class="label"><span class="ico">${icons[icon] || ""}</span><span>${label}</span></div>
+        <div class="value">${value}</div>
+        ${subEl}
+      </div>`;
+    }
+
+    render();
+    window.addEventListener("aeuf:practice", render);
+    window.addEventListener("aeuf:theme", render);
+    window.addEventListener("aeuf:tweaks", render);
+  </script>
+</body>
+</html>

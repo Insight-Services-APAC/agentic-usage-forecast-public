@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aeuf"
+version = "0.0.1"
+description = "Agentic Engineering Usage & Forecast — ingest, normalise, analyse and forecast cost of agentic dev tools."
+requires-python = ">=3.11"
+dependencies = [
+    "pandas>=2.1",
+    "duckdb>=1.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.5",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aeuf"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# Synth profile data tables are more readable on one line.
+"src/aeuf/tools/synthesise_claude_code.py" = ["E501"]
+# Streamlit pages contain dense one-line HTML/markdown literals; the wrap helps no one.
+"src/aeuf/dashboard/**/*.py" = ["E501"]
+# FastAPI's idiomatic Depends/File-in-defaults + intentional discards on row counts.
+"design_app/server.py" = ["E501", "B008", "F841"]
+# Pricing migration SQL has long aligned column lists.
+"src/aeuf/core/pricing.py" = ["E501"]

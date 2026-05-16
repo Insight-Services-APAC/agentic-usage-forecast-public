@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>AEUF — Upload</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <style>
+    .src-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+    @media (max-width: 920px) { .src-grid { grid-template-columns: 1fr; } }
+
+    .src-card { position: relative; }
+    .src-card .corner {
+      position: absolute; top: 14px; right: 16px;
+      font-size: 0.68rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--t-muted);
+    }
+    .vendor-ribbon {
+      position: absolute; top: 0; left: 0; right: 0; height: 4px;
+      border-top-left-radius: var(--r-card); border-top-right-radius: var(--r-card);
+    }
+
+    .staged {
+      display: grid; grid-template-columns: 36px 1fr auto; gap: 14px;
+      padding: 12px 14px; border: 1px solid var(--b-light);
+      border-radius: 10px; background: var(--s-surface); margin-bottom: 10px;
+      align-items: center;
+    }
+    .staged .icon { width: 36px; height: 36px; border-radius: 10px;
+      background: var(--vision-sheer); color: var(--vision);
+      display: inline-flex; align-items: center; justify-content: center; }
+    .staged.cc .icon { background: var(--harmony-sheer); color: var(--harmony); }
+    .staged .fname { font-weight: 600; color: var(--t-primary); font-size: 0.9rem; }
+    .staged .meta { color: var(--t-muted); font-size: 0.78rem; margin-top: 3px; display: flex; gap: 10px; flex-wrap: wrap; }
+    .staged .remove { background: transparent; border: none; color: var(--t-muted); cursor: pointer; padding: 6px; border-radius: 6px; }
+    .staged .remove:hover { background: var(--error-lite); color: var(--error); }
+    .staged .attribution {
+      grid-column: 1 / -1;
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+      padding-top: 10px; margin-top: 4px; border-top: 1px dashed var(--b-light);
+    }
+    @media (max-width: 720px) { .staged .attribution { grid-template-columns: 1fr; } }
+
+    .ingest-bar { display: flex; justify-content: space-between; align-items: center; padding: 14px 20px; background: var(--s-card-solid); border: 1px solid var(--b-medium); border-radius: var(--r-card); }
+    .ingest-bar .num { font-weight: 700; color: var(--t-primary); font-size: 1.1rem; }
+    .ingest-bar .lbl { font-size: 0.78rem; color: var(--t-muted); }
+
+    .ingest-progress {
+      background: var(--s-card-solid); border: 1px solid var(--b-medium);
+      border-radius: var(--r-card); padding: 22px; margin-bottom: 18px;
+      display: none;
+    }
+    .ingest-progress.active { display: block; }
+    .ingest-progress .row {
+      display: flex; align-items: center; gap: 12px;
+      padding: 10px 0; border-bottom: 1px dashed var(--b-light);
+      font-size: 0.9rem;
+    }
+    .ingest-progress .row:last-child { border-bottom: none; }
+    .ingest-progress .row .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--b-medium); flex-shrink: 0; }
+    .ingest-progress .row.done .dot { background: var(--success); }
+    .ingest-progress .row.run .dot { background: var(--harmony); animation: pulse 1.2s infinite; }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
+    .ingest-progress .row .name { flex: 1; color: var(--t-primary); }
+    .ingest-progress .row .ts { font-size: 0.78rem; color: var(--t-muted); }
+
+    .result-card {
+      background: var(--success-lite); color: var(--success);
+      border-radius: var(--r-card); padding: 18px 22px; margin-bottom: 20px;
+      display: none; border: 1px solid rgba(34,197,94,0.3);
+    }
+    .result-card.active { display: block; }
+    .result-card h3 { color: var(--success); margin-bottom: 6px; }
+    .result-card .body { color: #0f5132; font-size: 0.9rem; }
+  </style>
+</head>
+<body data-screen-label="05 Upload">
+  <header id="app-nav"></header>
+
+  <main class="page">
+    <section class="page-header">
+      <div class="titlebox">
+        <div class="crumb">Upload · Ingestion</div>
+        <h1>Bring your usage data into AEUF</h1>
+        <div class="divider-bar"></div>
+        <p class="subtitle">
+          Drop GitHub Copilot CSV exports or Claude Code <code>ccusage daily --json</code> files.
+          Files ingest immediately; the pricebook refreshes from LiteLLM and the normaliser runs
+          automatically when ingestion finishes.
+        </p>
+      </div>
+    </section>
+
+    <!-- Source drop zones -->
+    <section class="src-grid mb-6">
+      <div class="card src-card">
+        <span class="vendor-ribbon" style="background: var(--v-copilot);"></span>
+        <div class="corner"><span class="vsw vsw-copilot"></span>Copilot CSV</div>
+        <h2 style="margin-bottom: 6px;">GitHub Copilot</h2>
+        <p class="text-muted text-sm mb-4">Enterprise billing CSV export — one row per (date, user, model, sku).</p>
+        <div class="drop" id="drop-cp">
+          <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div>
+          <h3>Drop CSV file here</h3>
+          <div class="hint">or <a href="#" style="color: var(--harmony); font-weight:600;" onclick="event.preventDefault(); fakeIngestCopilot();">browse</a></div>
+          <div class="types">.csv · accepts one file</div>
+        </div>
+      </div>
+
+      <div class="card src-card">
+        <span class="vendor-ribbon" style="background: var(--v-cc);"></span>
+        <div class="corner"><span class="vsw vsw-cc"></span>Claude Code JSON</div>
+        <h2 style="margin-bottom: 6px;">Claude Code (ccusage)</h2>
+        <p class="text-muted text-sm mb-4">Output of <code>ccusage daily --json</code> per user — drop one or more.</p>
+        <div class="drop" id="drop-cc">
+          <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 13a4 4 0 0 1 0 8H7a5 5 0 1 1 4.9-6"/><path d="M10 13l2-2 2 2"/><path d="M12 11v6"/></svg></div>
+          <h3>Drop one or more JSON files</h3>
+          <div class="hint">or <a href="#" style="color: var(--harmony); font-weight:600;" onclick="event.preventDefault(); fakeIngestCC();">browse</a></div>
+          <div class="types">.json · multi-file</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Staged files (preview before commit) -->
+    <section class="card mb-6" id="staged-card" style="display: none;">
+      <div class="card-head">
+        <div>
+          <h2>Staged for ingest</h2>
+          <div class="text-xs text-muted mt-2" id="staged-meta">— files queued</div>
+        </div>
+        <button class="btn btn-ghost" id="clear-staged">Clear all</button>
+      </div>
+      <div id="staged-list"></div>
+      <div class="ingest-bar mt-3">
+        <div class="flex gap-6">
+          <div><div class="num" id="row-count">0</div><div class="lbl">rows to ingest</div></div>
+          <div><div class="num" id="user-add">0</div><div class="lbl">new users</div></div>
+          <div><div class="num" id="date-range">—</div><div class="lbl">date range</div></div>
+        </div>
+        <button class="btn btn-primary" id="ingest-btn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+          Ingest now
+        </button>
+      </div>
+    </section>
+
+    <!-- Ingest progress -->
+    <section class="ingest-progress" id="progress-card">
+      <div class="card-head" style="border:none;">
+        <div>
+          <h2>Ingesting…</h2>
+          <div class="text-xs text-muted mt-2">Phase-by-phase status — keep this tab open</div>
+        </div>
+      </div>
+      <div id="progress-list"></div>
+    </section>
+
+    <!-- Result -->
+    <section class="result-card" id="result-card">
+      <h3>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align: -3px; margin-right:6px;"><polyline points="20 6 9 17 4 12"/></svg>
+        Ingest complete
+      </h3>
+      <div class="body" id="result-body"></div>
+    </section>
+
+    <!-- Uploads history -->
+    <section class="card mb-6">
+      <div class="card-head">
+        <div>
+          <h2>Recent ingests</h2>
+          <div class="text-xs text-muted mt-2">Persisted in the events database</div>
+        </div>
+      </div>
+      <table class="tbl" id="history-tbl"></table>
+    </section>
+
+    <!-- Help -->
+    <section class="diag info">
+      <div class="ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></div>
+      <div style="flex:1;">
+        <div class="head"><div class="title">Two ingestion modes · attribution rules</div></div>
+        <p class="verdict">
+          The <b>Copilot CSV</b> already includes a <code>username</code> per row — attribution is automatic. The
+          <b>Claude Code JSON</b> has no built-in user field; we require you to pick a user (or create one),
+          a plan tier, and a practice for each file. The filename without extension is suggested as the actor identity by default.
+          Power users can bypass the UI entirely with <code>python -m aeuf.tools.bulk_setup</code> from the CLI.
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <script src="assets/data.js"></script>
+  <script src="assets/shell.js"></script>
+  <script>
+    AEUFShell.mount({ page: "upload" });
+    const A = window.AEUF;
+
+    // ─── Staging ───
+    const staged = []; // {id, file, vendor, rows, dates, totalCost, attribution: {user, plan, practice}}
+
+    function fakeIngestCopilot() {
+      staged.push({
+        id: Math.random().toString(36).slice(2),
+        file: "copilot_2026-05.csv", vendor: "copilot",
+        rows: 12340, dates: "May 1 → May 12, 2026", totalCost: 4810, users: 38,
+        attribution: null,
+      });
+      renderStaged();
+    }
+    function fakeIngestCC() {
+      const fakeFiles = [
+        { file: "v.aaltonen.json", rows: 412, dates: "Apr 14 → May 12", totalCost: 187.45 },
+        { file: "j.nieminen.json", rows: 318, dates: "Apr 18 → May 12", totalCost: 142.30 },
+        { file: "m.virtanen.json", rows: 289, dates: "Apr 20 → May 12", totalCost: 98.72 },
+      ];
+      fakeFiles.forEach(f => {
+        staged.push({
+          id: Math.random().toString(36).slice(2),
+          ...f, vendor: "claude-code",
+          attribution: { user: "__new__", plan: "max", practice: A.PRACTICES[2].id },
+        });
+      });
+      renderStaged();
+    }
+
+    document.getElementById("drop-cp").addEventListener("click", fakeIngestCopilot);
+    document.getElementById("drop-cc").addEventListener("click", fakeIngestCC);
+    ;["dragover","dragenter"].forEach(ev => {
+      document.querySelectorAll(".drop").forEach(d => d.addEventListener(ev, e => { e.preventDefault(); d.classList.add("dragover"); }));
+    });
+    ;["dragleave","drop"].forEach(ev => {
+      document.querySelectorAll(".drop").forEach(d => d.addEventListener(ev, e => { e.preventDefault(); d.classList.remove("dragover"); }));
+    });
+    document.getElementById("drop-cp").addEventListener("drop", fakeIngestCopilot);
+    document.getElementById("drop-cc").addEventListener("drop", fakeIngestCC);
+
+    function renderStaged() {
+      const card = document.getElementById("staged-card");
+      card.style.display = staged.length ? "" : "none";
+      document.getElementById("staged-meta").textContent =
+        `${staged.length} file${staged.length !== 1 ? 's' : ''} queued · review attribution below`;
+      const totalRows = staged.reduce((s, f) => s + f.rows, 0);
+      document.getElementById("row-count").textContent = totalRows.toLocaleString();
+      const newUsers = staged.filter(s => s.vendor === "claude-code" && s.attribution?.user === "__new__").length;
+      document.getElementById("user-add").textContent = newUsers;
+      const dates = staged.flatMap(s => s.dates).join(", ");
+      document.getElementById("date-range").textContent = staged.length ? "Apr 14 → May 12" : "—";
+
+      const list = document.getElementById("staged-list");
+      const practiceOpts = A.PRACTICES.map(p => `<option value="${p.id}">${p.name}</option>`).join("");
+      const userOpts = `<option value="__new__">+ Create new user</option>` + A.USERS.slice(0, 20).map(u => `<option value="${u.user_key}">${u.display_name}</option>`).join("");
+      list.innerHTML = staged.map(f => {
+        const attribution = f.vendor === "claude-code" ? `
+          <div class="attribution">
+            <div class="field">
+              <label>Attribute to user</label>
+              <select class="input" data-attr="user" data-id="${f.id}">${userOpts}</select>
+            </div>
+            <div class="field">
+              <label>Plan tier</label>
+              <select class="input" data-attr="plan" data-id="${f.id}">
+                <option value="pro">Pro · $20/mo</option>
+                <option value="max" selected>Max · $100/mo</option>
+                <option value="max20">Max 20 · $200/mo</option>
+                <option value="api">API · usage-based</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Practice</label>
+              <select class="input" data-attr="practice" data-id="${f.id}">${practiceOpts}</select>
+            </div>
+          </div>` : "";
+        return `<div class="staged ${f.vendor === 'claude-code' ? 'cc' : ''}">
+          <div class="icon">
+            ${f.vendor === 'copilot'
+              ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>'
+              : '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>'}
+          </div>
+          <div>
+            <div class="fname">${f.file}</div>
+            <div class="meta">
+              <span>${f.rows.toLocaleString()} rows</span><span>·</span>
+              <span>${f.dates}</span><span>·</span>
+              <span>Cost <b style="color:var(--t-primary);">${A.fmtUsd(f.totalCost)}</b></span>
+              ${f.users ? `<span>·</span><span>${f.users} usernames</span>` : ""}
+            </div>
+          </div>
+          <button class="remove" data-rem="${f.id}" title="Remove from queue"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+          ${attribution}
+        </div>`;
+      }).join("");
+
+      list.querySelectorAll("[data-rem]").forEach(b => {
+        b.addEventListener("click", () => {
+          const idx = staged.findIndex(s => s.id === b.dataset.rem);
+          if (idx >= 0) staged.splice(idx, 1);
+          renderStaged();
+        });
+      });
+      list.querySelectorAll("[data-attr]").forEach(sel => {
+        sel.addEventListener("change", () => {
+          const f = staged.find(s => s.id === sel.dataset.id);
+          if (f) { f.attribution = f.attribution || {}; f.attribution[sel.dataset.attr] = sel.value; }
+        });
+      });
+    }
+
+    document.getElementById("clear-staged").addEventListener("click", () => { staged.length = 0; renderStaged(); });
+    document.getElementById("ingest-btn").addEventListener("click", runIngest);
+
+    async function runIngest() {
+      const progressCard = document.getElementById("progress-card");
+      progressCard.classList.add("active");
+      const list = document.getElementById("progress-list");
+      const phases = [
+        ...staged.map(f => ({ label: `Ingesting <code>${f.file}</code>`, rows: f.rows })),
+        { label: "Refreshing pricing from LiteLLM" },
+        { label: "Normalising · recomputing cost from canonical rates" },
+        { label: "Invalidating cached aggregates" },
+      ];
+      list.innerHTML = phases.map((p, i) => `
+        <div class="row" data-i="${i}">
+          <span class="dot"></span>
+          <span class="name">${p.label}${p.rows ? ` <span class="text-muted text-xs">· ${p.rows.toLocaleString()} rows</span>` : ''}</span>
+          <span class="ts">—</span>
+        </div>`).join("");
+      const rows = list.querySelectorAll(".row");
+      for (let i = 0; i < rows.length; i++) {
+        rows[i].classList.add("run");
+        rows[i].querySelector(".ts").textContent = "running";
+        await new Promise(r => setTimeout(r, 380 + Math.random() * 400));
+        rows[i].classList.remove("run");
+        rows[i].classList.add("done");
+        rows[i].querySelector(".ts").textContent = (140 + Math.floor(Math.random() * 600)) + " ms";
+      }
+      // Result
+      const totalRows = staged.reduce((s, f) => s + f.rows, 0);
+      const newUsers = staged.filter(s => s.vendor === "claude-code").length;
+      document.getElementById("result-body").innerHTML = `
+        <b>${totalRows.toLocaleString()}</b> events ingested · <b>${newUsers}</b> new users created · pricebook refreshed (LiteLLM @ 2026-05-12) · <b>0</b> models without a match.
+        <br><a href="enterprise.html" style="color:var(--success); font-weight:700; text-decoration:underline;">Open Enterprise overview</a> to see the updated numbers.`;
+      document.getElementById("result-card").classList.add("active");
+      // Move to history
+      const histRows = [...staged.map(f => ({ ts: new Date().toLocaleString(), file: f.file, vendor: f.vendor, rows: f.rows, status: "ok" })),
+        ...A.UPLOADS];
+      renderHistory(histRows);
+      staged.length = 0;
+      renderStaged();
+    }
+
+    function renderHistory(rows) {
+      const data = rows || A.UPLOADS;
+      const host = document.getElementById("history-tbl");
+      host.innerHTML = `
+        <thead><tr><th>Timestamp</th><th>File</th><th>Vendor</th><th class="right">Rows</th><th>Status</th><th></th></tr></thead>
+        <tbody>
+          ${data.map(r => {
+            const sCls = r.status === 'ok' ? 'pill success' : r.status === 'warn' ? 'pill warning' : 'pill error';
+            const sLbl = r.status === 'ok' ? '✓ OK' : r.status === 'warn' ? '⚠ Warning' : '✕ Failed';
+            return `<tr>
+              <td class="text-muted text-sm">${r.ts}</td>
+              <td><code style="background:var(--s-overlay); padding: 2px 7px; border-radius: 4px; font-size: 0.78rem;">${r.file}</code></td>
+              <td><span class="vsw vsw-${r.vendor === 'copilot' ? 'copilot' : 'cc'}"></span>${A.VENDORS[r.vendor].short}</td>
+              <td class="right tnum">${r.rows.toLocaleString()}</td>
+              <td><span class="${sCls}">${sLbl}</span>${r.note ? `<span class="text-xs text-muted" style="margin-left:8px;">${r.note}</span>` : ''}</td>
+              <td class="right"><a href="#" class="text-xs text-muted" style="text-decoration:underline;">remove</a></td>
+            </tr>`;
+          }).join("")}
+        </tbody>`;
+    }
+
+    renderHistory(); renderStaged();
+  </script>
+</body>
+</html>

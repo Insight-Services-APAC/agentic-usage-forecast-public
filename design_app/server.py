@@ -1,0 +1,1082 @@
+"""FastAPI server that serves the Claude-Design 'cost-forecaster' bundle as the
+canonical UI, with real data wired in from the existing aeuf.* Python modules.
+
+The bundle's JS expects a `window.AEUF` global populated with data + helpers.
+We inject the data via a `<script>window.AEUF_BOOT = {...}</script>` block
+right above the bundle's `<script src="assets/data.js">` tag; the (modified)
+data.js consumes AEUF_BOOT instead of generating fake data.
+"""
+from __future__ import annotations
+
+import json
+import re
+import statistics
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import duckdb
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+import os
+
+from aeuf.adapters.claude_code import ingest as cc_ingest
+from aeuf.adapters.copilot import ingest as cp_ingest
+from aeuf.core.billing import (
+    compute_bill, list_periods, load_config as load_billing_config,
+    period_bounds, save_config as save_billing_config,
+    to_dict as billing_to_dict,
+)
+from aeuf.core.github_identity import sync_github_identities
+from aeuf.core.identity import (
+    ensure_identity_schema,
+    record_ingest_run,
+    upsert_user,
+)
+from aeuf.core.normalise import normalise
+from aeuf.core.pricing import refresh as pricing_refresh
+from aeuf.core.store import connect, ensure_events_schema, insert_events
+from aeuf.dashboard.lib.forecast import OPTIMISATIONS
+from design_app.auth import auth_middleware, require_admin  # noqa: E402
+
+STATIC_DIR = Path(__file__).parent / "static"
+DB_PATH = Path("data/events.duckdb")
+UPLOAD_ROOT = Path("data/uploads")
+
+# Map our practice slugs ↔ design's pill IDs so the CSS pill-pr-* classes apply unchanged.
+PRACTICE_PILL = {
+    "engineering": "pr_aibt",
+    "product":      "pr_aibs",
+    "data-and-ai":           "pr_aiad",
+    "platform":   "pr_mpo",
+    "operations":                 "pr_ops",
+    "cto":                        "pr_cto",
+    "pmo":                        "pr_pmo",
+    "sales":                      "pr_sales",
+}
+
+
+def _get_conn() -> duckdb.DuckDBPyConnection:
+    """Read-only DuckDB connection for serving."""
+    return duckdb.connect(str(DB_PATH), read_only=True)
+
+
+def _get_rw_conn() -> duckdb.DuckDBPyConnection:
+    """Read-write DuckDB connection for ingest."""
+    return connect(DB_PATH)
+
+
+# ── Bootstrap data builder ──────────────────────────────────────────────────
+def build_bootstrap_data(period: str | None = None) -> dict[str, Any]:
+    """Produce the shape that window.AEUF_BOOT needs to satisfy the bundle's JS.
+
+    `period` is a YYYY-MM string (e.g. "2026-04") to scope every aggregate
+    to a single billing month, or None / "all" for the full data window.
+    """
+    conn = _get_conn()
+    try:
+        # Resolve the period filter once; every query then reuses it. Empty
+        # bounds (full window) → SQL predicates fall back to no-op.
+        p_start, p_end = period_bounds(period) if period and period != "all" else (None, None)
+        period_clause   = "(? IS NULL OR event_date >= ?) AND (? IS NULL OR event_date <= ?)"
+        period_params   = [p_start, p_start, p_end, p_end]
+        all_periods     = list_periods(conn)
+        # Practices (with colours + design pill classes)
+        practices = []
+        for r in conn.execute(
+            "SELECT name, display_name, colour FROM practices ORDER BY display_name"
+        ).fetchall():
+            slug, display, colour = r[0], r[1], (r[2] or "#94A3B8")
+            practices.append({
+                "id":         PRACTICE_PILL.get(slug, slug),
+                "slug":       slug,
+                "name":       display,
+                "short":      slug.upper().replace("-", "")[:4],
+                "color":      colour,
+                "pillClass":  f"pill-{PRACTICE_PILL.get(slug, slug)}",
+            })
+        slug_to_id = {p["slug"]: p["id"] for p in practices}
+
+        # Top totals — scoped to the selected period if one is set.
+        totals_row = conn.execute(
+            f"""
+            SELECT
+                COUNT(DISTINCT canonical_user_key)               AS users,
+                COALESCE(SUM(native_cost_usd), 0)                AS native_usd,
+                COALESCE(SUM(normalised_cost_usd), 0)            AS norm_usd,
+                MIN(event_date)                                  AS d0,
+                MAX(event_date)                                  AS d1
+            FROM unified_user_costs
+            WHERE {period_clause}
+            """, period_params,
+        ).fetchone()
+        total_users   = int(totals_row[0] or 0)
+        native_total  = float(totals_row[1] or 0)
+        norm_total    = float(totals_row[2] or 0)
+        d0, d1        = totals_row[3], totals_row[4]
+
+        # Per-vendor totals (scoped)
+        vendor_split = []
+        for r in conn.execute(
+            f"""
+            SELECT vendor,
+                   COUNT(DISTINCT canonical_user_key) AS users,
+                   COUNT(*) AS events,
+                   COALESCE(SUM(native_cost_usd), 0) AS spend
+            FROM unified_user_costs WHERE {period_clause}
+            GROUP BY vendor ORDER BY 4 DESC
+            """, period_params,
+        ).fetchall():
+            vendor_split.append({
+                "vendor": r[0], "users": int(r[1] or 0),
+                "events": int(r[2] or 0), "spend": float(r[3] or 0),
+            })
+        copilot_users = next((v["users"] for v in vendor_split if v["vendor"] == "copilot"), 0)
+        cc_users      = next((v["users"] for v in vendor_split if v["vendor"] == "claude-code"), 0)
+        spend_copilot = next((v["spend"] for v in vendor_split if v["vendor"] == "copilot"), 0.0)
+        spend_cc      = next((v["spend"] for v in vendor_split if v["vendor"] == "claude-code"), 0.0)
+
+        # Plan mix (CC only) — scoped
+        plan_mix = []
+        for r in conn.execute(
+            f"""
+            SELECT u.plan_type AS plan,
+                   COUNT(DISTINCT u.user_key) AS users,
+                   COALESCE(SUM(e.native_cost_usd), 0) AS spend
+            FROM users u
+            LEFT JOIN events e ON e.actor_id = u.actor_id AND e.vendor = u.vendor
+                AND {period_clause}
+            WHERE u.vendor = 'claude-code' AND u.plan_type IS NOT NULL
+            GROUP BY u.plan_type ORDER BY 3 DESC
+            """, period_params,
+        ).fetchall():
+            plan_mix.append({
+                "plan": r[0], "users": int(r[1] or 0), "spend": float(r[2] or 0),
+            })
+
+        # Models (top by spend across both vendors) — scoped
+        models = []
+        for r in conn.execute(
+            f"""
+            SELECT vendor, model, COALESCE(SUM(native_cost_usd),0) AS spend
+            FROM unified_user_costs WHERE {period_clause}
+            GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 16
+            """, period_params,
+        ).fetchall():
+            models.append({"vendor": r[0], "model": r[1], "spend": float(r[2] or 0)})
+
+        # Weekly trend (14 most-recent weeks, per vendor)
+        weekly_rows = conn.execute(
+            """
+            SELECT date_trunc('week', event_date)::DATE AS w,
+                   vendor,
+                   COALESCE(SUM(native_cost_usd),0) AS spend
+            FROM unified_user_costs
+            GROUP BY 1, 2 ORDER BY 1
+            """
+        ).fetchall()
+        by_week: dict[str, dict[str, float]] = {}
+        for w, v, s in weekly_rows:
+            wk = w.isoformat() if hasattr(w, "isoformat") else str(w)
+            by_week.setdefault(wk, {"week": wk, "copilot": 0.0, "claude-code": 0.0})
+            by_week[wk][v] = float(s or 0)
+        weeks = list(by_week.values())[-14:]
+        for w in weeks:  # ensure both keys exist
+            w.setdefault("copilot", 0)
+            w.setdefault("claude-code", 0)
+
+        # Per-practice rollup — scoped
+        practice_rollup = []
+        rollup_rows = conn.execute(
+            f"""
+            SELECT practice,
+                   vendor,
+                   COUNT(DISTINCT canonical_user_key) AS users,
+                   COALESCE(SUM(native_cost_usd),0) AS spend
+            FROM unified_user_costs
+            WHERE practice IS NOT NULL AND {period_clause}
+            GROUP BY 1, 2
+            """, period_params,
+        ).fetchall()
+        per_practice: dict[str, dict] = {}
+        for prac, vendor, _u, s in rollup_rows:
+            d = per_practice.setdefault(prac, {"slug": prac, "users": 0, "spend": 0.0,
+                                               "spend_copilot": 0.0, "spend_cc": 0.0,
+                                               "user_keys": set()})
+            d[f"spend_{'copilot' if vendor=='copilot' else 'cc'}"] += float(s or 0)
+            d["spend"] += float(s or 0)
+        # distinct user counts per practice (use canonical key from the view
+        # so duplicate Copilot+Claude users for the same person count once)
+        user_count_rows = conn.execute(
+            f"SELECT practice, COUNT(DISTINCT canonical_user_key) FROM unified_user_costs "
+            f"WHERE practice IS NOT NULL AND {period_clause} GROUP BY 1",
+            period_params,
+        ).fetchall()
+        for prac, n in user_count_rows:
+            if prac in per_practice:
+                per_practice[prac]["users"] = int(n or 0)
+            else:
+                per_practice[prac] = {"slug": prac, "users": int(n or 0), "spend": 0.0,
+                                      "spend_copilot": 0.0, "spend_cc": 0.0, "user_keys": set()}
+        for slug, d in per_practice.items():
+            p_info = next((p for p in practices if p["slug"] == slug), None)
+            practice_rollup.append({
+                "id":   p_info["id"]   if p_info else slug,
+                "slug": slug,
+                "name": p_info["name"] if p_info else slug,
+                "color":     p_info["color"] if p_info else "#94A3B8",
+                "pillClass": p_info["pillClass"] if p_info else "pill-slate",
+                "short":     p_info["short"] if p_info else slug.upper()[:4],
+                "users": d["users"],
+                "spend": d["spend"],
+                "spend_copilot": d["spend_copilot"],
+                "spend_cc":      d["spend_cc"],
+            })
+
+        # Users — every user with rolled-up totals + token shape, scoped to period
+        user_rows = conn.execute(
+            f"""
+            SELECT u.user_key,
+                   MAX(u.display_name)                 AS display_name,
+                   MAX(u.practice)                     AS practice_slug,
+                   STRING_AGG(DISTINCT u.vendor, ',')   AS vendors,
+                   MAX(CASE WHEN u.vendor='claude-code' THEN u.plan_type END) AS plan_cc,
+                   COALESCE(SUM(e.native_cost_usd), 0) AS spend_total,
+                   COALESCE(SUM(CASE WHEN e.vendor='copilot'     THEN e.native_cost_usd END), 0) AS spend_copilot,
+                   COALESCE(SUM(CASE WHEN e.vendor='claude-code' THEN e.native_cost_usd END), 0) AS spend_cc,
+                   COUNT(e.source_row_hash)             AS events,
+                   COALESCE(SUM(e.input_tokens), 0)    AS input_tokens,
+                   COALESCE(SUM(e.output_tokens), 0)   AS output_tokens,
+                   COALESCE(SUM(e.cache_read_tokens), 0) AS cache_read,
+                   COALESCE(SUM(e.cache_creation_tokens), 0) AS cache_creation
+            FROM users u
+            LEFT JOIN events e ON e.actor_id = u.actor_id AND e.vendor = u.vendor
+                AND {period_clause}
+            GROUP BY u.user_key
+            """, period_params,
+        ).fetchall()
+
+        # Per-user model + agent_kind splits from real events. agent_kind for
+        # Copilot is the closest signal to "where the request came from" since
+        # the CSV doesn't expose IDE/editor source per row — it distinguishes
+        # interactive / coding-agent / code-review / auto-routed.
+        per_user_model_rows = conn.execute(
+            f"""
+            SELECT u.user_key, e.vendor, e.model,
+                   COALESCE(SUM(e.native_cost_usd), 0) AS spend,
+                   COUNT(*) AS events
+            FROM users u
+            JOIN events e ON e.actor_id = u.actor_id AND e.vendor = u.vendor
+            WHERE {period_clause}
+            GROUP BY 1, 2, 3
+            """, period_params,
+        ).fetchall()
+        per_user_models: dict[str, list[dict]] = {}
+        for uk, vendor, model, spend, evs in per_user_model_rows:
+            per_user_models.setdefault(uk, []).append({
+                "model": model, "vendor": vendor,
+                "spend": float(spend or 0), "events": int(evs or 0),
+            })
+
+        per_user_agent_rows = conn.execute(
+            f"""
+            SELECT u.user_key, e.vendor, e.agent_kind,
+                   COALESCE(SUM(e.native_cost_usd), 0) AS spend,
+                   COUNT(*) AS events
+            FROM users u
+            JOIN events e ON e.actor_id = u.actor_id AND e.vendor = u.vendor
+            WHERE {period_clause}
+            GROUP BY 1, 2, 3
+            """, period_params,
+        ).fetchall()
+        per_user_agents: dict[str, list[dict]] = {}
+        for uk, vendor, agent, spend, evs in per_user_agent_rows:
+            per_user_agents.setdefault(uk, []).append({
+                "agent_kind": agent, "vendor": vendor,
+                "spend": float(spend or 0), "events": int(evs or 0),
+            })
+        users = []
+        for r in user_rows:
+            (uk, dn, pr_slug, vendors_s, plan_cc, st_total, st_cp, st_cc, evs,
+             inp, outp, cr, cc) = r
+            vendor_list = [v for v in (vendors_s or "").split(",") if v]
+            # opus_share: per-user fraction of CC spend on opus models
+            opus_share = 0.0
+            if st_cc and st_cc > 0:
+                op_row = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(e.native_cost_usd),0)
+                    FROM unified_user_costs e
+                    WHERE e.user_key = ? AND e.vendor='claude-code' AND lower(e.model) LIKE '%opus%'
+                    """, [uk]
+                ).fetchone()
+                opus_share = float(op_row[0] or 0) / float(st_cc)
+            users.append({
+                "user_key":      uk,
+                "display_name":  dn,
+                "practice_id":   slug_to_id.get(pr_slug or "", pr_slug),
+                "practice_slug": pr_slug,
+                "vendors":       vendor_list,
+                "plan_cc":       plan_cc,
+                "spend_total":   float(st_total or 0),
+                "spend_copilot": float(st_cp or 0),
+                "spend_cc":      float(st_cc or 0),
+                "events":        int(evs or 0),
+                "input_tokens":  int(inp or 0),
+                "output_tokens": int(outp or 0),
+                "cache_read":    int(cr or 0),
+                "cache_creation": int(cc or 0),
+                "opus_share":    opus_share,
+                # Real per-user breakdowns from events (replaces the hard-coded
+                # split that used to live in data.js).
+                "model_split":   sorted(per_user_models.get(uk, []), key=lambda m: -m["spend"]),
+                "agent_split":   sorted(per_user_agents.get(uk, []), key=lambda a: -a["spend"]),
+            })
+        # Compute per-user daily CV for the variance signal
+        daily_rows = conn.execute(
+            """
+            SELECT user_key, event_date, SUM(native_cost_usd) AS daily
+            FROM unified_user_costs
+            GROUP BY 1, 2
+            """
+        ).fetchall()
+        per_user_daily: dict[str, list[float]] = {}
+        for uk, _d, daily in daily_rows:
+            per_user_daily.setdefault(uk, []).append(float(daily or 0))
+        for u in users:
+            arr = per_user_daily.get(u["user_key"], [])
+            if len(arr) >= 2 and statistics.mean(arr) > 0:
+                u["variance_cv"] = statistics.stdev(arr) / statistics.mean(arr)
+            else:
+                u["variance_cv"] = 0.0
+        users.sort(key=lambda u: -u["spend_total"])
+
+        # Recent uploads (real ingest history if any)
+        uploads = []
+        for r in conn.execute(
+            """
+            SELECT started_at, file_name, vendor, rows_ingested, status, error_msg
+            FROM ingest_runs
+            ORDER BY started_at DESC LIMIT 12
+            """
+        ).fetchall():
+            uploads.append({
+                "ts":     r[0].strftime("%Y-%m-%d %H:%M") if r[0] else "",
+                "file":   r[1],
+                "vendor": r[2],
+                "rows":   int(r[3] or 0),
+                "status": r[4],
+                "note":   r[5] or "",
+            })
+
+        # Billing breakdown (current model + usage-based model) — the headline
+        # cost numbers. native/normalised stay available as diagnostics. The
+        # bill is computed for the selected period so per-period overrides
+        # (e.g. consumed_aics_override) apply.
+        billing = billing_to_dict(compute_bill(conn, period_start=p_start, period_end=p_end))
+
+        return {
+            "practices": practices,
+            "totals": {
+                "users":          total_users,
+                "native_usd":     native_total,
+                "normalised_usd": norm_total,
+                "avg_per_user":   (native_total / total_users) if total_users else 0,
+                "period":         f"{d0} → {d1}" if d0 else "",
+                "spend_copilot":  spend_copilot,
+                "spend_cc":       spend_cc,
+                "copilot_users":  copilot_users,
+                "cc_users":       cc_users,
+            },
+            "billing":          billing,
+            "vendor_split":     vendor_split,
+            "plan_mix":         plan_mix,
+            "models":           models,
+            "weeks":            weeks,
+            "practice_rollup":  practice_rollup,
+            "users":            users,
+            "uploads":          uploads,
+            "period":           {
+                "current":  period or "all",
+                "options":  all_periods,
+            },
+            "optimisations":    [
+                {"code": o.code, "label": o.label, "short": o.short,
+                 "default": o.default_savings, "applies": o.applies_to}
+                for o in OPTIMISATIONS
+            ],
+        }
+    finally:
+        conn.close()
+
+
+# ── HTML page serving ───────────────────────────────────────────────────────
+_DATA_SCRIPT_RE   = re.compile(r'<script\s+src="assets/data\.js"[^>]*></script>', re.IGNORECASE)
+# Match every locally-served assets/<name>.js so we can append a cache-busting
+# query param. Without this, browsers happily hold the previous build's JS
+# after a server restart, which manifests as render() throwing when it tries
+# to call a function the old bundle never exported (e.g. F.billingForecast).
+_ASSET_SCRIPT_RE  = re.compile(r'<script\s+src="(assets/[^"?]+\.js)"\s*></script>', re.IGNORECASE)
+
+
+def _asset_version() -> str:
+    """Cache-bust key — newest mtime across the assets dir. Changes on every
+    deploy, but stays stable within a build so browsers can revalidate cleanly."""
+    try:
+        mt = max(p.stat().st_mtime for p in (STATIC_DIR / "assets").iterdir() if p.is_file())
+        return str(int(mt))
+    except (OSError, ValueError):
+        return str(int(time.time()))
+
+
+def _render_page(filename: str, period: str | None = None) -> str:
+    """Read a bundle HTML page, inject a bootstrap <script> block before data.js,
+    and append a cache-busting `?v=<asset-mtime>` to every local script tag.
+    `period` (YYYY-MM) scopes every bootstrap aggregate to a single month."""
+    html_path = STATIC_DIR / filename
+    if not html_path.exists():
+        raise HTTPException(404, f"page {filename} not found")
+    html = html_path.read_text(encoding="utf-8")
+    boot = build_bootstrap_data(period=period)
+    version = _asset_version()
+    boot_js = (
+        '<script>'
+        f'window.AEUF_BOOT = {json.dumps(boot, default=str)};'
+        '</script>\n  '
+    )
+    replacement = boot_js + f'<script src="assets/data.js?v={version}"></script>'
+    html, n = _DATA_SCRIPT_RE.subn(lambda _m: replacement, html)
+    # Stamp every other locally-loaded JS (charts, forecast, shell) with the
+    # same version so they all invalidate together.
+    html = _ASSET_SCRIPT_RE.sub(rf'<script src="\1?v={version}"></script>', html)
+    return html
+
+
+app = FastAPI(title="AEUF Cost Forecaster")
+app.middleware("http")(auth_middleware)
+
+app.mount("/assets", StaticFiles(directory=str(STATIC_DIR / "assets")), name="assets")
+
+
+@app.get("/health")
+def health() -> dict:
+    """Container Apps readiness probe. Returns 200 once the events table is initialised."""
+    try:
+        conn = _get_conn()
+        try:
+            conn.execute("SELECT 1 FROM events LIMIT 1")
+        finally:
+            conn.close()
+        return {"status": "ok"}
+    except Exception as e:
+        return {"status": "starting", "detail": str(e)[:120]}
+
+
+@app.on_event("startup")
+def _ensure_schema_on_startup() -> None:
+    """Make sure events + identity + pricing tables exist before any request."""
+    conn = _get_rw_conn()
+    try:
+        ensure_events_schema(conn)
+        ensure_identity_schema(conn)
+    finally:
+        conn.close()
+
+
+@app.get("/", response_class=HTMLResponse)
+def root(period: str | None = None) -> str:
+    return _render_page("enterprise.html", period=period)
+
+
+@app.get("/{page_name}.html", response_class=HTMLResponse)
+def page(page_name: str, period: str | None = None) -> str:
+    return _render_page(f"{page_name}.html", period=period)
+
+
+# ── Ingest endpoints (real backend) ─────────────────────────────────────────
+def _new_ingest_id() -> str:
+    return f"ts-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+
+
+def _auto_create_users_from_events(conn, vendor: str) -> int:
+    """For any actor_id in events that doesn't have a matching users row, create one.
+
+    Default attribution:
+        user_key     = the full actor_id  (each org-instance is its own user, so
+                       the same username under multiple orgs creates distinct
+                       rows — no data loss in the unified_user_costs JOIN)
+        display_name = username (with " (<org>)" suffix when org != '_')
+        plan_type    = 'enterprise' for copilot / 'max' for claude-code
+        practice     = NULL — admin assigns via Admin > Users
+
+    Returns the number of users created. Use ON CONFLICT DO NOTHING for
+    re-ingest idempotency.
+    """
+    new_users = conn.execute(
+        f"""
+        SELECT DISTINCT e.actor_id,
+               regexp_extract(e.actor_id, ':([^:]+)$', 1)    AS username,
+               regexp_extract(e.actor_id, '^[^:]+:([^:]+):', 1) AS org
+        FROM events e
+        LEFT JOIN users u ON u.actor_id = e.actor_id AND u.vendor = e.vendor
+        WHERE e.vendor = '{vendor}' AND u.user_key IS NULL
+        """
+    ).fetchall()
+    if not new_users:
+        return 0
+    plan_default = "enterprise" if vendor == "copilot" else "max"
+    rows = []
+    for actor_id, username, org in new_users:
+        if not username:
+            continue
+        # Display name strips repetition: just username when no org or org == '_',
+        # otherwise "username (org)" for the dashboard's user picker.
+        if org and org != "_":
+            display = f"{username} ({org})"
+        else:
+            display = username.replace("_", " ").title()
+        rows.append((actor_id, display, vendor, actor_id, plan_default, None))
+    conn.executemany(
+        "INSERT INTO users (user_key, display_name, vendor, actor_id, plan_type, practice) "
+        "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        rows,
+    )
+    return len(rows)
+
+
+@app.post("/api/ingest/copilot")
+async def ingest_copilot(file: UploadFile = File(...)) -> dict:
+    """Ingest a Copilot CSV via the existing adapter."""
+    ingest_id = _new_ingest_id()
+    upload_dir = UPLOAD_ROOT / ingest_id
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    target = upload_dir / file.filename
+    content = await file.read()
+    target.write_bytes(content)
+    started = datetime.now()
+    conn = _get_rw_conn()
+    try:
+        ensure_events_schema(conn)
+        ensure_identity_schema(conn)
+        df = cp_ingest(target, source=f"copilot:{file.filename}:{ingest_id}")
+        new_rows, _ = insert_events(conn, df, staging=f"staging_{ingest_id.replace('-', '_')}")
+        cost = float(df["native_cost_usd"].sum())
+        # Auto-create users for any new actor_ids — Copilot CSVs carry many
+        # users per file, so the endpoint reconciles the users table to events.
+        new_users = _auto_create_users_from_events(conn, vendor="copilot")
+        record_ingest_run(
+            conn, ingest_id=ingest_id, file_index=0,
+            started_at=started, completed_at=datetime.now(),
+            vendor="copilot", file_name=file.filename, file_path=str(target),
+            user_key=None, display_name=None, plan_type=None, practice=None,
+            rows_ingested=len(df), new_rows=new_rows,
+            native_cost_usd=cost, status="success", error_msg=None,
+        )
+        # Refresh + normalise
+        pricing_refresh(conn)
+        normalise(conn)
+    finally:
+        conn.close()
+    return {"ingest_id": ingest_id, "rows": len(df), "new_rows": new_rows,
+            "cost": cost, "new_users": new_users}
+
+
+@app.post("/api/ingest/ccusage")
+async def ingest_ccusage(
+    file: UploadFile = File(...),
+    user_key: str = Form(...),
+    display_name: str = Form(...),
+    plan_type: str = Form("max"),
+    practice: str = Form(...),
+) -> dict:
+    """Ingest a ccusage JSON via the existing adapter."""
+    ingest_id = _new_ingest_id()
+    upload_dir = UPLOAD_ROOT / ingest_id
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    target = upload_dir / file.filename
+    content = await file.read()
+    target.write_bytes(content)
+    started = datetime.now()
+    conn = _get_rw_conn()
+    try:
+        ensure_events_schema(conn)
+        ensure_identity_schema(conn)
+        df = cc_ingest(target, actor=user_key, source=f"claude-code:{file.filename}:{ingest_id}")
+        new_rows, _ = insert_events(conn, df, staging=f"staging_{ingest_id.replace('-', '_')}")
+        cost = float(df["native_cost_usd"].sum())
+        upsert_user(
+            conn,
+            user_key=user_key, display_name=display_name,
+            vendor="claude-code", actor_id=f"claude-code:_:{user_key}",
+            plan_type=plan_type, practice=practice,
+        )
+        record_ingest_run(
+            conn, ingest_id=ingest_id, file_index=0,
+            started_at=started, completed_at=datetime.now(),
+            vendor="claude-code", file_name=file.filename, file_path=str(target),
+            user_key=user_key, display_name=display_name,
+            plan_type=plan_type, practice=practice,
+            rows_ingested=len(df), new_rows=new_rows,
+            native_cost_usd=cost, status="success", error_msg=None,
+        )
+        pricing_refresh(conn)
+        normalise(conn)
+    finally:
+        conn.close()
+    return {"ingest_id": ingest_id, "rows": len(df), "new_rows": new_rows, "cost": cost}
+
+
+@app.get("/api/bootstrap")
+def api_bootstrap(period: str | None = None) -> JSONResponse:
+    """JSON-only data feed (alternative to the in-HTML inline)."""
+    return JSONResponse(build_bootstrap_data(period=period))
+
+
+@app.get("/api/periods")
+def api_periods() -> JSONResponse:
+    """List every billing period (YYYY-MM) with data in the events table.
+    Used by the period picker in the global nav."""
+    conn = _get_conn()
+    try:
+        return JSONResponse({"periods": list_periods(conn)})
+    finally:
+        conn.close()
+
+
+@app.get("/api/comparison")
+def api_comparison() -> JSONResponse:
+    """Per-period bill breakdown for the comparison view: every YYYY-MM in
+    the data + a totals row. Reuses compute_bill so per-period overrides
+    (consumed_aics_override, etc.) apply."""
+    conn = _get_conn()
+    try:
+        periods = list_periods(conn)
+        rows = []
+        for p in periods:
+            p_start, p_end = period_bounds(p["period"])
+            b = billing_to_dict(compute_bill(conn, period_start=p_start, period_end=p_end))
+            rows.append({"period": p["period"], **b, "events": p["events"]})
+        # Roll-up across all periods (uses full window, no period filter).
+        all_b = billing_to_dict(compute_bill(conn))
+        return JSONResponse({"periods": rows, "all": all_b})
+    finally:
+        conn.close()
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Admin API — users / files / pricing
+# ═════════════════════════════════════════════════════════════════════════════
+from pydantic import BaseModel  # noqa: E402
+
+from aeuf.core.normalise import normalise as _normalise_events  # noqa: E402
+from aeuf.core.pricing import ensure_pricing_schema_migration  # noqa: E402
+
+
+class UserPatch(BaseModel):
+    display_name: str | None = None
+    plan_type:    str | None = None
+    practice:     str | None = None
+
+
+class PricingPatch(BaseModel):
+    input_cost_per_token:          float | None = None
+    output_cost_per_token:         float | None = None
+    cache_read_cost_per_token:     float | None = None
+    cache_creation_cost_per_token: float | None = None
+
+
+class DiscountPatch(BaseModel):
+    discount_pct: float    # e.g. 22.0 means 22% off the LiteLLM rate
+
+
+@app.get("/api/admin/users", dependencies=[Depends(require_admin)])
+def admin_list_users(q: str = "", practice: str = "", limit: int = 1000) -> JSONResponse:
+    conn = _get_conn()
+    try:
+        where = []
+        params: list = []
+        if q:
+            where.append("(LOWER(u.display_name) LIKE ? OR LOWER(u.user_key) LIKE ?)")
+            params += [f"%{q.lower()}%", f"%{q.lower()}%"]
+        if practice:
+            where.append("u.practice = ?")
+            params.append(practice)
+        clause = ("WHERE " + " AND ".join(where)) if where else ""
+        rows = conn.execute(
+            f"""
+            SELECT u.user_key, MAX(u.display_name) AS display_name,
+                   STRING_AGG(DISTINCT u.vendor, ',') AS vendors,
+                   STRING_AGG(DISTINCT u.plan_type || ' (' || u.vendor || ')', ', ') AS plans_full,
+                   MAX(u.practice) AS practice,
+                   COALESCE(SUM(e.native_cost_usd), 0) AS spend_total,
+                   COUNT(e.source_row_hash) AS events,
+                   MIN(e.event_date) AS first_seen, MAX(e.event_date) AS last_seen
+            FROM users u
+            LEFT JOIN events e ON e.actor_id = u.actor_id AND e.vendor = u.vendor
+            {clause}
+            GROUP BY u.user_key
+            ORDER BY spend_total DESC
+            LIMIT {int(limit)}
+            """,
+            params,
+        ).fetchall()
+        out = [{
+            "user_key": r[0], "display_name": r[1], "vendors": (r[2] or "").split(",") if r[2] else [],
+            "plans": r[3], "practice": r[4],
+            "spend_total": float(r[5] or 0), "events": int(r[6] or 0),
+            "first_seen": str(r[7]) if r[7] else None,
+            "last_seen": str(r[8]) if r[8] else None,
+        } for r in rows]
+        return JSONResponse({"users": out})
+    finally:
+        conn.close()
+
+
+@app.patch("/api/admin/users/{user_key}", dependencies=[Depends(require_admin)])
+def admin_patch_user(user_key: str, patch: UserPatch) -> JSONResponse:
+    conn = _get_rw_conn()
+    try:
+        # Update each vendor-row's editable fields.
+        updates, params = [], []
+        if patch.display_name is not None:
+            updates.append("display_name = ?")
+            params.append(patch.display_name)
+        if patch.plan_type is not None:
+            updates.append("plan_type = ?")
+            params.append(patch.plan_type)
+        if patch.practice is not None:
+            updates.append("practice = ?")
+            params.append(patch.practice)
+        if not updates:
+            return JSONResponse({"updated": 0})
+        params.append(user_key)
+        n = conn.execute(
+            f"UPDATE users SET {', '.join(updates)} WHERE user_key = ?", params
+        ).fetchall()
+        return JSONResponse({"updated": "ok"})
+    finally:
+        conn.close()
+
+
+@app.delete("/api/admin/users/{user_key}", dependencies=[Depends(require_admin)])
+def admin_delete_user(user_key: str, drop_events: bool = True) -> JSONResponse:
+    conn = _get_rw_conn()
+    try:
+        if drop_events:
+            conn.execute(
+                "DELETE FROM events WHERE actor_id IN "
+                "(SELECT actor_id FROM users WHERE user_key = ?)",
+                [user_key],
+            )
+        conn.execute("DELETE FROM users WHERE user_key = ?", [user_key])
+        return JSONResponse({"deleted": user_key, "events_dropped": bool(drop_events)})
+    finally:
+        conn.close()
+
+
+@app.get("/api/admin/ingests", dependencies=[Depends(require_admin)])
+def admin_list_ingests(limit: int = 200) -> JSONResponse:
+    conn = _get_conn()
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT ingest_id, file_index, started_at, completed_at,
+                   vendor, file_name, file_path, user_key, display_name, plan_type, practice,
+                   rows_ingested, new_rows, native_cost_usd, status, error_msg
+            FROM ingest_runs
+            ORDER BY started_at DESC
+            LIMIT {int(limit)}
+            """
+        ).fetchall()
+        out = [{
+            "ingest_id": r[0], "file_index": r[1],
+            "started_at": str(r[2]) if r[2] else None,
+            "completed_at": str(r[3]) if r[3] else None,
+            "vendor": r[4], "file_name": r[5], "file_path": r[6],
+            "user_key": r[7], "display_name": r[8], "plan_type": r[9], "practice": r[10],
+            "rows_ingested": int(r[11] or 0), "new_rows": int(r[12] or 0),
+            "native_cost_usd": float(r[13] or 0),
+            "status": r[14], "error_msg": r[15],
+        } for r in rows]
+        return JSONResponse({"ingests": out})
+    finally:
+        conn.close()
+
+
+@app.delete("/api/admin/ingests/{ingest_id}", dependencies=[Depends(require_admin)])
+def admin_delete_ingest(ingest_id: str) -> JSONResponse:
+    """Delete every event whose source mentions this ingest_id, plus the ingest record."""
+    conn = _get_rw_conn()
+    try:
+        events_deleted = conn.execute(
+            "DELETE FROM events WHERE source LIKE ?", [f"%{ingest_id}%"]
+        ).fetchall()
+        conn.execute("DELETE FROM ingest_runs WHERE ingest_id = ?", [ingest_id])
+        return JSONResponse({"deleted_ingest": ingest_id})
+    finally:
+        conn.close()
+
+
+@app.get("/api/admin/pricing", dependencies=[Depends(require_admin)])
+def admin_list_pricing() -> JSONResponse:
+    conn = _get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT vendor, model,
+                   input_cost_per_token, output_cost_per_token,
+                   cache_read_cost_per_token, cache_creation_cost_per_token,
+                   original_input_cost_per_token, original_output_cost_per_token,
+                   original_cache_read_cost_per_token, original_cache_creation_cost_per_token,
+                   source_kind, discount_pct,
+                   matched_litellm_key, source, updated_at
+            FROM pricing
+            ORDER BY vendor, model
+            """
+        ).fetchall()
+        out = []
+        for r in rows:
+            out.append({
+                "vendor": r[0], "model": r[1],
+                "input_cost_per_token":          r[2],
+                "output_cost_per_token":         r[3],
+                "cache_read_cost_per_token":     r[4],
+                "cache_creation_cost_per_token": r[5],
+                "original_input_cost_per_token":          r[6],
+                "original_output_cost_per_token":         r[7],
+                "original_cache_read_cost_per_token":     r[8],
+                "original_cache_creation_cost_per_token": r[9],
+                "source_kind":         r[10] or "litellm",
+                "discount_pct":        float(r[11] or 0),
+                "matched_litellm_key": r[12],
+                "source":              r[13],
+                "updated_at":          str(r[14]) if r[14] else None,
+            })
+        return JSONResponse({"pricing": out})
+    finally:
+        conn.close()
+
+
+@app.patch("/api/admin/pricing/{vendor}/{model:path}", dependencies=[Depends(require_admin)])
+def admin_patch_pricing(vendor: str, model: str, patch: PricingPatch) -> JSONResponse:
+    conn = _get_rw_conn()
+    try:
+        ensure_pricing_schema_migration(conn)
+        updates, params = [], []
+        for col in ("input_cost_per_token", "output_cost_per_token",
+                    "cache_read_cost_per_token", "cache_creation_cost_per_token"):
+            v = getattr(patch, col)
+            if v is not None:
+                updates.append(f"{col} = ?")
+                params.append(float(v))
+        if not updates:
+            return JSONResponse({"updated": 0})
+        updates += ["source_kind = ?", "discount_pct = ?", "updated_at = ?"]
+        params  += ["manual", 0.0, datetime.now()]
+        params  += [vendor, model]
+        conn.execute(
+            f"UPDATE pricing SET {', '.join(updates)} WHERE vendor = ? AND model = ?", params
+        ).fetchall()
+        # Auto-renormalise so events reflect the new rate immediately.
+        _normalise_events(conn)
+        return JSONResponse({"updated": "ok", "vendor": vendor, "model": model})
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/pricing/{vendor}/{model:path}/reset", dependencies=[Depends(require_admin)])
+def admin_pricing_reset(vendor: str, model: str) -> JSONResponse:
+    """Reset a row back to the LiteLLM-fetched original rates."""
+    conn = _get_rw_conn()
+    try:
+        conn.execute(
+            """
+            UPDATE pricing SET
+                input_cost_per_token          = original_input_cost_per_token,
+                output_cost_per_token         = original_output_cost_per_token,
+                cache_read_cost_per_token     = original_cache_read_cost_per_token,
+                cache_creation_cost_per_token = original_cache_creation_cost_per_token,
+                source_kind = 'litellm',
+                discount_pct = 0.0,
+                updated_at  = ?
+            WHERE vendor = ? AND model = ?
+            """, [datetime.now(), vendor, model],
+        )
+        _normalise_events(conn)
+        return JSONResponse({"reset": "ok"})
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/pricing/refresh", dependencies=[Depends(require_admin)])
+def admin_pricing_refresh() -> JSONResponse:
+    conn = _get_rw_conn()
+    try:
+        pricing_refresh(conn)
+        _normalise_events(conn)
+        return JSONResponse({"refreshed": "ok"})
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/pricing/discount/{vendor}", dependencies=[Depends(require_admin)])
+def admin_pricing_vendor_discount(vendor: str, patch: DiscountPatch) -> JSONResponse:
+    """Apply an enterprise discount % to every LiteLLM-sourced row for `vendor`.
+    Manual overrides are left untouched."""
+    conn = _get_rw_conn()
+    try:
+        ensure_pricing_schema_migration(conn)
+        disc = max(0.0, min(float(patch.discount_pct), 100.0))
+        factor = 1.0 - disc / 100.0
+        conn.execute(
+            """
+            UPDATE pricing SET
+                input_cost_per_token          = COALESCE(original_input_cost_per_token, input_cost_per_token) * ?,
+                output_cost_per_token         = COALESCE(original_output_cost_per_token, output_cost_per_token) * ?,
+                cache_read_cost_per_token     = COALESCE(original_cache_read_cost_per_token, cache_read_cost_per_token) * ?,
+                cache_creation_cost_per_token = COALESCE(original_cache_creation_cost_per_token, cache_creation_cost_per_token) * ?,
+                source_kind  = 'discount',
+                discount_pct = ?,
+                updated_at   = ?
+            WHERE vendor = ? AND source_kind != 'manual'
+            """,
+            [factor, factor, factor, factor, disc, datetime.now(), vendor],
+        )
+        _normalise_events(conn)
+        return JSONResponse({"vendor": vendor, "discount_pct": disc})
+    finally:
+        conn.close()
+
+
+# ── Licences config (admin editor) ──────────────────────────────────────────
+class VendorLicenceUpdate(BaseModel):
+    plan_label:                 str | None   = None
+    monthly_fee_per_seat_usd:   float | None = None
+    licence_count:              int   | None = None
+    cost_per_aic_overage_usd:   float | None = None
+    pool_promo:                 int   | None = None
+    pool_standard:              int   | None = None
+    consumed_aics_override:     float | None = None
+    notes:                      str   | None = None
+
+
+class PeriodOverrideUpdate(BaseModel):
+    licence_count:              int   | None = None
+    consumed_aics_override:     float | None = None
+
+
+@app.get("/api/admin/licences", dependencies=[Depends(require_admin)])
+def admin_get_licences() -> JSONResponse:
+    """Return the full licences config (defaults + per-period overrides)."""
+    return JSONResponse(load_billing_config())
+
+
+@app.patch("/api/admin/licences/{vendor}", dependencies=[Depends(require_admin)])
+def admin_patch_licence_defaults(vendor: str, patch: VendorLicenceUpdate) -> JSONResponse:
+    """Update a vendor's *default* config. Per-period overrides go via the
+    sibling endpoint."""
+    cfg = load_billing_config()
+    vendors = cfg.setdefault("vendors", {})
+    v = vendors.setdefault(vendor, {"usage_model": {"pool_per_seat": {}}})
+    if patch.plan_label is not None:
+        v["plan_label"] = patch.plan_label
+    if patch.monthly_fee_per_seat_usd is not None:
+        v["monthly_fee_per_seat_usd"] = patch.monthly_fee_per_seat_usd
+    if patch.licence_count is not None:
+        v["licence_count"] = patch.licence_count
+    if patch.notes is not None:
+        v["notes"] = patch.notes
+    um = v.setdefault("usage_model", {})
+    if patch.cost_per_aic_overage_usd is not None:
+        um["cost_per_aic_overage_usd"] = patch.cost_per_aic_overage_usd
+    pool = um.setdefault("pool_per_seat", {})
+    if patch.pool_promo is not None:
+        pool["promo_through_2026_09_01"] = patch.pool_promo
+    if patch.pool_standard is not None:
+        pool["standard_after_2026_09_01"] = patch.pool_standard
+    if patch.consumed_aics_override is not None:
+        um["consumed_aics_override"] = patch.consumed_aics_override
+    save_billing_config(cfg)
+    return JSONResponse({"updated": vendor, "config": cfg})
+
+
+@app.patch("/api/admin/licences/{vendor}/periods/{period}", dependencies=[Depends(require_admin)])
+def admin_patch_licence_period(vendor: str, period: str, patch: PeriodOverrideUpdate) -> JSONResponse:
+    """Set per-period overrides for a vendor. `period` is a YYYY-MM key."""
+    cfg = load_billing_config()
+    v = cfg.setdefault("vendors", {}).setdefault(vendor, {})
+    periods = v.setdefault("periods", {})
+    p = periods.setdefault(period, {})
+    if patch.licence_count is not None:
+        p["licence_count"] = patch.licence_count
+    if patch.consumed_aics_override is not None:
+        p["consumed_aics_override"] = patch.consumed_aics_override
+    save_billing_config(cfg)
+    return JSONResponse({"updated": f"{vendor}/{period}", "config": cfg})
+
+
+@app.delete("/api/admin/licences/{vendor}/periods/{period}", dependencies=[Depends(require_admin)])
+def admin_delete_licence_period(vendor: str, period: str) -> JSONResponse:
+    """Remove a per-period override so the vendor defaults apply again."""
+    cfg = load_billing_config()
+    periods = ((cfg.get("vendors") or {}).get(vendor) or {}).get("periods") or {}
+    periods.pop(period, None)
+    save_billing_config(cfg)
+    return JSONResponse({"deleted": f"{vendor}/{period}"})
+
+
+# ── GitHub SAML identity sync ───────────────────────────────────────────────
+class IdentitySyncRequest(BaseModel):
+    scope:       str = "org"           # "org" or "enterprise"
+    slug:        str                   # e.g. "acme-apac"
+    token:       str | None = None     # if omitted, falls back to env var
+
+
+@app.post("/api/admin/sync/github-identities", dependencies=[Depends(require_admin)])
+def admin_sync_github_identities(req: IdentitySyncRequest) -> JSONResponse:
+    """Pull (login → SSO email) mappings from GitHub SAML and stamp them on
+    the users table. Once synced, the unified_user_costs view treats users
+    sharing an email as one person across Copilot + Claude Code."""
+    token = req.token or os.environ.get("AEUF_GITHUB_ADMIN_TOKEN")
+    if not token:
+        return JSONResponse(
+            {"error": "no token: supply one in the request body or set "
+                      "AEUF_GITHUB_ADMIN_TOKEN in the Container App env"},
+            status_code=400,
+        )
+    conn = _get_rw_conn()
+    try:
+        result = sync_github_identities(conn, scope=req.scope, slug=req.slug, token=token)
+    finally:
+        conn.close()
+    status = 200 if result.get("status") == "success" else 500
+    return JSONResponse(result, status_code=status)
+
+
+@app.get("/api/admin/sync/github-identities/log", dependencies=[Depends(require_admin)])
+def admin_sync_log(limit: int = 25) -> JSONResponse:
+    """Most-recent identity sync runs (audit trail)."""
+    conn = _get_conn()
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT sync_id, started_at, completed_at, source, scope, target_slug,
+                   fetched, matched, updated, status, error_msg
+            FROM identity_sync_log
+            ORDER BY started_at DESC LIMIT {int(limit)}
+            """
+        ).fetchall()
+        return JSONResponse({"runs": [{
+            "sync_id":      r[0],
+            "started_at":   str(r[1]) if r[1] else None,
+            "completed_at": str(r[2]) if r[2] else None,
+            "source":       r[3], "scope": r[4], "target_slug": r[5],
+            "fetched": int(r[6] or 0), "matched": int(r[7] or 0),
+            "updated": int(r[8] or 0), "status": r[9], "error_msg": r[10],
+        } for r in rows]})
+    finally:
+        conn.close()

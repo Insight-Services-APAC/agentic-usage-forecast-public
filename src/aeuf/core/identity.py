@@ -1,0 +1,245 @@
+"""User identity + practice allocation.
+
+Maps vendor-native `actor_id` values (Copilot 'copilot:org:username', Claude Code
+'claude-code:_:actor') to a canonical `user_key`. A single user appears as one row
+PER VENDOR they use, with practice and plan_type attached.
+
+Design choice: plan_type lives here (per user × vendor), not on events. Plans rarely
+change per-event; if a user upgrades Pro → Max, only this table updates. The
+`unified_user_costs` view joins on (actor_id, vendor) to produce per-user totals.
+"""
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import duckdb
+
+
+def users_ddl(table: str = "users") -> str:
+    return (
+        f"CREATE TABLE IF NOT EXISTS {table} (\n"
+        "    user_key      VARCHAR NOT NULL,\n"
+        "    display_name  VARCHAR NOT NULL,\n"
+        "    vendor        VARCHAR NOT NULL,\n"
+        "    actor_id      VARCHAR NOT NULL,\n"
+        "    plan_type     VARCHAR,\n"
+        "    practice      VARCHAR,\n"
+        # SSO email — single source of truth for cross-vendor identity. Filled
+        # by GitHub SAML sync for Copilot users; supplied at upload time for
+        # Claude Code users. Always lowercased.
+        "    email         VARCHAR,\n"
+        "    PRIMARY KEY (user_key, vendor)\n"
+        ");"
+    )
+
+
+def ensure_users_email_column(conn: duckdb.DuckDBPyConnection) -> None:
+    """Idempotent migration: add `email` column to an existing users table."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+    if "email" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN email VARCHAR")
+
+
+def identity_sync_log_ddl(table: str = "identity_sync_log") -> str:
+    """Audit trail for cross-vendor identity sync runs."""
+    return (
+        f"CREATE TABLE IF NOT EXISTS {table} (\n"
+        "    sync_id       VARCHAR NOT NULL PRIMARY KEY,\n"
+        "    started_at    TIMESTAMP NOT NULL,\n"
+        "    completed_at  TIMESTAMP,\n"
+        "    source        VARCHAR NOT NULL,\n"
+        "    scope         VARCHAR NOT NULL,\n"
+        "    target_slug   VARCHAR NOT NULL,\n"
+        "    fetched       INTEGER,\n"
+        "    matched       INTEGER,\n"
+        "    updated       INTEGER,\n"
+        "    status        VARCHAR NOT NULL,\n"
+        "    error_msg     VARCHAR\n"
+        ");"
+    )
+
+
+def practices_ddl(table: str = "practices") -> str:
+    return (
+        f"CREATE TABLE IF NOT EXISTS {table} (\n"
+        "    name           VARCHAR NOT NULL PRIMARY KEY,\n"
+        "    display_name   VARCHAR NOT NULL,\n"
+        "    colour         VARCHAR,\n"
+        "    owner_name     VARCHAR\n"
+        ");"
+    )
+
+
+def ingest_runs_ddl(table: str = "ingest_runs") -> str:
+    """One row per file processed through the Upload page."""
+    return (
+        f"CREATE TABLE IF NOT EXISTS {table} (\n"
+        "    ingest_id      VARCHAR NOT NULL,\n"
+        "    file_index     INTEGER NOT NULL,\n"
+        "    started_at     TIMESTAMP NOT NULL,\n"
+        "    completed_at   TIMESTAMP,\n"
+        "    vendor         VARCHAR NOT NULL,\n"
+        "    file_name      VARCHAR NOT NULL,\n"
+        "    file_path      VARCHAR NOT NULL,\n"
+        "    user_key       VARCHAR,\n"
+        "    display_name   VARCHAR,\n"
+        "    plan_type      VARCHAR,\n"
+        "    practice       VARCHAR,\n"
+        "    rows_ingested  INTEGER,\n"
+        "    new_rows       INTEGER,\n"
+        "    native_cost_usd DOUBLE,\n"
+        "    status         VARCHAR NOT NULL,\n"
+        "    error_msg      VARCHAR,\n"
+        "    PRIMARY KEY (ingest_id, file_index)\n"
+        ");"
+    )
+
+
+UNIFIED_VIEW_SQL = """
+CREATE OR REPLACE VIEW unified_user_costs AS
+SELECT
+    -- canonical_user_key collapses cross-vendor rows: any users sharing an
+    -- email are treated as the same person; otherwise fall back to user_key.
+    COALESCE(LOWER(u.email), u.user_key) AS canonical_user_key,
+    u.user_key,
+    u.display_name,
+    u.practice,
+    u.plan_type,
+    u.email,
+    e.event_date,
+    e.vendor,
+    e.product,
+    e.agent_kind,
+    e.model,
+    e.sku,
+    e.quantity_requests,
+    e.input_tokens,
+    e.output_tokens,
+    e.cache_read_tokens,
+    e.cache_creation_tokens,
+    e.native_cost_usd,
+    e.normalised_cost_usd,
+    e.source_row_hash
+FROM events e
+JOIN users u ON e.actor_id = u.actor_id AND e.vendor = u.vendor;
+"""
+
+
+def ensure_identity_schema(conn: duckdb.DuckDBPyConnection) -> None:
+    conn.execute(users_ddl())
+    ensure_users_email_column(conn)
+    conn.execute(practices_ddl())
+    conn.execute(ingest_runs_ddl())
+    conn.execute(identity_sync_log_ddl())
+    conn.execute(UNIFIED_VIEW_SQL)
+
+
+def upsert_user(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    user_key: str,
+    display_name: str,
+    vendor: str,
+    actor_id: str,
+    plan_type: str | None,
+    practice: str | None,
+) -> None:
+    """Insert or update one row in users. Idempotent on (user_key, vendor)."""
+    conn.execute(
+        "DELETE FROM users WHERE user_key = ? AND vendor = ?",
+        [user_key, vendor],
+    )
+    conn.execute(
+        "INSERT INTO users (user_key, display_name, vendor, actor_id, plan_type, practice) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        [user_key, display_name, vendor, actor_id, plan_type, practice],
+    )
+
+
+def record_ingest_run(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    ingest_id: str,
+    file_index: int,
+    started_at,
+    completed_at,
+    vendor: str,
+    file_name: str,
+    file_path: str,
+    user_key: str | None,
+    display_name: str | None,
+    plan_type: str | None,
+    practice: str | None,
+    rows_ingested: int,
+    new_rows: int,
+    native_cost_usd: float,
+    status: str,
+    error_msg: str | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO ingest_runs ("
+        "ingest_id, file_index, started_at, completed_at, vendor, file_name, file_path, "
+        "user_key, display_name, plan_type, practice, "
+        "rows_ingested, new_rows, native_cost_usd, status, error_msg"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ingest_id, file_index, started_at, completed_at, vendor, file_name, file_path,
+            user_key, display_name, plan_type, practice,
+            rows_ingested, new_rows, native_cost_usd, status, error_msg,
+        ],
+    )
+
+
+def load_practices_csv(conn: duckdb.DuckDBPyConnection, path: Path | str) -> int:
+    """Load practices.csv into the practices table (truncate-and-replace).
+
+    Supports an optional `colour` column (hex string) used for charts and headers.
+    """
+    conn.execute("DELETE FROM practices")
+    with open(path, encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+    if not rows:
+        return 0
+    conn.executemany(
+        "INSERT INTO practices (name, display_name, colour, owner_name) VALUES (?, ?, ?, ?)",
+        [
+            (
+                r["name"],
+                r["display_name"],
+                (r.get("colour") or "").strip() or None,
+                r.get("owner_name") or None,
+            )
+            for r in rows
+        ],
+    )
+    return len(rows)
+
+
+def load_users_csv(conn: duckdb.DuckDBPyConnection, path: Path | str) -> int:
+    """Load users.csv into the users table (truncate-and-replace).
+
+    users.csv columns:
+      user_key, display_name, vendor, actor_id, plan_type, practice
+    """
+    conn.execute("DELETE FROM users")
+    with open(path, encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+    if not rows:
+        return 0
+    conn.executemany(
+        "INSERT INTO users (user_key, display_name, vendor, actor_id, plan_type, practice) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            (
+                r["user_key"], r["display_name"], r["vendor"], r["actor_id"],
+                r.get("plan_type") or None, r.get("practice") or None,
+            )
+            for r in rows
+        ],
+    )
+    return len(rows)

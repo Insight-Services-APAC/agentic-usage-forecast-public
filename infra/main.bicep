@@ -1,0 +1,366 @@
+// Explicit per IaC-backpressure guidance (no implicit/tenant scope).
+targetScope = 'resourceGroup'
+
+// AEUF Cost Forecaster — production infrastructure (Azure, australiaeast).
+//
+// PHASED DEPLOYMENT
+// =================
+// First deploy:  enableAuth=false  (default)  →  no Easy Auth, relaxed probes
+//   → builds infra, exposes the FQDN
+//   → manually patch Entra App Registration with the FQDN as redirect URI
+//   → first push of real image happens via GitHub Actions
+//
+// Second deploy: enableAuth=true              →  Easy Auth wired, strict probes
+//   → use `infra/deploy.sh phase2` after Entra is patched
+//
+// This split sidesteps the chicken-and-egg of needing the FQDN to register
+// the redirect URI BEFORE the deploy that produces the FQDN, and avoids the
+// AcrPull role propagation lag biting the first revision pull.
+
+@description('Project short name; everything is named after this.')
+param projectName string = 'aeuf'
+
+@description('Azure region for all resources.')
+param location string = 'australiaeast'
+
+@description('Container image to deploy. On first deploy use a placeholder that listens on $AEUF_PORT.')
+param containerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+
+@description('Enable Easy Auth + strict health probes. Set true after the image works AND Entra is patched with the FQDN.')
+param enableAuth bool = false
+
+@description('Entra App Registration clientId for Easy Auth (only used when enableAuth=true).')
+param entraClientId string = ''
+
+@description('Entra tenant ID for Easy Auth.')
+param entraTenantId string = subscription().tenantId
+
+@description('Entra client secret. Only used when enableAuth=true.')
+@secure()
+param entraClientSecret string = ''
+
+@description('Force-admin allow-list for the auth middleware (comma-separated emails). Always includes Ada by default.')
+param forceAdminEmails string = 'ada.lovelace@example.com'
+
+@description('Use Managed Identity for ACR pull + storage blob writes. REQUIRES the deploying account to have Owner or User Access Administrator (so it can create role assignments). Default false uses ACR admin credentials + storage account key — works with plain Contributor.')
+param useManagedIdentity bool = false
+
+@description('GitHub PAT or App token for the SAML identity sync. Needs admin:org for org-scope sync OR read:enterprise for enterprise-scope sync. Leave empty to disable the sync — admin can paste a one-off token in the UI instead.')
+@secure()
+param githubAdminToken string = ''
+
+var prefix = projectName
+var tags = { project: projectName, managedBy: 'bicep' }
+
+// ────────────────────────────────────────────────────────────────────────────
+// Storage
+// ────────────────────────────────────────────────────────────────────────────
+resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: '${prefix}prod${uniqueString(resourceGroup().id)}'
+  location: location
+  tags: tags
+  sku: { name: 'Standard_LRS' }
+  kind: 'StorageV2'
+  properties: {
+    minimumTlsVersion: 'TLS1_2'
+    allowBlobPublicAccess: false
+    supportsHttpsTrafficOnly: true
+    largeFileSharesState: 'Enabled'
+  }
+}
+
+resource fileService 'Microsoft.Storage/storageAccounts/fileServices@2023-05-01' = {
+  parent: storage
+  name: 'default'
+}
+
+resource dataShare 'Microsoft.Storage/storageAccounts/fileServices/shares@2023-05-01' = {
+  parent: fileService
+  name: '${prefix}-data'
+  properties: { shareQuota: 100, enabledProtocols: 'SMB' }
+}
+
+resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
+  parent: storage
+  name: 'default'
+  properties: { deleteRetentionPolicy: { enabled: true, days: 14 } }
+}
+
+resource backupContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: '${prefix}-backups'
+  properties: { publicAccess: 'None' }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// ACR (Standard). adminUserEnabled flips with useManagedIdentity:
+//   - false  → Container App pulls via system identity + AcrPull role
+//   - true   → Container App pulls via username/password (Contributor-friendly)
+// ────────────────────────────────────────────────────────────────────────────
+resource acr 'Microsoft.ContainerRegistry/registries@2023-11-01-preview' = {
+  name: '${prefix}prod${uniqueString(resourceGroup().id)}'
+  location: location
+  tags: tags
+  sku: { name: 'Standard' }
+  properties: {
+    adminUserEnabled: !useManagedIdentity
+    publicNetworkAccess: 'Enabled'
+  }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Telemetry
+// ────────────────────────────────────────────────────────────────────────────
+resource logWorkspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
+  name: '${prefix}-logs'
+  location: location
+  tags: tags
+  properties: { sku: { name: 'PerGB2018' }, retentionInDays: 30 }
+}
+
+resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
+  name: '${prefix}-ai'
+  location: location
+  tags: tags
+  kind: 'web'
+  properties: { Application_Type: 'web', WorkspaceResourceId: logWorkspace.id }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Container Apps Environment + Files storage
+// ────────────────────────────────────────────────────────────────────────────
+resource caEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
+  name: '${prefix}-env'
+  location: location
+  tags: tags
+  properties: {
+    appLogsConfiguration: {
+      destination: 'log-analytics'
+      logAnalyticsConfiguration: {
+        customerId: logWorkspace.properties.customerId
+        sharedKey: listKeys(logWorkspace.id, '2023-09-01').primarySharedKey
+      }
+    }
+  }
+}
+
+resource caEnvStorage 'Microsoft.App/managedEnvironments/storages@2024-03-01' = {
+  parent: caEnv
+  name: '${prefix}-data-storage'
+  properties: {
+    azureFile: {
+      accountName: storage.name
+      accountKey: listKeys(storage.id, '2023-05-01').keys[0].value
+      shareName: dataShare.name
+      accessMode: 'ReadWrite'
+    }
+  }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Container App
+// ────────────────────────────────────────────────────────────────────────────
+// Probe path differs by phase. Phase 1 (no auth) uses tcpSocket so the
+// hello-world bootstrap image passes; phase 2 uses /health (real image).
+var probesPhase1 = [
+  { type: 'Liveness',  tcpSocket: { port: 3420 }, periodSeconds: 30 }
+  { type: 'Readiness', tcpSocket: { port: 3420 }, periodSeconds: 10, initialDelaySeconds: 5 }
+]
+var probesPhase2 = [
+  { type: 'Liveness',  httpGet: { path: '/health', port: 3420 }, periodSeconds: 30 }
+  { type: 'Readiness', httpGet: { path: '/health', port: 3420 }, periodSeconds: 10, initialDelaySeconds: 10 }
+]
+
+// Build secrets and registry config based on mode.
+var entraSecret      = enableAuth ? [ { name: 'entra-client-secret', value: entraClientSecret } ] : []
+var acrPwdSecret     = useManagedIdentity ? [] : [
+  { name: 'acr-pwd', value: listCredentials(acr.id, '2023-11-01-preview').passwords[0].value }
+]
+var storageKeySecret = useManagedIdentity ? [] : [
+  { name: 'storage-account-key', value: listKeys(storage.id, '2023-05-01').keys[0].value }
+]
+var githubTokenSecret = empty(githubAdminToken) ? [] : [
+  { name: 'github-admin-token', value: githubAdminToken }
+]
+var allSecrets = concat(entraSecret, acrPwdSecret, storageKeySecret, githubTokenSecret)
+
+var registryConfig = useManagedIdentity ? [
+  { server: acr.properties.loginServer, identity: 'system' }
+] : [
+  {
+    server: acr.properties.loginServer
+    username: listCredentials(acr.id, '2023-11-01-preview').username
+    passwordSecretRef: 'acr-pwd'
+  }
+]
+
+resource caApp 'Microsoft.App/containerApps@2024-03-01' = {
+  name: '${prefix}-app'
+  location: location
+  tags: tags
+  // System-assigned identity is still useful for Application Insights, etc.,
+  // even in Contributor mode — but we only USE it for ACR pulls in MI mode.
+  identity: { type: 'SystemAssigned' }
+  properties: {
+    managedEnvironmentId: caEnv.id
+    workloadProfileName: 'Consumption'
+    configuration: {
+      activeRevisionsMode: 'Single'
+      ingress: {
+        external: true
+        targetPort: 3420
+        transport: 'auto'
+        allowInsecure: false
+        traffic: [ { latestRevision: true, weight: 100 } ]
+      }
+      registries: registryConfig
+      secrets: allSecrets
+    }
+    template: {
+      containers: [
+        {
+          name: 'aeuf'
+          image: containerImage
+          resources: { cpu: json('0.5'), memory: '1Gi' }
+          env: concat([
+            { name: 'AEUF_DB',                                value: '/data/events.duckdb' }
+            { name: 'AEUF_PORT',                              value: '3420' }
+            { name: 'AEUF_FORCE_ADMINS',                      value: forceAdminEmails }
+            { name: 'AEUF_BU_ROLE_MAPPING',                   value: '/data/bu_role_mapping.csv' }
+            { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING',  value: appInsights.properties.ConnectionString }
+          ], empty(githubAdminToken) ? [] : [
+            { name: 'AEUF_GITHUB_ADMIN_TOKEN', secretRef: 'github-admin-token' }
+          ])
+          probes: enableAuth ? probesPhase2 : probesPhase1
+          volumeMounts: [ { volumeName: 'data', mountPath: '/data' } ]
+        }
+      ]
+      volumes: [
+        { name: 'data', storageType: 'AzureFile', storageName: caEnvStorage.name }
+      ]
+      scale: { minReplicas: 1, maxReplicas: 1 }   // DuckDB single-writer
+    }
+  }
+}
+
+// AcrPull role assignment — only when useManagedIdentity=true.
+// In Contributor mode, the Container App authenticates to ACR via
+// username/passwordSecretRef from the registries config above, so no
+// role assignment is needed.
+var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
+resource acrPullForApp 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (useManagedIdentity) {
+  scope: acr
+  name: guid(acr.id, caApp.id, acrPullRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPullRoleId)
+    principalId: caApp.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Easy Auth (only when enableAuth=true)
+// ────────────────────────────────────────────────────────────────────────────
+resource caAppAuth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = if (enableAuth) {
+  parent: caApp
+  name: 'current'
+  properties: {
+    platform: { enabled: true }
+    globalValidation: {
+      unauthenticatedClientAction: 'RedirectToLoginPage'
+      redirectToProvider: 'azureactivedirectory'
+    }
+    identityProviders: {
+      azureActiveDirectory: {
+        enabled: true
+        registration: {
+          openIdIssuer: 'https://login.microsoftonline.com/${entraTenantId}/v2.0'
+          clientId: entraClientId
+          clientSecretSettingName: 'entra-client-secret'
+        }
+        validation: {
+          allowedAudiences: [ 'api://${entraClientId}' ]
+        }
+      }
+    }
+    login: {
+      tokenStore: { enabled: true }
+      preserveUrlFragmentsForLogins: true
+    }
+  }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Backup Container Apps Job (daily snapshot of DuckDB → blob).
+// Auth model flips with useManagedIdentity:
+//   - true  → managed identity + Storage Blob Data Contributor + --auth-mode login
+//   - false → storage account key from a Job secret + --account-key (no role assignment)
+// ────────────────────────────────────────────────────────────────────────────
+var backupSecrets = useManagedIdentity ? [] : [
+  { name: 'storage-account-key', value: listKeys(storage.id, '2023-05-01').keys[0].value }
+]
+var backupBashMI = 'set -euo pipefail; az login --identity > /dev/null; TS=$(date +%Y%m%d-%H%M%S); cp /data/events.duckdb /tmp/events-$TS.duckdb && az storage blob upload --account-name ${storage.name} --container-name ${backupContainer.name} --file /tmp/events-$TS.duckdb --name events-$TS.duckdb --auth-mode login --overwrite && echo "backup ok: events-$TS.duckdb"'
+var backupBashKey = 'set -euo pipefail; TS=$(date +%Y%m%d-%H%M%S); cp /data/events.duckdb /tmp/events-$TS.duckdb && az storage blob upload --account-name ${storage.name} --container-name ${backupContainer.name} --file /tmp/events-$TS.duckdb --name events-$TS.duckdb --account-key "$STORAGE_KEY" --overwrite && echo "backup ok: events-$TS.duckdb"'
+var backupEnv = useManagedIdentity ? [] : [ { name: 'STORAGE_KEY', secretRef: 'storage-account-key' } ]
+
+resource caBackupJob 'Microsoft.App/jobs@2024-03-01' = {
+  name: '${prefix}-backup'
+  location: location
+  tags: tags
+  // Identity only useful in MI mode; harmless in key mode.
+  identity: useManagedIdentity ? { type: 'SystemAssigned' } : { type: 'None' }
+  properties: {
+    environmentId: caEnv.id
+    configuration: {
+      triggerType: 'Schedule'
+      replicaTimeout: 600
+      scheduleTriggerConfig: {
+        cronExpression: '0 18 * * *'   // 18:00 UTC = 04:00 AEST
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      secrets: backupSecrets
+    }
+    template: {
+      containers: [
+        {
+          name: 'backup'
+          image: 'mcr.microsoft.com/azure-cli:latest'
+          command: [ '/bin/bash', '-c' ]
+          args: [ useManagedIdentity ? backupBashMI : backupBashKey ]
+          env: backupEnv
+          resources: { cpu: json('0.25'), memory: '0.5Gi' }
+          volumeMounts: [ { volumeName: 'data', mountPath: '/data' } ]
+        }
+      ]
+      volumes: [
+        { name: 'data', storageType: 'AzureFile', storageName: caEnvStorage.name }
+      ]
+    }
+  }
+}
+
+// Storage Blob Data Contributor — only when useManagedIdentity=true.
+var blobContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+resource backupJobBlobAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (useManagedIdentity) {
+  scope: storage
+  name: guid(storage.id, caBackupJob.id, blobContributorRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', blobContributorRoleId)
+    principalId: caBackupJob.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Outputs
+// ────────────────────────────────────────────────────────────────────────────
+output appFqdn            string = caApp.properties.configuration.ingress.fqdn
+output appUrl             string = 'https://${caApp.properties.configuration.ingress.fqdn}'
+output redirectUri        string = 'https://${caApp.properties.configuration.ingress.fqdn}/.auth/login/aad/callback'
+output acrLoginServer     string = acr.properties.loginServer
+output acrName            string = acr.name
+output storageAccount     string = storage.name
+output containerAppName   string = caApp.name
+output enableAuthValue    bool   = enableAuth
+output useManagedIdentity bool   = useManagedIdentity

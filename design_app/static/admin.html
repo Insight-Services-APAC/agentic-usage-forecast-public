@@ -1,0 +1,768 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>AEUF — Admin</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="assets/data.js"></script>
+  <script src="assets/shell.js"></script>
+  <style>
+    .admin-tabs { display: flex; gap: 4px; margin-bottom: 18px; }
+    .admin-tabs button {
+      background: transparent; border: 1px solid var(--b-light); border-radius: 9999px;
+      padding: 8px 18px; font: inherit; font-size: 0.86rem; font-weight: 600;
+      color: var(--t-muted); cursor: pointer; transition: all .15s;
+    }
+    .admin-tabs button:hover { color: var(--t-primary); border-color: var(--b-strong); }
+    .admin-tabs button.active {
+      background: var(--grad-brand-135); color: white; border-color: transparent;
+      box-shadow: 0 4px 14px rgba(212,14,140,0.32);
+    }
+    .pane { display: none; }
+    .pane.active { display: block; }
+
+    .admin-toolbar {
+      display: flex; gap: 12px; align-items: center;
+      margin-bottom: 14px; flex-wrap: wrap;
+    }
+    .admin-toolbar input.input { min-width: 260px; }
+    .admin-toolbar .right { margin-left: auto; display: flex; gap: 8px; }
+
+    /* Bound the admin tables so they don't blow out the page height */
+    .table-scroll {
+      max-height: 560px;
+      overflow-y: auto;
+      border-radius: 8px;
+      border: 1px solid var(--b-light);
+    }
+    .table-scroll .tbl thead th {
+      position: sticky; top: 0; z-index: 1;
+      background: var(--s-card-solid);
+    }
+
+    .pricing-table .src-pill {
+      display: inline-block; padding: 2px 8px; border-radius: 9999px;
+      font-size: 0.66rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+    }
+    .src-litellm  { background: var(--vision-sheer);  color: var(--vision); }
+    .src-manual   { background: var(--harmony-sheer); color: var(--harmony); }
+    .src-discount { background: rgba(34,197,94,0.16); color: var(--success); }
+
+    .rate-cell {
+      width: 110px; text-align: right; padding: 4px 8px;
+      border: 1px solid var(--b-medium); border-radius: 6px;
+      background: var(--s-surface); font-family: 'Cascadia Code', monospace; font-size: 0.78rem;
+      color: var(--t-primary);
+    }
+    .rate-cell:focus { border-color: var(--harmony); box-shadow: 0 0 0 3px rgba(212,14,140,0.12); }
+
+    .action-btn {
+      background: transparent; border: 1px solid var(--b-medium); border-radius: 6px;
+      padding: 4px 10px; font-size: 0.74rem; font-weight: 600; color: var(--t-body); cursor: pointer;
+      transition: all .15s;
+    }
+    .action-btn:hover { color: var(--harmony); border-color: var(--harmony); }
+    .action-btn.danger:hover { color: var(--error); border-color: var(--error); }
+
+    .toast {
+      position: fixed; right: 24px; bottom: 24px;
+      background: var(--s-card-solid); border: 1px solid var(--b-strong); border-left: 4px solid var(--success);
+      border-radius: var(--r-card); box-shadow: var(--sh-deep);
+      padding: 12px 18px; font-size: 0.86rem; color: var(--t-primary);
+      z-index: 10000; animation: fadeUp .25s ease;
+    }
+    .toast.error { border-left-color: var(--error); }
+
+    .vendor-discount-card {
+      background: var(--s-card-glass); border: 1px solid var(--b-light); border-radius: var(--r-card);
+      box-shadow: var(--sh-card); padding: 14px 18px; margin-bottom: 12px;
+      display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    }
+    .vendor-discount-card .vendor-label { font-weight: 700; min-width: 130px; }
+    .vendor-discount-card input[type=range] {
+      flex: 1; min-width: 220px;
+      background-image: linear-gradient(90deg, var(--harmony) var(--p, 0%), var(--b-medium) var(--p, 0%));
+    }
+  </style>
+</head>
+<body data-screen-label="06 Admin">
+  <header id="app-nav"></header>
+
+  <main class="page">
+    <section class="page-header">
+      <div class="titlebox">
+        <div class="crumb">Admin · Configuration</div>
+        <h1>Admin</h1>
+        <div class="divider-bar"></div>
+        <p class="subtitle">
+          Manage user identity, raw uploads, and the pricing table.
+          Pricing edits and vendor discounts auto-renormalise events.
+        </p>
+      </div>
+    </section>
+
+    <div class="admin-tabs" id="admin-tabs">
+      <button class="active" data-pane="users">Users</button>
+      <button data-pane="files">Files &amp; data</button>
+      <button data-pane="pricing">Cost table</button>
+      <button data-pane="licences">Licences</button>
+      <button data-pane="identity">Identity sync</button>
+    </div>
+
+    <!-- ─────────────────────────── Users tab ─────────────────────────── -->
+    <section class="pane active" id="pane-users">
+      <div class="card">
+        <div class="admin-toolbar">
+          <input class="input" id="users-search" placeholder="Search by name or handle…">
+          <select class="input" id="users-practice-filter">
+            <option value="">All business units</option>
+          </select>
+          <div class="right"><span class="text-muted text-sm" id="users-count">0 users</span></div>
+        </div>
+        <div class="table-scroll" style="overflow-x: auto;">
+          <table class="tbl" id="users-table">
+            <thead><tr>
+              <th>User</th><th>Handle</th><th>Business Unit</th><th>Plans</th>
+              <th>Vendors</th><th class="right">Events</th><th class="right">Spend</th><th></th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ─────────────────────── Files &amp; data tab ────────────────────── -->
+    <section class="pane" id="pane-files">
+      <div class="card">
+        <div class="admin-toolbar">
+          <span class="text-muted text-sm">All ingests recorded in <code>ingest_runs</code>.</span>
+        </div>
+        <div class="table-scroll" style="overflow-x: auto;">
+          <table class="tbl" id="ingests-table">
+            <thead><tr>
+              <th>Timestamp</th><th>File</th><th>Vendor</th><th>User</th>
+              <th class="right">Rows</th><th class="right">Cost</th><th>Status</th><th></th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ─────────────────────────── Pricing tab ──────────────────────── -->
+    <section class="pane" id="pane-pricing">
+      <div class="card mb-4">
+        <div class="card-head">
+          <div>
+            <h2>Per-vendor enterprise discount</h2>
+            <div class="text-xs text-muted mt-2">
+              Apply a flat % off the LiteLLM list rates for every model under a vendor.
+              Manual overrides are not affected.
+            </div>
+          </div>
+          <button class="btn btn-ghost" id="refresh-litellm-btn">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            Refresh from LiteLLM
+          </button>
+        </div>
+        <div id="vendor-discount-rows"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Per-model rates</h2>
+            <div class="text-xs text-muted mt-2">
+              Edit a cell to set a <b>manual</b> rate (persists across LiteLLM refreshes).
+              Click <b>Reset</b> to revert to LiteLLM.
+            </div>
+          </div>
+          <span class="text-muted text-sm" id="pricing-count">0 rows</span>
+        </div>
+        <div class="table-scroll" style="overflow-x: auto; max-height: 680px;">
+          <table class="tbl pricing-table" id="pricing-table">
+            <thead><tr>
+              <th>Vendor</th><th>Model</th>
+              <th class="right">Input $/tok</th>
+              <th class="right">Output $/tok</th>
+              <th class="right">Cache read</th>
+              <th class="right">Cache create</th>
+              <th>Source</th><th></th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ────────────────────────── Licences tab ────────────────────────── -->
+    <section class="pane" id="pane-licences">
+      <div class="card mb-4">
+        <div class="card-head">
+          <div>
+            <h2>Per-vendor defaults</h2>
+            <div class="text-xs text-muted mt-2">
+              Subscription fees, licence counts, and AIC pool entitlements that
+              apply to every period unless explicitly overridden below.
+            </div>
+          </div>
+        </div>
+        <div id="lic-vendors"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Per-period overrides</h2>
+            <div class="text-xs text-muted mt-2">
+              For each YYYY-MM, paste GitHub's official <code>consumed AICs</code>
+              number from its billing calculator so the dashboard reconciles
+              with the invoice. Seat-count overrides handle off-cycle joiners/leavers.
+            </div>
+          </div>
+          <button class="btn btn-ghost" id="lic-add-period">+ Add period</button>
+        </div>
+        <div class="table-scroll" style="overflow-x: auto;">
+          <table class="tbl" id="lic-periods">
+            <thead><tr>
+              <th>Vendor</th><th>Period</th>
+              <th class="right">Licence count override</th>
+              <th class="right">Consumed AICs override</th>
+              <th></th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ────────────────────── Identity sync tab ────────────────────── -->
+    <section class="pane" id="pane-identity">
+      <div class="card mb-4">
+        <div class="card-head">
+          <div>
+            <h2>GitHub SAML identity sync</h2>
+            <div class="text-xs text-muted mt-2">
+              Pull <code>login → SSO email</code> mappings from GitHub's GraphQL
+              <code>samlIdentityProvider.externalIdentities</code> so a user
+              who appears under Copilot and Claude collapses to one canonical
+              row in every dashboard view. Requires a PAT or App with
+              <code>admin:org</code> (org scope) or <code>read:enterprise</code>
+              (enterprise scope). The token can be set via the
+              <code>AEUF_GITHUB_ADMIN_TOKEN</code> Container App secret, or
+              entered below for a one-off run (not persisted).
+            </div>
+          </div>
+        </div>
+        <div class="admin-toolbar" style="margin-top: 12px;">
+          <select class="input" id="gh-scope" style="max-width: 160px;">
+            <option value="org" selected>Org scope</option>
+            <option value="enterprise">Enterprise scope</option>
+          </select>
+          <input class="input" id="gh-slug" placeholder="org or enterprise slug, e.g. acme-apac" value="acme-apac" style="min-width: 320px;">
+          <input class="input" id="gh-token" type="password" placeholder="optional: paste PAT (else uses env var)" style="min-width: 320px;">
+          <div class="right">
+            <button class="btn btn-primary" id="gh-sync-btn">Run sync now</button>
+          </div>
+        </div>
+        <div id="gh-sync-result" class="text-xs text-muted" style="margin-top: 10px;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Recent sync runs</h2>
+            <div class="text-xs text-muted mt-2">Last 25 runs from <code>identity_sync_log</code>.</div>
+          </div>
+        </div>
+        <div class="table-scroll" style="overflow-x: auto;">
+          <table class="tbl" id="sync-log-table">
+            <thead><tr>
+              <th>Started</th><th>Source</th><th>Scope</th><th>Slug</th>
+              <th class="right">Fetched</th><th class="right">Matched</th>
+              <th class="right">Rows updated</th><th>Status</th><th>Error</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast-host"></div>
+
+  <script>
+    // ── shell + tabs ────────────────────────────────────────────────────
+    AEUFShell.mount({ page: "admin" });
+
+    document.querySelectorAll('.admin-tabs button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.admin-tabs button').forEach(b => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('.pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + btn.dataset.pane));
+        if (btn.dataset.pane === 'users')    loadUsers();
+        if (btn.dataset.pane === 'files')    loadIngests();
+        if (btn.dataset.pane === 'pricing')  loadPricing();
+        if (btn.dataset.pane === 'licences') loadLicences();
+        if (btn.dataset.pane === 'identity') loadSyncLog();
+      });
+    });
+
+    function toast(msg, kind) {
+      const t = document.createElement('div');
+      t.className = 'toast ' + (kind === 'error' ? 'error' : '');
+      t.textContent = msg;
+      document.getElementById('toast-host').appendChild(t);
+      setTimeout(() => t.remove(), 3000);
+    }
+
+    function fmtUsd(v) { return window.AEUF.fmtUsd(v); }
+    function fmtSci(v) {
+      if (v == null) return '—';
+      if (Math.abs(v) < 1e-3) return v.toExponential(2);
+      return v.toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
+    }
+
+    // ── Users tab ───────────────────────────────────────────────────────
+    let _userCache = [];
+
+    async function loadUsers() {
+      const q = document.getElementById('users-search').value.trim();
+      const pr = document.getElementById('users-practice-filter').value;
+      const url = '/api/admin/users?q=' + encodeURIComponent(q) + '&practice=' + encodeURIComponent(pr) + '&limit=200';
+      const data = await fetch(url).then(r => r.json());
+      _userCache = data.users;
+      const tbody = document.querySelector('#users-table tbody');
+      tbody.innerHTML = data.users.map(u => `
+        <tr data-key="${u.user_key}">
+          <td class="name">${u.display_name || u.user_key}</td>
+          <td><code style="font-size:0.78rem;color:var(--t-muted);">${u.user_key}</code></td>
+          <td>
+            <select class="input" data-field="practice" style="font-size:0.78rem;padding:4px 8px;">
+              ${(window.AEUF.PRACTICES || []).map(p => `<option value="${p.slug || p.id}" ${u.practice === (p.slug || p.id) ? 'selected' : ''}>${p.name}</option>`).join("")}
+            </select>
+          </td>
+          <td><code style="font-size:0.74rem;color:var(--t-muted);">${u.plans || '—'}</code></td>
+          <td>${u.vendors.map(v => `<span class="pill ${v==='copilot'?'indigo':'magenta'}">${v}</span>`).join("")}</td>
+          <td class="right num">${(u.events || 0).toLocaleString()}</td>
+          <td class="right num">${fmtUsd(u.spend_total)}</td>
+          <td class="right">
+            <button class="action-btn" data-act="save">Save</button>
+            <button class="action-btn danger" data-act="delete">Delete</button>
+          </td>
+        </tr>
+      `).join("");
+      document.getElementById('users-count').textContent = data.users.length.toLocaleString() + ' users';
+    }
+
+    document.getElementById('users-search').addEventListener('input', debounce(loadUsers, 200));
+    document.getElementById('users-practice-filter').addEventListener('change', loadUsers);
+
+    document.querySelector('#users-table tbody').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button.action-btn');
+      if (!btn) return;
+      const tr = btn.closest('tr');
+      const userKey = tr.dataset.key;
+      if (btn.dataset.act === 'save') {
+        const practice = tr.querySelector('[data-field="practice"]').value;
+        const r = await fetch(`/api/admin/users/${encodeURIComponent(userKey)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ practice }),
+        });
+        if (r.ok) toast('Saved');
+        else toast('Save failed', 'error');
+      } else if (btn.dataset.act === 'delete') {
+        if (!confirm(`Delete user ${userKey} and all their events?`)) return;
+        const r = await fetch(`/api/admin/users/${encodeURIComponent(userKey)}`, { method: 'DELETE' });
+        if (r.ok) { toast('Deleted'); loadUsers(); }
+        else toast('Delete failed', 'error');
+      }
+    });
+
+    // ── Files tab ──────────────────────────────────────────────────────
+    async function loadIngests() {
+      const data = await fetch('/api/admin/ingests?limit=200').then(r => r.json());
+      const tbody = document.querySelector('#ingests-table tbody');
+      tbody.innerHTML = data.ingests.map(i => `
+        <tr data-id="${i.ingest_id}">
+          <td><code style="font-size:0.78rem;color:var(--t-muted);">${(i.started_at || '').slice(0,19)}</code></td>
+          <td class="name">${i.file_name}</td>
+          <td><span class="pill ${i.vendor==='copilot'?'indigo':'magenta'}">${i.vendor}</span></td>
+          <td>${i.user_key || '<span class="text-faint">—</span>'}</td>
+          <td class="right num">${(i.rows_ingested || 0).toLocaleString()}</td>
+          <td class="right num">${fmtUsd(i.native_cost_usd)}</td>
+          <td>
+            ${i.status === 'success'
+              ? '<span class="pill success">success</span>'
+              : '<span class="pill error">' + i.status + '</span>'}
+          </td>
+          <td class="right">
+            <button class="action-btn danger" data-act="delete-ingest">Delete</button>
+          </td>
+        </tr>
+      `).join("");
+    }
+
+    document.querySelector('#ingests-table tbody').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button.action-btn');
+      if (!btn) return;
+      const tr = btn.closest('tr');
+      const id = tr.dataset.id;
+      if (btn.dataset.act === 'delete-ingest') {
+        if (!confirm(`Delete ingest ${id} and all its events?`)) return;
+        const r = await fetch(`/api/admin/ingests/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        if (r.ok) { toast('Deleted'); loadIngests(); }
+        else toast('Delete failed', 'error');
+      }
+    });
+
+    // ── Pricing tab ────────────────────────────────────────────────────
+    async function loadPricing() {
+      const data = await fetch('/api/admin/pricing').then(r => r.json());
+      const tbody = document.querySelector('#pricing-table tbody');
+      const byVendor = {};
+      for (const p of data.pricing) {
+        if (!byVendor[p.vendor]) byVendor[p.vendor] = { rows: [], discount: 0, hasDiscount: false };
+        byVendor[p.vendor].rows.push(p);
+        if (p.source_kind === 'discount') {
+          byVendor[p.vendor].discount = p.discount_pct;
+          byVendor[p.vendor].hasDiscount = true;
+        }
+      }
+      // Render per-vendor discount sliders
+      const discountHost = document.getElementById('vendor-discount-rows');
+      discountHost.innerHTML = Object.keys(byVendor).map(v => {
+        const d = byVendor[v].discount;
+        const colour = v === 'copilot' ? '#5990f0' : '#d40e8c';
+        return `
+          <div class="vendor-discount-card" data-vendor="${v}">
+            <span class="vendor-label" style="color:${colour}">${v}</span>
+            <input type="range" min="0" max="60" step="1" value="${d}" data-discount-slider
+                   style="--p: ${d/60*100}%;">
+            <span class="num tnum" style="min-width: 60px; text-align: right; font-weight: 700;">
+              <span data-discount-readout>${d.toFixed(0)}</span>% off
+            </span>
+            <button class="btn btn-ghost" data-apply-discount>Apply</button>
+          </div>
+        `;
+      }).join("");
+      discountHost.querySelectorAll('[data-discount-slider]').forEach(s => {
+        s.addEventListener('input', () => {
+          s.style.setProperty('--p', (s.value/60*100) + '%');
+          s.closest('.vendor-discount-card').querySelector('[data-discount-readout]').textContent = s.value;
+        });
+      });
+      discountHost.querySelectorAll('[data-apply-discount]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const card = btn.closest('.vendor-discount-card');
+          const vendor = card.dataset.vendor;
+          const pct = Number(card.querySelector('[data-discount-slider]').value);
+          const r = await fetch(`/api/admin/pricing/discount/${encodeURIComponent(vendor)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ discount_pct: pct }),
+          });
+          if (r.ok) { toast(`Applied ${pct}% discount to ${vendor}`); loadPricing(); }
+          else toast('Apply failed', 'error');
+        });
+      });
+
+      // Render per-row table
+      tbody.innerHTML = data.pricing.map(p => {
+        const srcCls = p.source_kind === 'manual'   ? 'src-manual'
+                     : p.source_kind === 'discount' ? 'src-discount'
+                     : 'src-litellm';
+        const srcLabel = p.source_kind === 'discount'
+          ? `discount −${p.discount_pct.toFixed(0)}%`
+          : p.source_kind;
+        return `
+          <tr data-vendor="${p.vendor}" data-model="${p.model}">
+            <td>
+              <span class="pill ${p.vendor==='copilot'?'indigo':'magenta'}">${p.vendor}</span>
+            </td>
+            <td class="name"><code>${p.model}</code></td>
+            <td class="right"><input class="rate-cell" data-rate="input_cost_per_token" value="${fmtSci(p.input_cost_per_token)}"></td>
+            <td class="right"><input class="rate-cell" data-rate="output_cost_per_token" value="${fmtSci(p.output_cost_per_token)}"></td>
+            <td class="right"><input class="rate-cell" data-rate="cache_read_cost_per_token" value="${fmtSci(p.cache_read_cost_per_token)}"></td>
+            <td class="right"><input class="rate-cell" data-rate="cache_creation_cost_per_token" value="${fmtSci(p.cache_creation_cost_per_token)}"></td>
+            <td><span class="src-pill ${srcCls}">${srcLabel}</span></td>
+            <td class="right">
+              <button class="action-btn" data-act="save-rates">Save</button>
+              <button class="action-btn" data-act="reset-rates" title="Revert to LiteLLM base">Reset</button>
+            </td>
+          </tr>
+        `;
+      }).join("");
+      document.getElementById('pricing-count').textContent = data.pricing.length.toLocaleString() + ' rows';
+    }
+
+    document.getElementById('refresh-litellm-btn').addEventListener('click', async () => {
+      const r = await fetch('/api/admin/pricing/refresh', { method: 'POST' });
+      if (r.ok) { toast('Refreshed from LiteLLM'); loadPricing(); }
+      else toast('Refresh failed', 'error');
+    });
+
+    document.querySelector('#pricing-table tbody').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button.action-btn');
+      if (!btn) return;
+      const tr = btn.closest('tr');
+      const vendor = tr.dataset.vendor;
+      const model  = tr.dataset.model;
+      if (btn.dataset.act === 'save-rates') {
+        const patch = {};
+        tr.querySelectorAll('input.rate-cell').forEach(input => {
+          const v = parseFloat(input.value);
+          if (!isNaN(v)) patch[input.dataset.rate] = v;
+        });
+        const r = await fetch(`/api/admin/pricing/${encodeURIComponent(vendor)}/${encodeURIComponent(model)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        if (r.ok) { toast(`Saved ${model}`); loadPricing(); }
+        else toast('Save failed', 'error');
+      } else if (btn.dataset.act === 'reset-rates') {
+        const r = await fetch(`/api/admin/pricing/${encodeURIComponent(vendor)}/${encodeURIComponent(model)}/reset`, {
+          method: 'POST',
+        });
+        if (r.ok) { toast(`Reset ${model}`); loadPricing(); }
+        else toast('Reset failed', 'error');
+      }
+    });
+
+    function debounce(fn, ms) {
+      let t;
+      return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+    }
+
+    // ── Licences tab ─────────────────────────────────────────────────────
+    let _licConfig = null;
+
+    function fmtNum(v, decimals = 0) {
+      if (v == null || v === '') return '';
+      return Number(v).toLocaleString('en-US', { maximumFractionDigits: decimals });
+    }
+
+    async function loadLicences() {
+      _licConfig = await fetch('/api/admin/licences').then(r => r.json());
+      renderLicenceDefaults();
+      renderLicencePeriods();
+    }
+
+    function renderLicenceDefaults() {
+      const host = document.getElementById('lic-vendors');
+      const vendors = (_licConfig && _licConfig.vendors) || {};
+      host.innerHTML = Object.entries(vendors).map(([vendor, v]) => {
+        const um = v.usage_model || {};
+        const pool = um.pool_per_seat || {};
+        return `
+        <div class="card" style="margin-bottom:12px; background: var(--s-surface);">
+          <div class="card-head">
+            <div>
+              <h3 style="font-size:1.05rem; font-weight:700; color:var(--t-primary);">${v.plan_label || vendor}</h3>
+              <div class="text-xs text-muted mt-2">vendor key: <code>${vendor}</code></div>
+            </div>
+          </div>
+          <div class="grid g-2" style="gap:14px; grid-template-columns: 1fr 1fr;">
+            <label class="text-xs text-muted fw-700" style="display:flex; flex-direction:column; gap:6px;">
+              Plan label
+              <input class="input" data-v="${vendor}" data-k="plan_label" value="${v.plan_label || ''}">
+            </label>
+            <label class="text-xs text-muted fw-700" style="display:flex; flex-direction:column; gap:6px;">
+              Monthly fee per seat (USD)
+              <input class="input" type="number" step="0.01" data-v="${vendor}" data-k="monthly_fee_per_seat_usd" value="${v.monthly_fee_per_seat_usd || ''}">
+            </label>
+            <label class="text-xs text-muted fw-700" style="display:flex; flex-direction:column; gap:6px;">
+              Default licence count
+              <input class="input" type="number" data-v="${vendor}" data-k="licence_count" value="${v.licence_count || ''}">
+            </label>
+            <label class="text-xs text-muted fw-700" style="display:flex; flex-direction:column; gap:6px;">
+              Cost per AIC overage (USD)
+              <input class="input" type="number" step="0.001" data-v="${vendor}" data-k="cost_per_aic_overage_usd" value="${um.cost_per_aic_overage_usd || ''}">
+            </label>
+            <label class="text-xs text-muted fw-700" style="display:flex; flex-direction:column; gap:6px;">
+              Pool per seat — promo (≤ 2026-09-01)
+              <input class="input" type="number" data-v="${vendor}" data-k="pool_promo" value="${pool.promo_through_2026_09_01 || ''}">
+            </label>
+            <label class="text-xs text-muted fw-700" style="display:flex; flex-direction:column; gap:6px;">
+              Pool per seat — standard (after)
+              <input class="input" type="number" data-v="${vendor}" data-k="pool_standard" value="${pool.standard_after_2026_09_01 || ''}">
+            </label>
+          </div>
+          <div style="margin-top:14px; text-align:right;">
+            <button class="btn btn-primary" data-save-vendor="${vendor}">Save ${v.plan_label || vendor} defaults</button>
+          </div>
+        </div>`;
+      }).join('');
+
+      host.querySelectorAll('[data-save-vendor]').forEach(btn => {
+        btn.addEventListener('click', () => saveVendorDefaults(btn.dataset.saveVendor));
+      });
+    }
+
+    async function saveVendorDefaults(vendor) {
+      const inputs = document.querySelectorAll(`[data-v="${vendor}"]`);
+      const body = {};
+      inputs.forEach(i => {
+        const v = i.value.trim();
+        if (v === '') return;
+        body[i.dataset.k] = i.type === 'number' ? Number(v) : v;
+      });
+      const r = await fetch(`/api/admin/licences/${vendor}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (r.ok) { toast(`Saved ${vendor} defaults`); loadLicences(); }
+      else      { toast(`Save failed`, 'error'); }
+    }
+
+    function renderLicencePeriods() {
+      const tbody = document.querySelector('#lic-periods tbody');
+      const rows = [];
+      const vendors = (_licConfig && _licConfig.vendors) || {};
+      Object.entries(vendors).forEach(([vendor, v]) => {
+        const periods = v.periods || {};
+        Object.entries(periods).forEach(([period, p]) => {
+          rows.push({ vendor, period, ...p });
+        });
+      });
+      if (!rows.length) {
+        tbody.innerHTML = `<tr><td colspan="5" class="text-muted text-sm" style="padding:18px; text-align:center;">No per-period overrides. Add one to match a vendor invoice.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = rows.map(r => `
+        <tr>
+          <td>${r.vendor}</td>
+          <td><code>${r.period}</code></td>
+          <td class="right"><input class="input" type="number" style="max-width:140px;" value="${r.licence_count || ''}" data-edit-vendor="${r.vendor}" data-edit-period="${r.period}" data-edit-k="licence_count"></td>
+          <td class="right"><input class="input" type="number" step="0.001" style="max-width:200px;" value="${r.consumed_aics_override || ''}" data-edit-vendor="${r.vendor}" data-edit-period="${r.period}" data-edit-k="consumed_aics_override"></td>
+          <td class="right">
+            <button class="btn btn-ghost" data-save-period="${r.vendor}|${r.period}">Save</button>
+            <button class="btn btn-ghost" data-del-period="${r.vendor}|${r.period}" style="color:var(--error);">Delete</button>
+          </td>
+        </tr>`).join('');
+
+      tbody.querySelectorAll('[data-save-period]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const [vendor, period] = btn.dataset.savePeriod.split('|');
+          savePeriodOverride(vendor, period);
+        });
+      });
+      tbody.querySelectorAll('[data-del-period]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const [vendor, period] = btn.dataset.delPeriod.split('|');
+          deletePeriodOverride(vendor, period);
+        });
+      });
+    }
+
+    async function savePeriodOverride(vendor, period) {
+      const inputs = document.querySelectorAll(`[data-edit-vendor="${vendor}"][data-edit-period="${period}"]`);
+      const body = {};
+      inputs.forEach(i => {
+        const v = i.value.trim();
+        if (v !== '') body[i.dataset.editK] = Number(v);
+      });
+      const r = await fetch(`/api/admin/licences/${vendor}/periods/${period}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (r.ok) { toast(`Saved ${vendor}/${period}`); loadLicences(); }
+      else      { toast('Save failed', 'error'); }
+    }
+
+    async function deletePeriodOverride(vendor, period) {
+      if (!confirm(`Delete the ${period} override for ${vendor}? Defaults will apply again.`)) return;
+      const r = await fetch(`/api/admin/licences/${vendor}/periods/${period}`, { method: 'DELETE' });
+      if (r.ok) { toast(`Deleted ${vendor}/${period}`); loadLicences(); }
+      else      { toast('Delete failed', 'error'); }
+    }
+
+    document.getElementById('lic-add-period').addEventListener('click', async () => {
+      const vendor = prompt('Vendor (copilot / claude-code):', 'copilot');
+      if (!vendor) return;
+      const period = prompt('Period (YYYY-MM):', '2026-05');
+      if (!period || !/^\d{4}-\d{2}$/.test(period)) { toast('Invalid period — use YYYY-MM', 'error'); return; }
+      const aics = prompt('Consumed AICs override (paste GitHub\'s number, or leave blank):');
+      const body = {};
+      if (aics) body.consumed_aics_override = Number(aics);
+      const r = await fetch(`/api/admin/licences/${vendor}/periods/${period}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (r.ok) { toast(`Added ${vendor}/${period}`); loadLicences(); }
+      else      { toast('Add failed', 'error'); }
+    });
+
+    // ── Identity sync tab ────────────────────────────────────────────────
+    async function loadSyncLog() {
+      const data = await fetch('/api/admin/sync/github-identities/log?limit=25').then(r => r.json());
+      const tbody = document.querySelector('#sync-log-table tbody');
+      tbody.innerHTML = (data.runs || []).map(r => `
+        <tr>
+          <td><code style="font-size:0.78rem;">${r.started_at || '—'}</code></td>
+          <td>${r.source}</td>
+          <td>${r.scope}</td>
+          <td><code>${r.target_slug}</code></td>
+          <td class="right tnum">${r.fetched}</td>
+          <td class="right tnum">${r.matched}</td>
+          <td class="right tnum fw-700">${r.updated}</td>
+          <td>${r.status === 'success'
+            ? '<span class="pill success">success</span>'
+            : '<span class="pill alert">error</span>'}</td>
+          <td class="text-xs text-muted">${r.error_msg ? r.error_msg.slice(0, 80) : ''}</td>
+        </tr>`).join('') || `<tr><td colspan="9" class="text-muted text-sm" style="padding:18px; text-align:center;">No syncs run yet.</td></tr>`;
+    }
+
+    document.getElementById('gh-sync-btn').addEventListener('click', async () => {
+      const btn = document.getElementById('gh-sync-btn');
+      const out = document.getElementById('gh-sync-result');
+      const body = {
+        scope: document.getElementById('gh-scope').value,
+        slug:  document.getElementById('gh-slug').value.trim(),
+      };
+      const tok = document.getElementById('gh-token').value.trim();
+      if (tok) body.token = tok;
+      if (!body.slug) { toast('Slug required', 'error'); return; }
+
+      btn.disabled = true;
+      out.innerHTML = '<span style="color:var(--t-muted);">Running sync against GitHub…</span>';
+      try {
+        const r = await fetch('/api/admin/sync/github-identities', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const j = await r.json();
+        if (r.ok && j.status === 'success') {
+          out.innerHTML = `<span style="color:var(--success);">✓ Synced ${j.fetched} identities · matched ${j.matched_logins} logins · updated ${j.updated_rows} user rows</span>`;
+          toast('Identity sync complete');
+        } else {
+          out.innerHTML = `<span style="color:var(--error);">✗ ${j.error || 'sync failed'}</span>`;
+          toast('Sync failed', 'error');
+        }
+      } finally {
+        btn.disabled = false;
+        loadSyncLog();
+      }
+    });
+
+    // Populate practice filter dropdown from bootstrap data
+    function populatePracticeFilter() {
+      const sel = document.getElementById('users-practice-filter');
+      (window.AEUF.PRACTICES || []).forEach(p => {
+        const o = document.createElement('option');
+        o.value = p.slug || p.id;
+        o.textContent = p.name;
+        sel.appendChild(o);
+      });
+    }
+
+    populatePracticeFilter();
+    loadUsers();
+  </script>
+</body>
+</html>
