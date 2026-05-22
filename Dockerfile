@@ -1,7 +1,7 @@
 # AEUF Cost Forecaster — production container.
 # Single-stage; the install footprint is small enough it doesn't justify a builder
 # stage. python:3.11-slim is ~45 MB; the final image is ~250 MB with pandas/duckdb.
-FROM python:3.11-slim
+FROM python:3.14-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
