@@ -49,6 +49,10 @@ param useManagedIdentity bool = false
 @secure()
 param githubAdminToken string = ''
 
+@description('Environment suffix baked into globally-unique ACR / storage resource names (e.g. aeuf<envName><hash>). Default keeps existing prod deploys stable; override to "dev" / "staging" for non-prod environments. Capped at 8 chars: storage account names cap at 24 (prefix=4 + uniqueString=13 leaves 7 effective; 8 here gives one byte of headroom for short prefixes only).')
+@allowed(['prod', 'dev', 'staging', 'test', 'sbx'])
+param envName string = 'prod'
+
 var prefix = projectName
 var tags = { project: projectName, managedBy: 'bicep' }
 
@@ -56,7 +60,7 @@ var tags = { project: projectName, managedBy: 'bicep' }
 // Storage
 // ────────────────────────────────────────────────────────────────────────────
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
-  name: '${prefix}prod${uniqueString(resourceGroup().id)}'
+  name: '${prefix}${envName}${uniqueString(resourceGroup().id)}'
   location: location
   tags: tags
   sku: { name: 'Standard_LRS' }
@@ -98,7 +102,7 @@ resource backupContainer 'Microsoft.Storage/storageAccounts/blobServices/contain
 //   - true   → Container App pulls via username/password (Contributor-friendly)
 // ────────────────────────────────────────────────────────────────────────────
 resource acr 'Microsoft.ContainerRegistry/registries@2023-11-01-preview' = {
-  name: '${prefix}prod${uniqueString(resourceGroup().id)}'
+  name: '${prefix}${envName}${uniqueString(resourceGroup().id)}'
   location: location
   tags: tags
   sku: { name: 'Standard' }
@@ -203,7 +207,9 @@ resource caApp 'Microsoft.App/containerApps@2024-03-01' = {
   identity: { type: 'SystemAssigned' }
   properties: {
     managedEnvironmentId: caEnv.id
-    workloadProfileName: 'Consumption'
+    // No workloadProfileName: the env is Consumption-Only (no workloadProfiles
+    // configured on caEnv), and ARM rejects ANY workloadProfileName here —
+    // even 'Consumption' — for that environment type.
     configuration: {
       activeRevisionsMode: 'Single'
       ingress: {
@@ -284,7 +290,10 @@ resource caAppAuth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = if (en
       }
     }
     login: {
-      tokenStore: { enabled: true }
+      // Off: AEUF reads claims from X-MS-CLIENT-PRINCIPAL per request,
+      // doesn't read back stored tokens. Enabling requires a BlobStorage
+      // SAS URL setting (api-version 2024-03-01+) which we don't provision.
+      tokenStore: { enabled: false }
       preserveUrlFragmentsForLogins: true
     }
   }

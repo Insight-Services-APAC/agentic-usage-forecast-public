@@ -105,15 +105,26 @@ jobs:
           tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Discover ACR (filter by aeuf-prefix to avoid sibling registries)
+      - name: Discover ACR (by project tag — env-suffix-agnostic)
         id: acr
         run: |
-          ACR_NAME=$(az acr list -g $AZURE_RESOURCE_GROUP \
-            --query "[?starts_with(name,'aeufprod')].name | [0]" -o tsv)
-          if [[ -z "$ACR_NAME" ]]; then
-            echo "::error::No ACR matching 'aeufprod*' found in $AZURE_RESOURCE_GROUP. Run infra/deploy.sh phase1 first."
+          # Tag-based lookup so this works regardless of envName (aeufprod*,
+          # aeufdev*, etc.). Project tag is set by bicep on every resource it
+          # creates; matching on it avoids name-prefix collisions with any
+          # sibling ACR a different project might create in the same RG.
+          MATCHES=$(az acr list -g $AZURE_RESOURCE_GROUP \
+            --query "[?tags.project=='${IMAGE_NAME}'].name" -o tsv)
+          COUNT=$(printf '%s\n' "$MATCHES" | grep -c . || true)
+          if [[ "$COUNT" -eq 0 ]]; then
+            echo "::error::No ACR with tag project=${IMAGE_NAME} found in $AZURE_RESOURCE_GROUP. Run infra/deploy.sh phase1 first."
             exit 1
           fi
+          if [[ "$COUNT" -gt 1 ]]; then
+            echo "::error::Multiple ACRs with tag project=${IMAGE_NAME} found in $AZURE_RESOURCE_GROUP — ambiguous. Matches:"
+            printf '  %s\n' $MATCHES
+            exit 1
+          fi
+          ACR_NAME=$(printf '%s' "$MATCHES")
           echo "name=$ACR_NAME" >> $GITHUB_OUTPUT
           echo "ACR=$ACR_NAME" >> $GITHUB_ENV
 
@@ -148,11 +159,13 @@ jobs:
           tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Discover ACR
+      - name: Discover ACR (by project tag — env-suffix-agnostic)
         id: acr
         run: |
+          # Same tag-based lookup the build job uses; safe to assume exactly
+          # one match here because the build job already validated count.
           ACR_NAME=$(az acr list -g $AZURE_RESOURCE_GROUP \
-            --query "[?starts_with(name,'aeufprod')].name | [0]" -o tsv)
+            --query "[?tags.project=='${IMAGE_NAME}'].name | [0]" -o tsv)
           echo "name=$ACR_NAME" >> $GITHUB_OUTPUT
 
       - name: Update Container App + capture new revision name

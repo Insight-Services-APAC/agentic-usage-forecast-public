@@ -4,11 +4,11 @@ Production architecture: **Container Apps + ACR (Standard) + Azure Files (DuckDB
 
 ```
 Azure subscription
-└── rg: aeuf-prod (australiaeast)
-    ├── aeufprod<hash>             Storage Account
+└── rg: aeuf-prod (australiaeast)             # name varies; AEUF_ENV picks the env-suffix
+    ├── aeuf<env><hash>            Storage Account            # <env> = AEUF_ENV (prod | dev | staging | …)
     │   ├── file:  aeuf-data       (DuckDB + raw uploads, mounted to /data)
     │   └── blob:  aeuf-backups    (nightly DuckDB snapshots, 14d retention)
-    ├── aeufprod<hash>             Azure Container Registry (Standard)
+    ├── aeuf<env><hash>            Azure Container Registry (Standard)
     ├── aeuf-env                   Container Apps Environment
     │   ├── aeuf-app               1 replica, ingress :3420 → 443
     │   │   └── volume: /data → aeuf-data

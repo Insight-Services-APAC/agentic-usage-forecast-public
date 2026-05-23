@@ -42,6 +42,11 @@ readonly BOOTSTRAP_IMAGE='mcr.microsoft.com/azuredocs/containerapps-helloworld:l
 # Force-admin emails (always promoted to admin regardless of Entra roles).
 readonly FORCE_ADMINS="${AEUF_FORCE_ADMINS:-ada.lovelace@example.com}"
 
+# Environment suffix used in globally-unique storage / ACR names
+# (aeuf<envName><hash>). Default 'prod' for stable existing deploys; set to
+# 'dev' / 'staging' / etc. for non-prod environments.
+readonly ENV_NAME="${AEUF_ENV:-prod}"
+
 C_RESET=$'\033[0m'; C_BLUE=$'\033[1;34m'; C_GREEN=$'\033[1;32m'; C_YELLOW=$'\033[1;33m'; C_RED=$'\033[1;31m'
 log()   { echo "${C_BLUE}▸${C_RESET} $*"; }
 ok()    { echo "${C_GREEN}✓${C_RESET} $*"; }
@@ -87,6 +92,7 @@ phase1() {
   validate_bicep
   ensure_rg
 
+  log "envName: $ENV_NAME (override via AEUF_ENV)"
   log "Deploying phase 1 (no auth, bootstrap image, tcpSocket probe)…"
   local stamp; stamp="aeuf-p1-$(date +%Y%m%d-%H%M%S)"
 
@@ -101,6 +107,7 @@ phase1() {
       enableAuth=false \
       forceAdminEmails="$FORCE_ADMINS" \
       useManagedIdentity="$USE_MI" \
+      envName="$ENV_NAME" \
     --output none
 
   local fqdn acr_name
@@ -175,6 +182,7 @@ phase2() {
     [[ "$ans" =~ ^[Yy]$ ]] || die "Aborting. Push the real image first."
   fi
   log "Using current container image: $current_image"
+  log "envName: $ENV_NAME (override via AEUF_ENV)"
 
   log "Deploying phase 2 (Easy Auth enabled, /health probe, image preserved)…"
   local stamp; stamp="aeuf-p2-$(date +%Y%m%d-%H%M%S)"
@@ -193,6 +201,7 @@ phase2() {
       entraClientSecret="$AEUF_ENTRA_CLIENT_SECRET" \
       forceAdminEmails="$FORCE_ADMINS" \
       useManagedIdentity="$USE_MI" \
+      envName="$ENV_NAME" \
     --output none
 
   ok "Phase 2 deployed."
@@ -317,6 +326,9 @@ Environment:
   AZURE_LOCATION           (default: australiaeast)
   PROJECT_NAME             (default: aeuf)
   AEUF_FORCE_ADMINS        (default: ada.lovelace@example.com)
+  AEUF_ENV                 prod | dev | staging | test | sbx (default: prod).
+                             Drives the env suffix in storage / ACR names
+                             (aeuf<envName><hash>). Bicep @allowed-gated.
   AEUF_USE_MANAGED_IDENTITY  true | false (default false → ACR admin user + storage key,
                              works with plain Contributor on the RG)
   AEUF_ENTRA_CLIENT_ID     (required for phase2)
