@@ -111,6 +111,8 @@
       <button data-pane="pricing">Cost table</button>
       <button data-pane="licences">Licences</button>
       <button data-pane="identity">Identity sync</button>
+      <button data-pane="bu-roles">BU role mapping</button>
+      <button data-pane="dept-mappings">Department mapping</button>
     </div>
 
     <!-- ─────────────────────────── Users tab ─────────────────────────── -->
@@ -272,11 +274,62 @@
         <div id="gh-sync-result" class="text-xs text-muted" style="margin-top: 10px;"></div>
       </div>
 
+      <div class="card mb-4">
+        <div class="card-head">
+          <div>
+            <h2>Member-CSV identity import (no PAT)</h2>
+            <div class="text-xs text-muted mt-2">
+              Upload the CSV exported from GitHub
+              (<em>Enterprise Settings → People → Export</em>) to stamp
+              <code>users.email</code> on Copilot rows without needing an
+              <code>admin:org</code> PAT. Expected columns: <code>login</code>,
+              <code>email</code>. Same end-state as the SAML sync above.
+            </div>
+          </div>
+        </div>
+        <div class="admin-toolbar" style="margin-top: 12px;">
+          <input class="input" id="member-csv-file" type="file" accept=".csv,text/csv" style="min-width: 360px;">
+          <div class="right">
+            <button class="btn btn-primary" id="member-csv-btn">Import CSV</button>
+          </div>
+        </div>
+        <div id="member-csv-result" class="text-xs text-muted" style="margin-top: 10px;"></div>
+      </div>
+
+      <div class="card mb-4">
+        <div class="card-head">
+          <div>
+            <h2>Graph practices sync (Entra <code>department</code> → practice)</h2>
+            <div class="text-xs text-muted mt-2">
+              For every user with <code>users.email</code> set but
+              <code>users.practice</code> still NULL, calls Microsoft Graph
+              <code>/users/{email}?$select=department,…</code>, maps via the
+              <strong>Department mapping</strong> tab, and stamps
+              <code>users.practice</code>. Manual assignments are never
+              overwritten. Uses the Container App's
+              <code>AEUF_ENTRA_*</code> env vars; needs
+              <code>User.Read.All</code> Application permission with admin
+              consent.
+            </div>
+          </div>
+        </div>
+        <div class="admin-toolbar" style="margin-top: 12px;">
+          <label class="text-sm" style="display:flex;align-items:center;gap:6px;">
+            <input type="checkbox" id="graph-dry-run" checked>
+            Dry-run (preview only)
+          </label>
+          <div class="right">
+            <button class="btn btn-primary" id="graph-sync-btn">Run Graph sync</button>
+          </div>
+        </div>
+        <div id="graph-sync-result" class="text-xs text-muted" style="margin-top: 10px;"></div>
+      </div>
+
       <div class="card">
         <div class="card-head">
           <div>
             <h2>Recent sync runs</h2>
-            <div class="text-xs text-muted mt-2">Last 25 runs from <code>identity_sync_log</code>.</div>
+            <div class="text-xs text-muted mt-2">Last 25 runs from <code>identity_sync_log</code> (covers SAML, member-CSV, and Graph).</div>
           </div>
         </div>
         <div class="table-scroll" style="overflow-x: auto;">
@@ -291,6 +344,71 @@
         </div>
       </div>
     </section>
+
+    <!-- ────────────────────── BU role mapping tab ────────────────────── -->
+    <section class="pane" id="pane-bu-roles">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>BU role mapping (<code>email → practice</code>)</h2>
+            <div class="text-xs text-muted mt-2">
+              For every user assigned the Entra <code>aeuf.bu_owner</code>
+              role, this mapping scopes them to a single practice. Without a
+              mapping row, a <code>bu_owner</code> default-denies (sees
+              nothing). Admins and viewers ignore this table.
+            </div>
+          </div>
+        </div>
+        <div class="admin-toolbar" style="margin-top: 12px;">
+          <input class="input" id="bu-role-email" placeholder="alice@example.com" style="min-width: 260px;">
+          <select class="input" id="bu-role-practice" style="min-width: 220px;"></select>
+          <div class="right">
+            <button class="btn btn-primary" id="bu-role-add-btn">Add / update</button>
+          </div>
+        </div>
+        <div class="table-scroll" style="overflow-x: auto; margin-top: 12px;">
+          <table class="tbl" id="bu-roles-table">
+            <thead><tr>
+              <th>Email</th><th>Practice</th><th>Created</th><th>Updated</th><th></th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div id="bu-roles-result" class="text-xs text-muted" style="margin-top: 10px;"></div>
+      </div>
+    </section>
+
+    <!-- ────────────────────── Department mapping tab ────────────────────── -->
+    <section class="pane" id="pane-dept-mappings">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Department mapping (Entra <code>department</code> → practice slug)</h2>
+            <div class="text-xs text-muted mt-2">
+              Consumed by the Graph practices sync above. Add a row for every
+              department string HR sets on Entra users that doesn't already
+              map; the sync will then auto-stamp those users on the next run.
+            </div>
+          </div>
+        </div>
+        <div class="admin-toolbar" style="margin-top: 12px;">
+          <input class="input" id="dept-name" placeholder="AI Apps &amp; Data" style="min-width: 260px;">
+          <select class="input" id="dept-practice" style="min-width: 220px;"></select>
+          <div class="right">
+            <button class="btn btn-primary" id="dept-add-btn">Add / update</button>
+          </div>
+        </div>
+        <div class="table-scroll" style="overflow-x: auto; margin-top: 12px;">
+          <table class="tbl" id="dept-mappings-table">
+            <thead><tr>
+              <th>Department</th><th>Practice slug</th><th>Created</th><th>Updated</th><th></th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div id="dept-mappings-result" class="text-xs text-muted" style="margin-top: 10px;"></div>
+      </div>
+    </section>
   </main>
 
   <div id="toast-host"></div>
@@ -303,11 +421,13 @@
       btn.addEventListener('click', () => {
         document.querySelectorAll('.admin-tabs button').forEach(b => b.classList.toggle('active', b === btn));
         document.querySelectorAll('.pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + btn.dataset.pane));
-        if (btn.dataset.pane === 'users')    loadUsers();
-        if (btn.dataset.pane === 'files')    loadIngests();
-        if (btn.dataset.pane === 'pricing')  loadPricing();
-        if (btn.dataset.pane === 'licences') loadLicences();
-        if (btn.dataset.pane === 'identity') loadSyncLog();
+        if (btn.dataset.pane === 'users')         loadUsers();
+        if (btn.dataset.pane === 'files')         loadIngests();
+        if (btn.dataset.pane === 'pricing')       loadPricing();
+        if (btn.dataset.pane === 'licences')      loadLicences();
+        if (btn.dataset.pane === 'identity')      loadSyncLog();
+        if (btn.dataset.pane === 'bu-roles')      loadBuRoles();
+        if (btn.dataset.pane === 'dept-mappings') loadDeptMappings();
       });
     });
 
@@ -317,6 +437,20 @@
       t.textContent = msg;
       document.getElementById('toast-host').appendChild(t);
       setTimeout(() => t.remove(), 3000);
+    }
+
+    // XSS defence: every DB-stored or API-response string interpolated into
+    // template-literal innerHTML MUST go through this. CSP has 'unsafe-inline'
+    // so a raw <img onerror> would otherwise fire. Admin-self-pwn risk for the
+    // mapping tables; cross-admin XSS risk for the Graph "unmapped" panel
+    // because u.department comes from Microsoft Graph (HR-controlled, not us).
+    function esc(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function fmtUsd(v) { return window.AEUF.fmtUsd(v); }
@@ -704,17 +838,17 @@
       const tbody = document.querySelector('#sync-log-table tbody');
       tbody.innerHTML = (data.runs || []).map(r => `
         <tr>
-          <td><code style="font-size:0.78rem;">${r.started_at || '—'}</code></td>
-          <td>${r.source}</td>
-          <td>${r.scope}</td>
-          <td><code>${r.target_slug}</code></td>
+          <td><code style="font-size:0.78rem;">${esc(r.started_at) || '—'}</code></td>
+          <td>${esc(r.source)}</td>
+          <td>${esc(r.scope)}</td>
+          <td><code>${esc(r.target_slug)}</code></td>
           <td class="right tnum">${r.fetched}</td>
           <td class="right tnum">${r.matched}</td>
           <td class="right tnum fw-700">${r.updated}</td>
           <td>${r.status === 'success'
             ? '<span class="pill success">success</span>'
             : '<span class="pill alert">error</span>'}</td>
-          <td class="text-xs text-muted">${r.error_msg ? r.error_msg.slice(0, 80) : ''}</td>
+          <td class="text-xs text-muted">${r.error_msg ? esc(r.error_msg.slice(0, 80)) : ''}</td>
         </tr>`).join('') || `<tr><td colspan="9" class="text-muted text-sm" style="padding:18px; text-align:center;">No syncs run yet.</td></tr>`;
     }
 
@@ -741,12 +875,168 @@
           out.innerHTML = `<span style="color:var(--success);">✓ Synced ${j.fetched} identities · matched ${j.matched_logins} logins · updated ${j.updated_rows} user rows</span>`;
           toast('Identity sync complete');
         } else {
-          out.innerHTML = `<span style="color:var(--error);">✗ ${j.error || 'sync failed'}</span>`;
+          out.innerHTML = `<span style="color:var(--error);">✗ ${esc(j.error || 'sync failed')}</span>`;
           toast('Sync failed', 'error');
         }
       } finally {
         btn.disabled = false;
         loadSyncLog();
+      }
+    });
+
+    // ── Member-CSV identity import ───────────────────────────────────────
+    document.getElementById('member-csv-btn').addEventListener('click', async () => {
+      const btn = document.getElementById('member-csv-btn');
+      const out = document.getElementById('member-csv-result');
+      const fileInput = document.getElementById('member-csv-file');
+      if (!fileInput.files.length) { toast('Pick a CSV first', 'error'); return; }
+      const fd = new FormData();
+      fd.append('file', fileInput.files[0]);
+      btn.disabled = true;
+      out.innerHTML = '<span style="color:var(--t-muted);">Uploading + parsing…</span>';
+      try {
+        const r = await fetch('/api/admin/import/identity-csv', { method: 'POST', body: fd });
+        const j = await r.json();
+        if (r.ok && j.status === 'success') {
+          out.innerHTML = `<span style="color:var(--success);">✓ Parsed ${j.fetched} login→email pairs · matched ${j.matched_logins} logins · updated ${j.updated_rows} user rows</span>`;
+          toast('Member CSV imported');
+        } else {
+          out.innerHTML = `<span style="color:var(--error);">✗ ${esc(j.error || j.detail || 'import failed')}</span>`;
+          toast('Import failed', 'error');
+        }
+      } finally {
+        btn.disabled = false;
+        loadSyncLog();
+      }
+    });
+
+    // ── Graph practices sync trigger ─────────────────────────────────────
+    document.getElementById('graph-sync-btn').addEventListener('click', async () => {
+      const btn = document.getElementById('graph-sync-btn');
+      const out = document.getElementById('graph-sync-result');
+      const dry = document.getElementById('graph-dry-run').checked;
+      btn.disabled = true;
+      out.innerHTML = '<span style="color:var(--t-muted);">Calling Graph (this can take a minute for large user sets)…</span>';
+      try {
+        const r = await fetch('/api/admin/sync/graph-practices', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dry_run: dry }),
+        });
+        const j = await r.json();
+        if (r.ok && j.status === 'success') {
+          const verb = j.dry_run ? 'Would update' : 'Updated';
+          let html = `<span style="color:var(--success);">✓ Fetched ${j.fetched} users · matched ${j.matched_users} to practices · ${verb} ${j.updated_rows} rows</span>`;
+          if ((j.unmapped || []).length) {
+            html += '<details style="margin-top:8px;"><summary>' + j.unmapped.length + ' unmapped (no department mapping yet)</summary><ul style="margin-top:4px;font-size:0.75rem;">' +
+              j.unmapped.slice(0, 20).map(u => `<li><code>${esc(u.email)}</code> — dept: <code>${u.department ? esc(u.department) : '(none)'}</code></li>`).join('') +
+              (j.unmapped.length > 20 ? `<li>… ${j.unmapped.length - 20} more</li>` : '') +
+              '</ul></details>';
+          }
+          out.innerHTML = html;
+          toast(j.dry_run ? 'Graph sync (dry-run) complete' : 'Graph sync complete');
+        } else {
+          out.innerHTML = `<span style="color:var(--error);">✗ ${esc(j.error || j.detail || 'sync failed')}</span>`;
+          toast('Graph sync failed', 'error');
+        }
+      } finally {
+        btn.disabled = false;
+        loadSyncLog();
+      }
+    });
+
+    // ── BU role mapping CRUD ─────────────────────────────────────────────
+    function populatePracticeSelect(selectId) {
+      const sel = document.getElementById(selectId);
+      sel.innerHTML = '<option value="">— pick practice —</option>' +
+        (window.AEUF.PRACTICES || []).map(p =>
+          `<option value="${p.slug || p.id}">${p.name}</option>`
+        ).join('');
+    }
+
+    async function loadBuRoles() {
+      populatePracticeSelect('bu-role-practice');
+      const data = await fetch('/api/admin/bu-roles').then(r => r.json());
+      const tbody = document.querySelector('#bu-roles-table tbody');
+      tbody.innerHTML = (data.mappings || []).map(m => `
+        <tr>
+          <td><code style="font-size:0.85rem;">${esc(m.email)}</code></td>
+          <td><span class="pill">${esc(m.practice)}</span></td>
+          <td class="text-xs text-muted">${esc(m.created_at) || '—'}</td>
+          <td class="text-xs text-muted">${esc(m.updated_at) || '—'}</td>
+          <td><button class="btn btn-ghost btn-sm" data-bu-del="${esc(m.email)}">Remove</button></td>
+        </tr>`).join('') || `<tr><td colspan="5" class="text-muted text-sm" style="padding:18px;text-align:center;">No mappings yet — bu_owner users default-deny until you add a row.</td></tr>`;
+      tbody.querySelectorAll('[data-bu-del]').forEach(b => {
+        b.addEventListener('click', async () => {
+          const email = b.dataset.buDel;
+          if (!confirm(`Remove BU mapping for ${email}?`)) return;
+          const r = await fetch('/api/admin/bu-roles/' + encodeURIComponent(email), { method: 'DELETE' });
+          if (r.ok) { toast('Mapping removed'); loadBuRoles(); }
+          else { toast('Delete failed', 'error'); }
+        });
+      });
+    }
+
+    document.getElementById('bu-role-add-btn').addEventListener('click', async () => {
+      const email = document.getElementById('bu-role-email').value.trim();
+      const practice = document.getElementById('bu-role-practice').value;
+      const out = document.getElementById('bu-roles-result');
+      if (!email || !practice) { toast('Email + practice required', 'error'); return; }
+      const r = await fetch('/api/admin/bu-roles', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, practice }),
+      });
+      const j = await r.json();
+      if (r.ok) {
+        out.innerHTML = `<span style="color:var(--success);">✓ Saved ${esc(j.upserted)}</span>`;
+        document.getElementById('bu-role-email').value = '';
+        loadBuRoles();
+      } else {
+        out.innerHTML = `<span style="color:var(--error);">✗ ${esc(j.detail || 'save failed')}</span>`;
+      }
+    });
+
+    // ── Department → practice mapping CRUD ───────────────────────────────
+    async function loadDeptMappings() {
+      populatePracticeSelect('dept-practice');
+      const data = await fetch('/api/admin/department-mappings').then(r => r.json());
+      const tbody = document.querySelector('#dept-mappings-table tbody');
+      tbody.innerHTML = (data.mappings || []).map(m => `
+        <tr>
+          <td>${esc(m.department)}</td>
+          <td><span class="pill">${esc(m.practice_slug)}</span></td>
+          <td class="text-xs text-muted">${esc(m.created_at) || '—'}</td>
+          <td class="text-xs text-muted">${esc(m.updated_at) || '—'}</td>
+          <td><button class="btn btn-ghost btn-sm" data-dept-del="${esc(m.department)}">Remove</button></td>
+        </tr>`).join('') || `<tr><td colspan="5" class="text-muted text-sm" style="padding:18px;text-align:center;">No mappings yet — add the Entra department strings your org uses.</td></tr>`;
+      tbody.querySelectorAll('[data-dept-del]').forEach(b => {
+        b.addEventListener('click', async () => {
+          const dept = b.dataset.deptDel;
+          if (!confirm(`Remove mapping for ${dept}?`)) return;
+          // Query-param DELETE because departments may contain `/` and path
+          // params don't survive %2F encoding by default in Starlette.
+          const r = await fetch('/api/admin/department-mappings?department=' + encodeURIComponent(dept), { method: 'DELETE' });
+          if (r.ok) { toast('Mapping removed'); loadDeptMappings(); }
+          else { toast('Delete failed', 'error'); }
+        });
+      });
+    }
+
+    document.getElementById('dept-add-btn').addEventListener('click', async () => {
+      const department = document.getElementById('dept-name').value.trim();
+      const practice_slug = document.getElementById('dept-practice').value;
+      const out = document.getElementById('dept-mappings-result');
+      if (!department || !practice_slug) { toast('Department + practice required', 'error'); return; }
+      const r = await fetch('/api/admin/department-mappings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ department, practice_slug }),
+      });
+      const j = await r.json();
+      if (r.ok) {
+        out.innerHTML = `<span style="color:var(--success);">✓ Saved ${esc(j.upserted)}</span>`;
+        document.getElementById('dept-name').value = '';
+        loadDeptMappings();
+      } else {
+        out.innerHTML = `<span style="color:var(--error);">✗ ${esc(j.detail || 'save failed')}</span>`;
       }
     });
 

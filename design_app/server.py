@@ -31,8 +31,11 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from aeuf.adapters.claude_code import ingest as cc_ingest
 from aeuf.adapters.copilot import ingest as cp_ingest
+from aeuf.core import bu_role_mapping as bu_role_mapping_store
+from aeuf.core import department_to_practice as dept_practice_store
 from aeuf.core.billing import (
     compute_bill,
+    ensure_licenses_seed,
     list_periods,
     period_bounds,
 )
@@ -45,7 +48,11 @@ from aeuf.core.billing import (
 from aeuf.core.billing import (
     to_dict as billing_to_dict,
 )
-from aeuf.core.github_identity import sync_github_identities
+from aeuf.core.github_identity import (
+    sync_github_identities,
+    sync_identities_from_file,
+)
+from aeuf.core.graph_practices import sync_practices_from_graph
 from aeuf.core.identity import (
     auto_create_users_from_events,
     ensure_identity_schema,
@@ -591,7 +598,12 @@ def health() -> dict:
 
 @app.on_event("startup")
 def _ensure_schema_on_startup() -> None:
-    """Make sure events + identity + pricing tables exist before any request."""
+    """Make sure events + identity + pricing tables exist before any request.
+
+    Also: copy the image-baked licences seed to the persistent /data mount on
+    first start (idempotent — no-ops if /data/licenses.yaml already exists).
+    """
+    ensure_licenses_seed()
     conn = _get_rw_conn()
     try:
         ensure_events_schema(conn)
@@ -1176,16 +1188,20 @@ def admin_sync_github_identities(request: Request, req: IdentitySyncRequest) -> 
 
 @app.get("/api/admin/sync/github-identities/log", dependencies=[Depends(require_admin)])
 def admin_sync_log(limit: int = 25) -> JSONResponse:
-    """Most-recent identity sync runs (audit trail)."""
+    """Most-recent identity sync runs (audit trail).
+
+    `limit` is clamped to [1, 200]; defends against `?limit=999999` rendering
+    the entire audit log into JSON for a malicious-admin (or just a typo).
+    """
+    safe_limit = max(1, min(int(limit), 200))
     conn = _get_conn()
     try:
         rows = conn.execute(
-            f"""
-            SELECT sync_id, started_at, completed_at, source, scope, target_slug,
-                   fetched, matched, updated, status, error_msg
-            FROM identity_sync_log
-            ORDER BY started_at DESC LIMIT {int(limit)}
-            """
+            "SELECT sync_id, started_at, completed_at, source, scope, target_slug, "
+            "       fetched, matched, updated, status, error_msg "
+            "FROM identity_sync_log "
+            "ORDER BY started_at DESC LIMIT ?",
+            [safe_limit],
         ).fetchall()
         return JSONResponse({"runs": [{
             "sync_id":      r[0],
@@ -1195,5 +1211,201 @@ def admin_sync_log(limit: int = 25) -> JSONResponse:
             "fetched": int(r[6] or 0), "matched": int(r[7] or 0),
             "updated": int(r[8] or 0), "status": r[9], "error_msg": r[10],
         } for r in rows]})
+    finally:
+        conn.close()
+
+
+# ── Member-CSV identity import (no GitHub PAT path) ─────────────────────────
+@app.post("/api/admin/import/identity-csv", dependencies=[Depends(require_admin)])
+@limiter.limit("10/minute")
+async def admin_import_identity_csv(
+    request: Request,
+    file: UploadFile = File(...),
+) -> JSONResponse:
+    """Upload an exported GitHub member CSV (login,email rows) and stamp
+    matching Copilot users' email column. Same end result as the SAML sync,
+    no PAT required — the CSV is the export GitHub offers from Enterprise
+    Settings → Members.
+    """
+    ingest_id = f"members-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+    upload_dir = UPLOAD_ROOT / ingest_id
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    target = _safe_upload_target(upload_dir, file.filename)
+    content = await file.read()
+    target.write_bytes(content)
+    conn = _get_rw_conn()
+    try:
+        result = sync_identities_from_file(conn, path=target, slug=file.filename or "member-csv-upload")
+    finally:
+        conn.close()
+    status = 200 if result.get("status") == "success" else 500
+    return JSONResponse(result, status_code=status)
+
+
+# ── Graph email → department → practice sync (no PAT path) ──────────────────
+class GraphPracticeSyncRequest(BaseModel):
+    dry_run: bool = False
+
+
+@app.post("/api/admin/sync/graph-practices", dependencies=[Depends(require_admin)])
+@limiter.limit("3/minute")
+def admin_sync_graph_practices(
+    request: Request, req: GraphPracticeSyncRequest
+) -> JSONResponse:
+    """Fetch each emailed user's Entra `department` via Microsoft Graph, map
+    to a practice via the `department_to_practice` table, stamp `users.practice`
+    where it's NULL. Manual assignments are never overwritten.
+
+    Credentials come from the Container App env (AEUF_ENTRA_CLIENT_ID,
+    AEUF_ENTRA_TENANT_ID, AEUF_ENTRA_CLIENT_SECRET). Refuses with 400 if any
+    are missing — surfaces which one rather than failing cryptically inside
+    the Graph token call.
+    """
+    tenant = os.environ.get("AEUF_ENTRA_TENANT_ID")
+    client_id = os.environ.get("AEUF_ENTRA_CLIENT_ID")
+    client_secret = os.environ.get("AEUF_ENTRA_CLIENT_SECRET")
+    missing = [
+        name for name, v in (
+            ("AEUF_ENTRA_TENANT_ID", tenant),
+            ("AEUF_ENTRA_CLIENT_ID", client_id),
+            ("AEUF_ENTRA_CLIENT_SECRET", client_secret),
+        ) if not v
+    ]
+    if missing:
+        return JSONResponse(
+            {"error": f"missing credential(s) in Container App env: {', '.join(missing)}"},
+            status_code=400,
+        )
+    conn = _get_rw_conn()
+    try:
+        mapping = dept_practice_store.load_mapping(conn)
+        result = sync_practices_from_graph(
+            conn,
+            tenant_id=tenant,
+            client_id=client_id,
+            client_secret=client_secret,
+            mapping=mapping,
+            apply=not req.dry_run,
+        )
+    finally:
+        conn.close()
+    status = 200 if result.get("status") == "success" else 500
+    return JSONResponse(result, status_code=status)
+
+
+# ── BU role mapping (email → practice) CRUD ─────────────────────────────────
+class BuRoleMappingPatch(BaseModel):
+    email:    str
+    practice: str
+
+
+def _known_practice_slugs(conn) -> set[str]:
+    """All practice slugs currently in the practices table. Used to reject
+    upserts pointing at a non-existent practice — a typo'd practice slug
+    silently default-denies the bu_owner, which is hard to debug."""
+    return {r[0] for r in conn.execute("SELECT name FROM practices").fetchall()}
+
+
+@app.get("/api/admin/bu-roles", dependencies=[Depends(require_admin)])
+def admin_bu_roles_list() -> JSONResponse:
+    conn = _get_conn()
+    try:
+        rows = bu_role_mapping_store.list_mappings(conn)
+        return JSONResponse({"mappings": [
+            {**r, "created_at": str(r["created_at"]) if r["created_at"] else None,
+                  "updated_at": str(r["updated_at"]) if r["updated_at"] else None}
+            for r in rows
+        ]})
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/bu-roles", dependencies=[Depends(require_admin)])
+def admin_bu_roles_upsert(patch: BuRoleMappingPatch) -> JSONResponse:
+    conn = _get_rw_conn()
+    try:
+        known = _known_practice_slugs(conn)
+        if known and patch.practice.strip().lower() not in known:
+            raise HTTPException(
+                400,
+                f"unknown practice {patch.practice!r}; valid: {sorted(known)}",
+            )
+        try:
+            bu_role_mapping_store.upsert_mapping(conn, patch.email, patch.practice)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        return JSONResponse({"upserted": patch.email.strip().lower()})
+    finally:
+        conn.close()
+
+
+@app.delete("/api/admin/bu-roles/{email}", dependencies=[Depends(require_admin)])
+def admin_bu_roles_delete(email: str) -> JSONResponse:
+    conn = _get_rw_conn()
+    try:
+        removed = bu_role_mapping_store.delete_mapping(conn, email)
+        if removed == 0:
+            raise HTTPException(404, f"no mapping for {email!r}")
+        return JSONResponse({"deleted": email.strip().lower()})
+    finally:
+        conn.close()
+
+
+# ── Department → practice mapping CRUD ──────────────────────────────────────
+class DepartmentMappingPatch(BaseModel):
+    department:    str
+    practice_slug: str
+
+
+@app.get("/api/admin/department-mappings", dependencies=[Depends(require_admin)])
+def admin_dept_mappings_list() -> JSONResponse:
+    conn = _get_conn()
+    try:
+        rows = dept_practice_store.list_mappings(conn)
+        return JSONResponse({"mappings": [
+            {**r, "created_at": str(r["created_at"]) if r["created_at"] else None,
+                  "updated_at": str(r["updated_at"]) if r["updated_at"] else None}
+            for r in rows
+        ]})
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/department-mappings", dependencies=[Depends(require_admin)])
+def admin_dept_mappings_upsert(patch: DepartmentMappingPatch) -> JSONResponse:
+    conn = _get_rw_conn()
+    try:
+        known = _known_practice_slugs(conn)
+        if known and patch.practice_slug.strip().lower() not in known:
+            raise HTTPException(
+                400,
+                f"unknown practice_slug {patch.practice_slug!r}; valid: {sorted(known)}",
+            )
+        try:
+            dept_practice_store.upsert_mapping(
+                conn, patch.department, patch.practice_slug,
+            )
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        return JSONResponse({"upserted": patch.department.strip().lower()})
+    finally:
+        conn.close()
+
+
+@app.delete("/api/admin/department-mappings", dependencies=[Depends(require_admin)])
+def admin_dept_mappings_delete(department: str) -> JSONResponse:
+    """Delete by `?department=...` query param, not a path segment.
+
+    Path-param delete (the obvious shape) doesn't work for department names
+    containing `/` because Starlette doesn't URL-decode `%2F` in path
+    segments — `Engineering/IT` would never match the route. Query-param
+    delete sidesteps the encoding rule entirely.
+    """
+    conn = _get_rw_conn()
+    try:
+        removed = dept_practice_store.delete_mapping(conn, department)
+        if removed == 0:
+            raise HTTPException(404, f"no mapping for department {department!r}")
+        return JSONResponse({"deleted": department.strip().lower()})
     finally:
         conn.close()

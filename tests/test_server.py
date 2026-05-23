@@ -47,10 +47,17 @@ def app_with_isolated_db(tmp_path, monkeypatch):
     db = tmp_path / "events.duckdb"
     uploads = tmp_path / "uploads"
     uploads.mkdir()
+    # Point both seed env vars at non-existent paths so the migration starts
+    # from an empty table; otherwise the production CSVs in data/ would seed
+    # test fixtures with unexpected rows.
+    monkeypatch.setenv("AEUF_BU_ROLE_MAPPING_SEED_CSV", str(tmp_path / "no-bu-seed.csv"))
+    monkeypatch.setenv("AEUF_DEPT_PRACTICE_SEED_CSV",   str(tmp_path / "no-dept-seed.csv"))
     from design_app import server as server_mod
     monkeypatch.setattr(server_mod, "DB_PATH", db)
     monkeypatch.setattr(server_mod, "UPLOAD_ROOT", uploads)
     # Bootstrap the schema so startup_event-free TestClient calls work.
+    from aeuf.core import bu_role_mapping as _bu
+    from aeuf.core import department_to_practice as _dp
     from aeuf.core.identity import ensure_identity_schema
     from aeuf.core.store import connect, ensure_events_schema
     conn = connect(db)
@@ -59,8 +66,10 @@ def app_with_isolated_db(tmp_path, monkeypatch):
         ensure_identity_schema(conn)
     finally:
         conn.close()
-    # Reset the limiter — slowapi's in-memory storage persists across the
-    # TestClient lifecycle within a single test process.
+    # Reset module-level caches so prior tests' data doesn't leak in, plus
+    # the slowapi limiter (its counters survive within the test process).
+    _bu.invalidate_cache()
+    _dp.invalidate_cache()
     server_mod.limiter.reset()
     return server_mod.app
 
@@ -206,3 +215,188 @@ def test_security_headers_attached(app_with_isolated_db):
     assert resp.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
     assert "default-src 'self'" in resp.headers.get("Content-Security-Policy", "")
     assert "max-age=" in resp.headers.get("Strict-Transport-Security", "")
+
+
+# ── New admin endpoints (PR #11): mappings + sync triggers ──────────────────
+def test_bu_roles_crud_via_api(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+
+    # List starts empty (fresh DB)
+    r = client.get("/api/admin/bu-roles", headers=admin)
+    assert r.status_code == 200
+    assert r.json()["mappings"] == []
+
+    # Upsert
+    r = client.post("/api/admin/bu-roles", headers=admin,
+                    json={"email": "Alice@x.com", "practice": "ops"})
+    assert r.status_code == 200
+    assert r.json()["upserted"] == "alice@x.com"
+
+    # List shows the row (email preserves case for display)
+    r = client.get("/api/admin/bu-roles", headers=admin)
+    rows = r.json()["mappings"]
+    assert len(rows) == 1
+    assert rows[0]["email"] == "Alice@x.com"
+    assert rows[0]["practice"] == "ops"
+
+    # Delete
+    r = client.delete("/api/admin/bu-roles/ALICE@x.com", headers=admin)
+    assert r.status_code == 200
+    r = client.get("/api/admin/bu-roles", headers=admin)
+    assert r.json()["mappings"] == []
+
+
+def test_bu_roles_crud_requires_admin(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    viewer = _principal_header("viewer@x.com", [ROLE_VIEWER])
+    assert client.get("/api/admin/bu-roles", headers=viewer).status_code == 403
+    assert client.post("/api/admin/bu-roles", headers=viewer,
+                       json={"email": "x@x.com", "practice": "ops"}).status_code == 403
+    assert client.delete("/api/admin/bu-roles/x@x.com", headers=viewer).status_code == 403
+
+
+def test_bu_roles_delete_404_when_missing(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.delete("/api/admin/bu-roles/nobody@x.com", headers=admin)
+    assert r.status_code == 404
+
+
+def test_department_mappings_crud_via_api(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+
+    r = client.get("/api/admin/department-mappings", headers=admin)
+    assert r.status_code == 200
+    assert r.json()["mappings"] == []
+
+    r = client.post("/api/admin/department-mappings", headers=admin,
+                    json={"department": "AI Apps & Data", "practice_slug": "data-and-ai"})
+    assert r.status_code == 200
+    assert r.json()["upserted"] == "ai apps & data"
+
+    # DELETE uses ?department=... query param (slash-safe — see admin.html)
+    r = client.delete("/api/admin/department-mappings", params={"department": "AI Apps & Data"}, headers=admin)
+    assert r.status_code == 200
+
+
+def test_dept_mappings_require_admin(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    viewer = _principal_header("viewer@x.com", [ROLE_VIEWER])
+    assert client.get("/api/admin/department-mappings", headers=viewer).status_code == 403
+    assert client.post("/api/admin/department-mappings", headers=viewer,
+                       json={"department": "x", "practice_slug": "y"}).status_code == 403
+
+
+def test_graph_sync_400_when_creds_missing(app_with_isolated_db, monkeypatch):
+    """Sync endpoint refuses with itemised missing-creds message, not stack trace."""
+    for v in ("AEUF_ENTRA_TENANT_ID", "AEUF_ENTRA_CLIENT_ID", "AEUF_ENTRA_CLIENT_SECRET"):
+        monkeypatch.delenv(v, raising=False)
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.post("/api/admin/sync/graph-practices", headers=admin, json={"dry_run": True})
+    assert r.status_code == 400
+    body = r.json()
+    # Itemised — the operator must see which one is missing
+    assert "AEUF_ENTRA_TENANT_ID" in body["error"]
+    assert "AEUF_ENTRA_CLIENT_ID" in body["error"]
+    assert "AEUF_ENTRA_CLIENT_SECRET" in body["error"]
+
+
+def test_graph_sync_requires_admin(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    viewer = _principal_header("viewer@x.com", [ROLE_VIEWER])
+    r = client.post("/api/admin/sync/graph-practices", headers=viewer, json={"dry_run": True})
+    assert r.status_code == 403
+
+
+def test_member_csv_import_requires_admin(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    viewer = _principal_header("viewer@x.com", [ROLE_VIEWER])
+    r = client.post(
+        "/api/admin/import/identity-csv",
+        headers=viewer,
+        files={"file": ("members.csv", b"login,email\nalice,alice@x.com\n", "text/csv")},
+    )
+    assert r.status_code == 403
+
+
+def test_member_csv_import_runs_sync(app_with_isolated_db):
+    """Happy path: a valid login,email CSV reaches sync_identities_from_file."""
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.post(
+        "/api/admin/import/identity-csv",
+        headers=admin,
+        files={"file": ("members.csv", b"login,email\nalice,alice@x.com\n", "text/csv")},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "success"
+    assert body["fetched"] == 1
+
+
+# ── F7 (R1) — practice validation on the new mapping endpoints ──────────────
+def _seed_practice(app, slug):
+    """Insert a row into the practices table the fixture's DB exposes."""
+    from design_app import server as server_mod
+    conn = server_mod._get_rw_conn()
+    try:
+        conn.execute(
+            "INSERT INTO practices (name, display_name, colour, owner_name) "
+            "VALUES (?, ?, NULL, NULL) ON CONFLICT DO NOTHING",
+            [slug, slug.upper()],
+        )
+    finally:
+        conn.close()
+
+
+def test_bu_roles_rejects_unknown_practice_when_practices_seeded(app_with_isolated_db):
+    """Once the practices table has rows, validation rejects typos."""
+    _seed_practice(app_with_isolated_db, "ops")
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.post("/api/admin/bu-roles", headers=admin,
+                    json={"email": "x@x.com", "practice": "tpyo"})
+    assert r.status_code == 400
+    assert "unknown practice" in r.json()["detail"].lower()
+    assert "ops" in r.json()["detail"]
+
+
+def test_bu_roles_accepts_known_practice(app_with_isolated_db):
+    _seed_practice(app_with_isolated_db, "ops")
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.post("/api/admin/bu-roles", headers=admin,
+                    json={"email": "x@x.com", "practice": "ops"})
+    assert r.status_code == 200, r.text
+
+
+def test_bu_roles_skips_validation_on_empty_practices(app_with_isolated_db):
+    """Bootstrap path: empty practices table → any practice slug accepted.
+    Lets a fresh-deploy admin populate mappings before running bulk_setup."""
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.post("/api/admin/bu-roles", headers=admin,
+                    json={"email": "x@x.com", "practice": "anything"})
+    assert r.status_code == 200, r.text
+
+
+def test_dept_mappings_rejects_unknown_practice_when_seeded(app_with_isolated_db):
+    _seed_practice(app_with_isolated_db, "data-and-ai")
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.post("/api/admin/department-mappings", headers=admin,
+                    json={"department": "AI Apps", "practice_slug": "made-up-slug"})
+    assert r.status_code == 400
+    assert "unknown practice_slug" in r.json()["detail"].lower()
+
+
+def test_dept_mappings_accepts_known_practice(app_with_isolated_db):
+    _seed_practice(app_with_isolated_db, "data-and-ai")
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.post("/api/admin/department-mappings", headers=admin,
+                    json={"department": "AI Apps", "practice_slug": "data-and-ai"})
+    assert r.status_code == 200, r.text

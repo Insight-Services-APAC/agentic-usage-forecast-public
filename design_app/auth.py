@@ -34,14 +34,16 @@ from __future__ import annotations
 
 import base64
 import binascii
-import csv
 import json
 import logging
 import os
 from dataclasses import dataclass, field
-from pathlib import Path
 
+import duckdb
 from fastapi import HTTPException, Request
+
+from aeuf.core.bu_role_mapping import load_mapping as _load_bu_db_mapping
+from aeuf.core.identity import normalise_email as _normalise_email
 
 log = logging.getLogger("aeuf.auth")
 
@@ -90,20 +92,13 @@ def _auth_bypass_enabled() -> bool:
         return False
     return True
 
-BU_ROLE_MAPPING_CSV = Path(os.environ.get(
-    "AEUF_BU_ROLE_MAPPING", "data/bu_role_mapping.csv",
-))
+# bu_role_mapping reads go through aeuf.core.bu_role_mapping.load_mapping;
+# the DB-path resolution and read-only conn handling live there.
 
 
-# ── Single source of truth for email normalisation ──────────────────────────
-def _normalise_email(value: str | None) -> str:
-    """Lowercase + strip an email (or any identifier we treat as case-insensitive).
-
-    Returns empty string for None/whitespace input. Every comparison in this
-    module — Entra claims, CSV rows, force-admin allow-list — goes through
-    here. There must be ZERO direct `==` on emails anywhere else.
-    """
-    return (value or "").strip().lower()
+# _normalise_email lives in aeuf.core.identity now (re-exported above) so the
+# bu_role_mapping store and this module share the same canonical
+# implementation. Don't redefine it here.
 
 
 def _force_admin_set() -> set[str]:
@@ -141,17 +136,17 @@ class AeufUser:
 
 
 def _load_bu_mapping() -> dict[str, str]:
-    """email (normalised) -> practice slug, from a small CSV the admin maintains."""
-    if not BU_ROLE_MAPPING_CSV.exists():
+    """email (normalised) -> practice slug, from the bu_role_mapping DB table.
+
+    Cache-hit path is conn-free (see aeuf.core.bu_role_mapping.load_mapping)
+    so the request hot path is a dict-lookup, not a DuckDB roundtrip. Cache
+    is invalidated by admin mutating endpoints in design_app/server.py.
+    """
+    try:
+        return _load_bu_db_mapping(None)
+    except duckdb.Error as e:
+        log.warning("bu_role_mapping DB read failed: %s — defaulting to empty", e)
         return {}
-    out = {}
-    with open(BU_ROLE_MAPPING_CSV, encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            email = _normalise_email(row.get("email"))
-            practice = (row.get("practice") or "").strip().lower()
-            if email and practice:
-                out[email] = practice
-    return out
 
 
 def _parse_principal(header_value: str | None) -> AeufUser | None:

@@ -11,15 +11,12 @@ dist/
 build/
 *.egg-info/
 
-# Data: ship the seed CSVs / config the app reads from /app/data at boot.
-# Runtime data (events.duckdb, uploads/, synth_*.json, synthetic.csv) is
-# either mounted at runtime via Azure Files or generated; everything else
-# under data/ stays out of the image. Keep this allow-list in lockstep
-# with the COPY lines in Dockerfile (the audit-fixes PR added three).
+# Data: practices.csv + licenses.yaml are image-baked seeds (read once on
+# first start). bu_role_mapping + department_to_practice are DB-backed
+# admin-editable from empty. Keep this allow-list in lockstep with the
+# COPY lines in Dockerfile.
 data/*
 !data/practices.csv
-!data/department_to_practice.csv
-!data/bu_role_mapping.csv
 !data/licenses.yaml
 
 # Local-only docs / screenshots

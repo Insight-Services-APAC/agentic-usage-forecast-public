@@ -18,6 +18,17 @@ if TYPE_CHECKING:
     import duckdb
 
 
+def normalise_email(value: str | None) -> str:
+    """Single source of truth for email case-insensitivity across modules.
+
+    Every comparison or PK derivation involving an email — Entra principals,
+    CSV imports, bu_role_mapping rows, force-admin allowlist — MUST go
+    through this. Returns "" for None / whitespace so caller-side
+    `if not normalised` checks are uniform.
+    """
+    return (value or "").strip().lower()
+
+
 def users_ddl(table: str = "users") -> str:
     return (
         f"CREATE TABLE IF NOT EXISTS {table} (\n"
@@ -135,6 +146,14 @@ def ensure_identity_schema(conn: duckdb.DuckDBPyConnection) -> None:
     conn.execute(ingest_runs_ddl())
     conn.execute(identity_sync_log_ddl())
     conn.execute(UNIFIED_VIEW_SQL)
+    # Admin-editable runtime tables that used to live as image-baked CSVs.
+    # Each module owns its own DDL + one-time seed-from-CSV migration.
+    from aeuf.core.bu_role_mapping import ensure_bu_role_mapping_schema
+    from aeuf.core.department_to_practice import (
+        ensure_department_to_practice_schema,
+    )
+    ensure_bu_role_mapping_schema(conn)
+    ensure_department_to_practice_schema(conn)
 
 
 def upsert_user(

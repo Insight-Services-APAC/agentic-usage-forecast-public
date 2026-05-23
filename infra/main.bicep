@@ -259,7 +259,16 @@ resource caApp 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'AEUF_DB',                                value: '/data/events.duckdb' }
             { name: 'AEUF_PORT',                              value: '3420' }
             { name: 'AEUF_FORCE_ADMINS',                      value: forceAdminEmails }
-            { name: 'AEUF_BU_ROLE_MAPPING',                   value: '/data/bu_role_mapping.csv' }
+            { name: 'AEUF_LICENSES_PATH',                     value: '/data/licenses.yaml' }
+            // bu_role_mapping + department_to_practice tables are DB-backed
+            // (in events.duckdb). Optional one-time CSV seeds via
+            //   AEUF_BU_ROLE_MAPPING_SEED_CSV
+            //   AEUF_DEPT_PRACTICE_SEED_CSV
+            // Not set here on purpose — admin populates via the dashboard
+            // (Admin → BU role mapping / Department mapping). Set one of
+            // these only if you want a fresh deploy to auto-seed from a
+            // CSV at the named path (the migration only seeds when the
+            // corresponding table is empty, so it's a no-op on re-deploy).
             { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING',  value: appInsights.properties.ConnectionString }
           ], empty(githubAdminToken) ? [] : [
             { name: 'AEUF_GITHUB_ADMIN_TOKEN', secretRef: 'github-admin-token' }
@@ -271,7 +280,15 @@ resource caApp 'Microsoft.App/containerApps@2024-03-01' = {
       volumes: [
         { name: 'data', storageType: 'AzureFile', storageName: caEnvStorage.name }
       ]
-      scale: { minReplicas: 1, maxReplicas: 1 }   // DuckDB single-writer
+      // Load-bearing for correctness, NOT just cost:
+      //   1. DuckDB single-writer constraint — concurrent writers corrupt the file.
+      //   2. design_app/auth + aeuf.core.{bu_role_mapping,department_to_practice}
+      //      keep per-process caches with no cross-replica invalidation. Bumping
+      //      maxReplicas would let one replica edit a mapping while another
+      //      keeps serving stale permissions until restart.
+      // Don't bump maxReplicas without addressing both. See
+      //   src/aeuf/core/bu_role_mapping.py "In-process cache" note.
+      scale: { minReplicas: 1, maxReplicas: 1 }
     }
   }
 }

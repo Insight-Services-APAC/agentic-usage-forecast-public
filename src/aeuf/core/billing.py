@@ -26,15 +26,49 @@ providers, not what we pay them.
 """
 from __future__ import annotations
 
+import os
+import shutil
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 
 import yaml
 
-CONFIG_PATH = Path("data/licenses.yaml")
+# CONFIG_PATH defaults to the Azure Files mount at /data/licenses.yaml in the
+# deployed container, falling back to the repo-relative `data/licenses.yaml`
+# for local development. Override via AEUF_LICENSES_PATH if needed.
+#
+# Old behaviour (image-baked at /app/data/licenses.yaml) is preserved by the
+# `ensure_licenses_seed()` helper, which copies the image-baked seed file to
+# the mount on first container start if the mount is empty. After that, the
+# admin Licences UI writes to the mount path and the image-baked copy is
+# never read again.
+CONFIG_PATH = Path(os.environ.get(
+    "AEUF_LICENSES_PATH",
+    "/data/licenses.yaml" if Path("/data").is_dir() else "data/licenses.yaml",
+))
 TRANSITION_DEFAULT = date(2026, 6, 1)
 POOL_TIER_CUTOFF   = date(2026, 9, 1)
+
+
+def ensure_licenses_seed(
+    target: Path = CONFIG_PATH,
+    seed_source: Path = Path("data/licenses.yaml"),
+) -> bool:
+    """Copy the image-baked seed YAML to `target` if `target` doesn't yet exist.
+
+    Idempotent: returns True if a copy happened, False if target was already
+    present. Designed to be called from the FastAPI startup event so a fresh
+    Azure Files mount gets the default licences config without manual seeding.
+    Once the file exists at the mount, the admin Licences editor owns it.
+    """
+    if target.exists():
+        return False
+    if not seed_source.exists() or target == seed_source:
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(seed_source, target)
+    return True
 
 
 @dataclass

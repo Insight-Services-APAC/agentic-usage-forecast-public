@@ -308,6 +308,23 @@ def sync_practices_from_graph(
             ],
         }
     except Exception as e:  # noqa: BLE001 — surface to caller
+        # Sanitise BOTH the immediate response AND the persisted log row so
+        # that a later admin viewing the Identity-sync log doesn't see the
+        # raw Graph body (which may echo request URL fragments containing
+        # the tenant / client_id). Full body goes to the Python logger →
+        # app-insights for debug-on-demand.
+        import logging as _logging
+        if isinstance(e, GraphAPIError):
+            safe_msg = f"Graph HTTP {e.code}"
+            _logging.getLogger("aeuf.graph").exception(
+                "Graph sync failed (sync_id=%s, code=%d, body suppressed): %s",
+                sync_id, e.code, e.body[:1000],
+            )
+        else:
+            safe_msg = str(e)[:200]
+            _logging.getLogger("aeuf.graph").exception(
+                "Graph sync failed (sync_id=%s): %s", sync_id, e,
+            )
         if apply:
             record_sync_run(
                 conn,
@@ -321,11 +338,11 @@ def sync_practices_from_graph(
                 matched=0,
                 updated=0,
                 status="error",
-                error_msg=str(e)[:400],
+                error_msg=safe_msg,
             )
         return {
             "sync_id": sync_id,
             "status": "error",
-            "error": str(e)[:400],
+            "error": safe_msg,
             "dry_run": not apply,
         }

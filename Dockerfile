@@ -28,13 +28,20 @@ RUN pip install -e '.[web]'
 # Source: the canonical Python lib + the design-app server + static assets.
 COPY --chown=aeuf:aeuf src/         /app/src/
 COPY --chown=aeuf:aeuf design_app/  /app/design_app/
-# Seed CSVs / config — every file the running app reads from /app/data at boot.
-# Keep this an explicit allow-list (no `COPY data/*.csv`) so we don't ship
-# data/synthetic.csv (~20 MB) or the per-user ccusage exports into the image.
-COPY --chown=aeuf:aeuf data/practices.csv               /app/data/practices.csv
-COPY --chown=aeuf:aeuf data/department_to_practice.csv  /app/data/department_to_practice.csv
-COPY --chown=aeuf:aeuf data/bu_role_mapping.csv         /app/data/bu_role_mapping.csv
-COPY --chown=aeuf:aeuf data/licenses.yaml               /app/data/licenses.yaml
+# Two image-baked files left, both seed-only (never read at request-time):
+#   practices.csv  — read once by `bulk_setup` to populate the practices DB
+#                    table; runtime serving / edits go through that table.
+#   licenses.yaml  — read ONCE by `ensure_licenses_seed()` on first container
+#                    boot, copied to /data/licenses.yaml on the Azure Files
+#                    mount; admin edits go to /data/ from then on. We keep
+#                    the image-baked default because it's ~50 lines of
+#                    curated per-vendor billing config the admin would
+#                    otherwise have to re-enter row-by-row in the UI.
+# bu_role_mapping and department_to_practice are DB-backed admin-editable
+# from a fresh-empty state; small enough that re-entry through the UI is
+# acceptable, so no image-baked seed for those.
+COPY --chown=aeuf:aeuf data/practices.csv  /app/data/practices.csv
+COPY --chown=aeuf:aeuf data/licenses.yaml  /app/data/licenses.yaml
 
 # Volume mount target. Container Apps will attach Azure Files here at /data
 # at runtime. The build-time mkdir is just a placeholder; the bicep
