@@ -223,6 +223,33 @@ resource caApp 'Microsoft.App/containerApps@2024-03-01' = {
       secrets: allSecrets
     }
     template: {
+      // Init container reconciles the Azure Files (SMB) mount with the main
+      // container's non-root user. Container Apps mounts Azure Files via cifs;
+      // the precise default of file_mode / uid varies across regions and the
+      // managedEnvironments/storages api-version. Belt-and-braces: an init
+      // container runs as root, chowns /data to uid 10001 and sets a permissive
+      // mode, then exits before the main container (which runs as `aeuf`,
+      // uid 10001 per the Dockerfile) starts. Uses a public mariner busybox
+      // image because reusing `containerImage` would inherit its USER aeuf
+      // directive and the chown would no-op.
+      //
+      // Note: if the cifs mount does not honour chown (some Azure Files SMB
+      // configurations silently no-op POSIX ownership changes), the chmod
+      // u+rwX fallback still makes the dir owner-writable; if the mount
+      // already exposes file_mode=0777 (the common default) the whole step
+      // is a defensive no-op. The real defeat case is an SMB mount with
+      // restrictive defaults AND non-root container; in that scenario the
+      // follow-up is either NfsAzureFile (premium SKU) or reverting USER aeuf.
+      initContainers: [
+        {
+          name: 'init-data-perms'
+          image: 'mcr.microsoft.com/cbl-mariner/busybox:2.0'
+          command: [ '/bin/sh', '-c' ]
+          args: [ 'chown -R 10001:10001 /data 2>/dev/null; chmod -R u+rwX,g+rwX /data 2>/dev/null; ls -la /data | head' ]
+          resources: { cpu: json('0.25'), memory: '0.5Gi' }
+          volumeMounts: [ { volumeName: 'data', mountPath: '/data' } ]
+        }
+      ]
       containers: [
         {
           name: 'aeuf'
@@ -275,6 +302,11 @@ resource caAppAuth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = if (en
     globalValidation: {
       unauthenticatedClientAction: 'RedirectToLoginPage'
       redirectToProvider: 'azureactivedirectory'
+      // /health is the Container Apps readiness probe — must answer 200 without
+      // an Entra cookie. Without this, the probe gets a 302 to the login page
+      // and the revision never goes Ready. Restrict to the exact path so we
+      // don't accidentally surface any unauthenticated subpath.
+      excludedPaths: [ '/health' ]
     }
     identityProviders: {
       azureActiveDirectory: {

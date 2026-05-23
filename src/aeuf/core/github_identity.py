@@ -24,10 +24,11 @@ import json
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Iterable, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import duckdb
@@ -206,7 +207,7 @@ def apply_mappings_to_copilot_users(
     for m in mappings:
         # Match on actor_id pattern copilot:<org>:<login>. Use lower-match on
         # the login portion to handle case mismatches between SAML and CSV.
-        result = conn.execute(
+        conn.execute(
             """
             UPDATE users
                SET email = ?

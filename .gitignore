@@ -48,3 +48,6 @@ nohup.out
 
 # ─── Generated docs / audit screenshots ──────────────────────────────────
 docs/screenshots/audit/
+
+# Local security audit blackboard
+.claude-audit/

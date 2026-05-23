@@ -165,6 +165,55 @@ def upsert_user(
     )
 
 
+def auto_create_users_from_events(
+    conn: duckdb.DuckDBPyConnection, vendor: str
+) -> int:
+    """For any actor_id in events that doesn't have a matching users row, create one.
+
+    Default attribution:
+        user_key     = the full actor_id  (each org-instance is its own user, so
+                       the same username under multiple orgs creates distinct
+                       rows — no data loss in the unified_user_costs JOIN)
+        display_name = username (with " (<org>)" suffix when org != '_')
+        plan_type    = 'enterprise' for copilot / 'max' for claude-code
+        practice     = NULL — admin assigns via Admin > Users
+
+    Returns the number of users created. Uses ON CONFLICT DO NOTHING for
+    re-ingest idempotency. `vendor` is passed as a query parameter (never
+    interpolated into the SQL string) so it cannot induce injection even
+    when a hostile adapter supplies a crafted vendor value.
+    """
+    new_users = conn.execute(
+        "SELECT DISTINCT e.actor_id, "
+        "       regexp_extract(e.actor_id, ':([^:]+)$', 1)     AS username, "
+        "       regexp_extract(e.actor_id, '^[^:]+:([^:]+):', 1) AS org "
+        "FROM events e "
+        "LEFT JOIN users u ON u.actor_id = e.actor_id AND u.vendor = e.vendor "
+        "WHERE e.vendor = ? AND u.user_key IS NULL",
+        [vendor],
+    ).fetchall()
+    if not new_users:
+        return 0
+    plan_default = "enterprise" if vendor == "copilot" else "max"
+    rows = []
+    for actor_id, username, org in new_users:
+        if not username:
+            continue
+        if org and org != "_":
+            display = f"{username} ({org})"
+        else:
+            display = username.replace("_", " ").title()
+        rows.append((actor_id, display, vendor, actor_id, plan_default, None))
+    if not rows:
+        return 0
+    conn.executemany(
+        "INSERT INTO users (user_key, display_name, vendor, actor_id, plan_type, practice) "
+        "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        rows,
+    )
+    return len(rows)
+
+
 def record_ingest_run(
     conn: duckdb.DuckDBPyConnection,
     *,

@@ -2,7 +2,11 @@
 import duckdb
 import pytest
 
-from aeuf.core.identity import ensure_identity_schema, upsert_user
+from aeuf.core.identity import (
+    auto_create_users_from_events,
+    ensure_identity_schema,
+    upsert_user,
+)
 from aeuf.core.store import ensure_events_schema
 
 
@@ -51,6 +55,67 @@ def test_upsert_user_replace_overwrites_email(conn):
         "SELECT count(*) FROM users WHERE user_key='ada' AND vendor='claude-code'"
     ).fetchone()[0]
     assert n == 1
+
+
+# ── auto_create_users_from_events — moved out of server.py in PR #10 ───────
+def _insert_event(conn, actor_id, vendor, source_row_hash):
+    conn.execute(
+        "INSERT INTO events (event_date, vendor, product, agent_kind, model, sku, "
+        "actor_id, source, native_cost_usd, source_row_hash) "
+        "VALUES ('2026-01-01', ?, 'p', 'k', 'm', 's', ?, 'test', 0.0, ?)",
+        [vendor, actor_id, source_row_hash],
+    )
+
+
+def test_auto_create_users_creates_one_row_per_actor(conn):
+    _insert_event(conn, "copilot:acme:alice", "copilot", "h1")
+    _insert_event(conn, "copilot:acme:bob",   "copilot", "h2")
+    n = auto_create_users_from_events(conn, vendor="copilot")
+    assert n == 2
+    rows = conn.execute(
+        "SELECT user_key, display_name, plan_type FROM users WHERE vendor = 'copilot' ORDER BY user_key"
+    ).fetchall()
+    assert rows == [
+        ("copilot:acme:alice", "alice (acme)", "enterprise"),
+        ("copilot:acme:bob",   "bob (acme)",   "enterprise"),
+    ]
+
+
+def test_auto_create_users_is_idempotent(conn):
+    """Re-ingest of the same events does not duplicate user rows."""
+    _insert_event(conn, "copilot:acme:alice", "copilot", "h1")
+    first  = auto_create_users_from_events(conn, vendor="copilot")
+    second = auto_create_users_from_events(conn, vendor="copilot")
+    assert first == 1
+    assert second == 0
+    n = conn.execute("SELECT count(*) FROM users WHERE vendor = 'copilot'").fetchone()[0]
+    assert n == 1
+
+
+def test_auto_create_users_parameterises_vendor_blocks_sqli(conn):
+    """Hostile vendor literal must be stored verbatim — not interpolated as SQL.
+
+    The function was an f-string `WHERE e.vendor = '{vendor}'` in server.py
+    before PR #10 moved it to identity.py with a bound parameter. A hostile
+    vendor string `copilot' OR 1=1; --` would have matched every row under
+    the old query; the parameterised version stores it literally and only
+    matches its own vendor column.
+    """
+    hostile = "copilot' OR 1=1; --"
+    _insert_event(conn, "copilot:acme:alice", hostile, "h1")  # belongs to hostile-vendor
+    _insert_event(conn, "copilot:acme:bob",   "copilot", "h2")  # legitimate vendor
+    # Run the function with the hostile string as the vendor parameter.
+    n = auto_create_users_from_events(conn, vendor=hostile)
+    assert n == 1, "hostile vendor parameter must match ONLY its own vendor column, not all rows"
+    row = conn.execute(
+        "SELECT user_key, vendor FROM users WHERE user_key = 'copilot:acme:alice'"
+    ).fetchone()
+    assert row == ("copilot:acme:alice", hostile), "hostile string stored literally as vendor"
+    # The legitimate copilot row should NOT have been created by the hostile call.
+    bob = conn.execute(
+        "SELECT count(*) FROM users WHERE user_key = 'copilot:acme:bob'"
+    ).fetchone()[0]
+    assert bob == 0, "hostile call must not have touched legitimate-vendor rows"
 
 
 def test_upsert_user_email_enables_cross_vendor_collapse(conn):

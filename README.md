@@ -54,7 +54,7 @@ For the canonical event schema, vendor caveats, and data-source provenance, see 
 ```bash
 # Setup
 python -m venv .venv
-.venv/bin/pip install -e '.[dev]' fastapi 'uvicorn[standard]' python-multipart jinja2
+.venv/bin/pip install -e '.[dev]'
 
 # Seed (synthetic data + practice catalogue + licence defaults)
 .venv/bin/python -m aeuf.tools.bulk_setup

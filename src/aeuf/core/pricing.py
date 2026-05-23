@@ -19,6 +19,7 @@ The `pricing` table is a sibling to `events` in the same DuckDB file.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import urllib.request
@@ -30,8 +31,19 @@ if TYPE_CHECKING:
     import duckdb
     import pandas as pd
 
+# Pin the LiteLLM pricebook to a known-good commit so a supply-chain compromise
+# of the LiteLLM repo (or a `main`-branch typo that re-prices every model 100x)
+# can't silently corrupt our cost calculations. To roll forward:
+#   1. Pick the new commit from https://github.com/BerriAI/litellm/commits/main/model_prices_and_context_window.json
+#   2. Curl the raw file at that SHA, sha256sum it, compare against a manual review of the diff
+#   3. Bump both constants below in the same commit, then re-run pytest
+#   4. Document the rationale in the bump commit message (and the PR description)
+LITELLM_PIN_SHA: Final[str] = "e9f0eddbd1d8f0e4053aaf822ff023e5711563b1"  # 2026-05-22
+LITELLM_PIN_SHA256: Final[str] = (
+    "38d9d644a281b444a3569289b5c0fc9c8745d7eca14422eeac6063d54da06548"
+)
 LITELLM_URL: Final[str] = (
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/"
+    f"https://raw.githubusercontent.com/BerriAI/litellm/{LITELLM_PIN_SHA}/"
     "model_prices_and_context_window.json"
 )
 
@@ -136,14 +148,32 @@ def _slug(name: str) -> str:
 def fetch_litellm(source: str | Path | None = None, *, timeout: float = 10.0) -> dict:
     """Load LiteLLM's pricing dataset.
 
-    `source` may be a local file path or an HTTP(S) URL. Defaults to the live
-    LiteLLM URL. The leading 'sample_spec' documentation entry is stripped.
+    `source` may be a local file path or an HTTP(S) URL. Defaults to the
+    SHA-pinned LiteLLM URL. The leading 'sample_spec' documentation entry is
+    stripped.
+
+    When fetching the default (pinned) URL, verifies the file's sha256 against
+    `LITELLM_PIN_SHA256` and raises ValueError on mismatch — a tripwire for
+    GitHub serving altered bytes (shouldn't happen with a content-addressed URL
+    but a defensive check costs nothing). Tests and custom sources skip the
+    check so synthetic fixtures continue to work.
     """
     src = source if source is not None else LITELLM_URL
     src_str = str(src)
+    verify = source is None  # only verify when using the pinned default
     if src_str.startswith("http://") or src_str.startswith("https://"):
         with urllib.request.urlopen(src_str, timeout=timeout) as resp:
-            data = json.load(resp)
+            raw = resp.read()
+        if verify:
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest != LITELLM_PIN_SHA256:
+                raise ValueError(
+                    f"LiteLLM pricebook checksum mismatch: expected "
+                    f"{LITELLM_PIN_SHA256}, got {digest}. The pinned commit "
+                    f"may have been force-pushed, or the GitHub raw response "
+                    f"was tampered with in transit."
+                )
+        data = json.loads(raw)
     else:
         with open(src_str, encoding="utf-8") as f:
             data = json.load(f)

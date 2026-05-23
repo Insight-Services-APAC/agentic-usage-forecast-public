@@ -1,6 +1,9 @@
 """Tests for the pricebook."""
 from __future__ import annotations
 
+import hashlib
+import os
+import urllib.request
 from pathlib import Path
 
 import pandas as pd
@@ -9,6 +12,8 @@ import pytest
 from aeuf.adapters.claude_code import ingest as cc_ingest
 from aeuf.adapters.copilot import ingest as cp_ingest
 from aeuf.core.pricing import (
+    LITELLM_PIN_SHA256,
+    LITELLM_URL,
     build_pricebook,
     fetch_litellm,
     missing_models,
@@ -170,3 +175,28 @@ def test_missing_models_excludes_matched(tmp_path: Path):
         assert miss["sum_native_cost_usd"].is_monotonic_decreasing
     finally:
         conn.close()
+
+
+# ── LiteLLM SHA pin freshness — opt-in via AEUF_E2E=1 ────────────────────────
+@pytest.mark.skipif(
+    os.environ.get("AEUF_E2E") != "1",
+    reason="opt-in: fetches the pinned LiteLLM URL. Run with AEUF_E2E=1 before bumping the pin.",
+)
+def test_litellm_pin_sha256_matches_remote():
+    """When the LiteLLM pin SHA is bumped, the bytes' sha256 must be updated together.
+
+    Run pre-merge whenever `LITELLM_PIN_SHA` changes:
+        AEUF_E2E=1 pytest -k pin_sha256
+    Without this gate, a contributor bumping the SHA and forgetting the
+    sha256 only finds out at runtime when admin clicks "Refresh pricing"
+    and the app raises ValueError. This test is the pre-merge tripwire.
+    """
+    with urllib.request.urlopen(LITELLM_URL, timeout=30) as resp:
+        raw = resp.read()
+    digest = hashlib.sha256(raw).hexdigest()
+    assert digest == LITELLM_PIN_SHA256, (
+        f"LiteLLM pinned URL {LITELLM_URL} returned sha256={digest}, "
+        f"but pricing.py declares LITELLM_PIN_SHA256={LITELLM_PIN_SHA256}. "
+        f"Either GitHub force-pushed the pinned commit (unlikely) or you "
+        f"bumped LITELLM_PIN_SHA without updating LITELLM_PIN_SHA256."
+    )

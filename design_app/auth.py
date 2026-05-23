@@ -51,6 +51,45 @@ ROLE_VIEWER   = "aeuf.viewer"
 
 DEFAULT_FORCE_ADMINS = "ada.lovelace@example.com"
 
+# Set by Azure Container Apps and App Service respectively. If either is set
+# we're running in a deployed environment, where AEUF_AUTH_BYPASS must NOT
+# silently disable auth — Easy Auth in front of a CA app deliberately enforces
+# RBAC and the bypass is a local-dev escape hatch only.
+_DEPLOYED_ENV_VARS = ("CONTAINER_APP_NAME", "WEBSITE_SITE_NAME")
+
+
+def _is_deployed_env() -> bool:
+    return any(os.environ.get(v) for v in _DEPLOYED_ENV_VARS)
+
+
+def _auth_bypass_enabled() -> bool:
+    """True only when ALL of the following hold:
+       1. AEUF_AUTH_BYPASS=1 (operator opts in)
+       2. AEUF_LOCAL_DEV=1   (operator confirms this is a dev host, not prod)
+       3. No known deployed-env signal (CONTAINER_APP_NAME, WEBSITE_SITE_NAME)
+
+    The double-positive (1 + 2) is the durable guard: AEUF_AUTH_BYPASS alone
+    might leak via a copy-pasted env, and the deployed-env signal (3) only
+    catches Container Apps + App Service. Operators on K8s / ECS / docker-run
+    are caught by the AEUF_LOCAL_DEV requirement, which has to be set
+    deliberately. Refuses loudly so a SIEM search surfaces accidental enables.
+    """
+    if os.environ.get("AEUF_AUTH_BYPASS") != "1":
+        return False
+    if os.environ.get("AEUF_LOCAL_DEV") != "1":
+        log.error(
+            "AEUF_AUTH_BYPASS=1 set without AEUF_LOCAL_DEV=1. "
+            "Refusing — set AEUF_LOCAL_DEV=1 only on developer hosts."
+        )
+        return False
+    if _is_deployed_env():
+        log.error(
+            "AEUF_AUTH_BYPASS=1 + AEUF_LOCAL_DEV=1 set in a deployed environment "
+            "(CONTAINER_APP_NAME/WEBSITE_SITE_NAME present). Refusing to bypass auth."
+        )
+        return False
+    return True
+
 BU_ROLE_MAPPING_CSV = Path(os.environ.get(
     "AEUF_BU_ROLE_MAPPING", "data/bu_role_mapping.csv",
 ))
@@ -154,7 +193,10 @@ def _parse_principal(header_value: str | None) -> AeufUser | None:
     # of what Entra says. The bootstrap admin pattern.
     if email in _force_admin_set():
         roles.add(ROLE_ADMIN)
-        log.info("force-admin promotion for %s", email)
+        # WARN level (not INFO) so SIEM / log searches surface it. The allow-list
+        # is the bootstrap escape hatch; every promotion is worth being able to
+        # find in a log search later.
+        log.warning("force-admin promotion via AEUF_FORCE_ADMINS allowlist: email=%s", email)
 
     user = AeufUser(email=email, name=name, oid=oid, roles=roles)
     if user.is_bu_owner:
@@ -165,7 +207,7 @@ def _parse_principal(header_value: str | None) -> AeufUser | None:
 
 def get_user(request: Request) -> AeufUser:
     """Pluck the user already attached by middleware, or short-circuit in dev."""
-    if os.environ.get("AEUF_AUTH_BYPASS") == "1":
+    if _auth_bypass_enabled():
         return AeufUser(
             email="admin@local", name="Local Dev",
             oid=None, roles={ROLE_ADMIN},
@@ -196,7 +238,7 @@ async def auth_middleware(request: Request, call_next):
     request.state.user = _parse_principal(
         request.headers.get("x-ms-client-principal")
     )
-    if request.state.user is None and os.environ.get("AEUF_AUTH_BYPASS") == "1":
+    if request.state.user is None and _auth_bypass_enabled():
         request.state.user = AeufUser(
             email="admin@local", name="Local Dev", oid=None, roles={ROLE_ADMIN},
         )

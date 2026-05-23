@@ -11,24 +11,39 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # tini: PID 1 + signal forwarding so SIGTERM from Container Apps shuts uvicorn cleanly.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends tini \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system --gid 10001 aeuf \
+ && useradd  --system --uid 10001 --gid aeuf --home-dir /app --shell /usr/sbin/nologin aeuf
 
 WORKDIR /app
 
 # Install Python deps first for layer caching — pyproject.toml + the bare minimum
 # package surface so a `pip install -e .` pulls everything we need.
-COPY pyproject.toml /app/
-COPY src/aeuf/__init__.py /app/src/aeuf/__init__.py
-RUN pip install -e . fastapi 'uvicorn[standard]' python-multipart jinja2
+# COPY --chown so each layer is born aeuf-owned; saves a final `chown -R` layer
+# (which would otherwise duplicate every root-owned blob ~30 MB in image size).
+COPY --chown=aeuf:aeuf pyproject.toml /app/
+COPY --chown=aeuf:aeuf src/aeuf/__init__.py /app/src/aeuf/__init__.py
+RUN pip install -e '.[web]'
 
 # Source: the canonical Python lib + the design-app server + static assets.
-COPY src/         /app/src/
-COPY design_app/  /app/design_app/
-COPY data/practices.csv /app/data/practices.csv
+COPY --chown=aeuf:aeuf src/         /app/src/
+COPY --chown=aeuf:aeuf design_app/  /app/design_app/
+# Seed CSVs / config — every file the running app reads from /app/data at boot.
+# Keep this an explicit allow-list (no `COPY data/*.csv`) so we don't ship
+# data/synthetic.csv (~20 MB) or the per-user ccusage exports into the image.
+COPY --chown=aeuf:aeuf data/practices.csv               /app/data/practices.csv
+COPY --chown=aeuf:aeuf data/department_to_practice.csv  /app/data/department_to_practice.csv
+COPY --chown=aeuf:aeuf data/bu_role_mapping.csv         /app/data/bu_role_mapping.csv
+COPY --chown=aeuf:aeuf data/licenses.yaml               /app/data/licenses.yaml
 
-# Volume mount target. Container Apps will attach Azure Files here at /data.
-RUN mkdir -p /data
+# Volume mount target. Container Apps will attach Azure Files here at /data
+# at runtime. The build-time mkdir is just a placeholder; the bicep
+# initContainer chowns the runtime mount to uid 10001 before uvicorn starts.
+RUN mkdir -p /data && chown aeuf:aeuf /data
+
 ENV AEUF_DB=/data/events.duckdb
+
+USER aeuf
 
 EXPOSE 3420
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \

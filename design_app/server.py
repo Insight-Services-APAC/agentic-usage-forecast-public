@@ -9,6 +9,8 @@ data.js consumes AEUF_BOOT instead of generating fake data.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 import statistics
 import time
@@ -18,21 +20,34 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-
-import os
+from slowapi import Limiter
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
+from slowapi.util import get_remote_address
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from aeuf.adapters.claude_code import ingest as cc_ingest
 from aeuf.adapters.copilot import ingest as cp_ingest
 from aeuf.core.billing import (
-    compute_bill, list_periods, load_config as load_billing_config,
-    period_bounds, save_config as save_billing_config,
+    compute_bill,
+    list_periods,
+    period_bounds,
+)
+from aeuf.core.billing import (
+    load_config as load_billing_config,
+)
+from aeuf.core.billing import (
+    save_config as save_billing_config,
+)
+from aeuf.core.billing import (
     to_dict as billing_to_dict,
 )
 from aeuf.core.github_identity import sync_github_identities
 from aeuf.core.identity import (
+    auto_create_users_from_events,
     ensure_identity_schema,
     record_ingest_run,
     upsert_user,
@@ -448,9 +463,13 @@ def _render_page(filename: str, period: str | None = None) -> str:
     html = html_path.read_text(encoding="utf-8")
     boot = build_bootstrap_data(period=period)
     version = _asset_version()
+    # XSS defence: json.dumps does not escape `/`, so a DB-stored string
+    # containing `</script>` would break out of this inline script tag.
+    # Replace the close-tag sequence with the JS-equivalent before injection.
+    boot_json = json.dumps(boot, default=str).replace("</", "<\\/")
     boot_js = (
         '<script>'
-        f'window.AEUF_BOOT = {json.dumps(boot, default=str)};'
+        f'window.AEUF_BOOT = {boot_json};'
         '</script>\n  '
     )
     replacement = boot_js + f'<script src="assets/data.js?v={version}"></script>'
@@ -461,8 +480,97 @@ def _render_page(filename: str, period: str | None = None) -> str:
     return html
 
 
+log = logging.getLogger("aeuf.server")
+
+
+def _rate_limit_key(request: Request) -> str:
+    """Key rate limits by authenticated email when available, IP otherwise.
+
+    Per-user keying matters because every browser inside the corp NAT comes
+    from the same egress IP; without it, one heavy user would lock everyone
+    out. Falls back to remote address for the (rare) unauth paths like /health.
+    """
+    user = getattr(request.state, "user", None)
+    if user is not None and getattr(user, "email", None):
+        return user.email
+    return get_remote_address(request)
+
+
+# Global default per identity: enough headroom for the dashboard's burst of
+# 5-8 concurrent AJAX calls on page load plus rapid navigation across pages,
+# while still catching deliberate abuse. The two limits compose: a single
+# burst can be up to 30 within a second, but sustained ≥300/min still trips.
+# Mutating routes (ingest, pricing refresh, sync) get tighter per-route caps
+# via @limiter.limit("…") decorators on the handlers themselves.
+limiter = Limiter(key_func=_rate_limit_key, default_limits=["300/minute", "30/second"])
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """Attach baseline security headers to every response.
+
+    CSP keeps 'unsafe-inline' because the static UI inlines lots of small
+    bootstrap scripts and inline styles. A strict CSP would break the
+    landing page. Tighten this when the UI moves to nonce'd scripts.
+    """
+    async def dispatch(self, request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault(
+            "Strict-Transport-Security",
+            "max-age=63072000; includeSubDomains; preload",
+        )
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.plot.ly; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; "
+            "connect-src 'self'; "
+            "frame-ancestors 'none'; "
+            "base-uri 'self'",
+        )
+        response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        return response
+
+
 app = FastAPI(title="AEUF Cost Forecaster")
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, lambda req, exc: JSONResponse(
+    {"detail": f"rate limit exceeded: {exc.detail}"}, status_code=429,
+))
+# Middleware stack (Starlette is LIFO — last added runs OUTERMOST for the
+# request, INNERMOST for the response):
+#   auth_middleware     ← outermost: sets request.state.user before anything
+#   SecurityHeadersMW   ← adds response headers on the way out
+#   SlowAPIMiddleware   ← evaluates the rate-limit key, which reads
+#                          request.state.user; MUST stay below auth_middleware
+#                          in this file so it runs AFTER auth on the request.
+# Do not reorder without re-validating the rate-limit-key path; the existing
+# tests pin this order via the 429 test in tests/test_server.py.
+app.add_middleware(SlowAPIMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 app.middleware("http")(auth_middleware)
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Catch-all so unhandled exceptions never leak a stack trace to the client.
+
+    HTTPException is handled by FastAPI's default handler and bypasses this one,
+    so the typed 4xx messages we raise on purpose still reach the user verbatim.
+    """
+    error_id = uuid.uuid4().hex[:12]
+    log.error(
+        "unhandled exception error_id=%s path=%s",
+        error_id, request.url.path, exc_info=exc,
+    )
+    return JSONResponse(
+        {"detail": "internal error", "error_id": error_id},
+        status_code=500,
+    )
+
 
 app.mount("/assets", StaticFiles(directory=str(STATIC_DIR / "assets")), name="assets")
 
@@ -507,59 +615,46 @@ def _new_ingest_id() -> str:
     return f"ts-{int(time.time())}-{uuid.uuid4().hex[:6]}"
 
 
-def _auto_create_users_from_events(conn, vendor: str) -> int:
-    """For any actor_id in events that doesn't have a matching users row, create one.
+# Vendor + model name pattern for `model:path` admin routes. Permissive enough
+# to cover real model strings ("anthropic/claude-sonnet-4-5", "gpt-4o-2024-08-06",
+# "openai/o3-mini") and the colon-prefixed bedrock variants
+# ("anthropic.claude-3-5-sonnet-20240620-v1:0") but tight enough that a hostile
+# admin can't smuggle path segments or SQL meta-chars through the URL. Length
+# cap keeps the attack surface bounded.
+_MODEL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9._:/+-]{1,120}$")
+_VENDOR_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
-    Default attribution:
-        user_key     = the full actor_id  (each org-instance is its own user, so
-                       the same username under multiple orgs creates distinct
-                       rows — no data loss in the unified_user_costs JOIN)
-        display_name = username (with " (<org>)" suffix when org != '_')
-        plan_type    = 'enterprise' for copilot / 'max' for claude-code
-        practice     = NULL — admin assigns via Admin > Users
 
-    Returns the number of users created. Use ON CONFLICT DO NOTHING for
-    re-ingest idempotency.
+def _validate_pricing_route(vendor: str, model: str) -> None:
+    """Reject malformed vendor/model path segments before they hit the DB."""
+    if not _VENDOR_PATTERN.match(vendor):
+        raise HTTPException(400, "invalid vendor")
+    if not _MODEL_NAME_PATTERN.match(model):
+        raise HTTPException(400, "invalid model name")
+
+
+def _safe_upload_target(upload_dir: Path, raw_filename: str | None) -> Path:
+    """Resolve `upload_dir / raw_filename` safely against path traversal.
+
+    Strips any path components from the client-supplied filename, then
+    verifies the resolved target stays under `upload_dir`. Defends against
+    `file.filename = "../../app/data/events.duckdb"` style attacks.
     """
-    new_users = conn.execute(
-        f"""
-        SELECT DISTINCT e.actor_id,
-               regexp_extract(e.actor_id, ':([^:]+)$', 1)    AS username,
-               regexp_extract(e.actor_id, '^[^:]+:([^:]+):', 1) AS org
-        FROM events e
-        LEFT JOIN users u ON u.actor_id = e.actor_id AND u.vendor = e.vendor
-        WHERE e.vendor = '{vendor}' AND u.user_key IS NULL
-        """
-    ).fetchall()
-    if not new_users:
-        return 0
-    plan_default = "enterprise" if vendor == "copilot" else "max"
-    rows = []
-    for actor_id, username, org in new_users:
-        if not username:
-            continue
-        # Display name strips repetition: just username when no org or org == '_',
-        # otherwise "username (org)" for the dashboard's user picker.
-        if org and org != "_":
-            display = f"{username} ({org})"
-        else:
-            display = username.replace("_", " ").title()
-        rows.append((actor_id, display, vendor, actor_id, plan_default, None))
-    conn.executemany(
-        "INSERT INTO users (user_key, display_name, vendor, actor_id, plan_type, practice) "
-        "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-        rows,
-    )
-    return len(rows)
+    safe_name = Path(raw_filename or "upload.bin").name or "upload.bin"
+    target = (upload_dir / safe_name).resolve()
+    if not target.is_relative_to(upload_dir.resolve()):
+        raise HTTPException(400, "invalid filename")
+    return target
 
 
-@app.post("/api/ingest/copilot")
-async def ingest_copilot(file: UploadFile = File(...)) -> dict:
+@app.post("/api/ingest/copilot", dependencies=[Depends(require_admin)])
+@limiter.limit("5/minute")
+async def ingest_copilot(request: Request, file: UploadFile = File(...)) -> dict:
     """Ingest a Copilot CSV via the existing adapter."""
     ingest_id = _new_ingest_id()
     upload_dir = UPLOAD_ROOT / ingest_id
     upload_dir.mkdir(parents=True, exist_ok=True)
-    target = upload_dir / file.filename
+    target = _safe_upload_target(upload_dir, file.filename)
     content = await file.read()
     target.write_bytes(content)
     started = datetime.now()
@@ -572,7 +667,7 @@ async def ingest_copilot(file: UploadFile = File(...)) -> dict:
         cost = float(df["native_cost_usd"].sum())
         # Auto-create users for any new actor_ids — Copilot CSVs carry many
         # users per file, so the endpoint reconciles the users table to events.
-        new_users = _auto_create_users_from_events(conn, vendor="copilot")
+        new_users = auto_create_users_from_events(conn, vendor="copilot")
         record_ingest_run(
             conn, ingest_id=ingest_id, file_index=0,
             started_at=started, completed_at=datetime.now(),
@@ -590,8 +685,10 @@ async def ingest_copilot(file: UploadFile = File(...)) -> dict:
             "cost": cost, "new_users": new_users}
 
 
-@app.post("/api/ingest/ccusage")
+@app.post("/api/ingest/ccusage", dependencies=[Depends(require_admin)])
+@limiter.limit("10/minute")
 async def ingest_ccusage(
+    request: Request,
     file: UploadFile = File(...),
     user_key: str = Form(...),
     display_name: str = Form(...),
@@ -603,7 +700,7 @@ async def ingest_ccusage(
     ingest_id = _new_ingest_id()
     upload_dir = UPLOAD_ROOT / ingest_id
     upload_dir.mkdir(parents=True, exist_ok=True)
-    target = upload_dir / file.filename
+    target = _safe_upload_target(upload_dir, file.filename)
     content = await file.read()
     target.write_bytes(content)
     started = datetime.now()
@@ -879,6 +976,7 @@ def admin_list_pricing() -> JSONResponse:
 
 @app.patch("/api/admin/pricing/{vendor}/{model:path}", dependencies=[Depends(require_admin)])
 def admin_patch_pricing(vendor: str, model: str, patch: PricingPatch) -> JSONResponse:
+    _validate_pricing_route(vendor, model)
     conn = _get_rw_conn()
     try:
         ensure_pricing_schema_migration(conn)
@@ -907,6 +1005,7 @@ def admin_patch_pricing(vendor: str, model: str, patch: PricingPatch) -> JSONRes
 @app.post("/api/admin/pricing/{vendor}/{model:path}/reset", dependencies=[Depends(require_admin)])
 def admin_pricing_reset(vendor: str, model: str) -> JSONResponse:
     """Reset a row back to the LiteLLM-fetched original rates."""
+    _validate_pricing_route(vendor, model)
     conn = _get_rw_conn()
     try:
         conn.execute(
@@ -929,7 +1028,8 @@ def admin_pricing_reset(vendor: str, model: str) -> JSONResponse:
 
 
 @app.post("/api/admin/pricing/refresh", dependencies=[Depends(require_admin)])
-def admin_pricing_refresh() -> JSONResponse:
+@limiter.limit("3/minute")
+def admin_pricing_refresh(request: Request) -> JSONResponse:
     conn = _get_rw_conn()
     try:
         pricing_refresh(conn)
@@ -1053,7 +1153,8 @@ class IdentitySyncRequest(BaseModel):
 
 
 @app.post("/api/admin/sync/github-identities", dependencies=[Depends(require_admin)])
-def admin_sync_github_identities(req: IdentitySyncRequest) -> JSONResponse:
+@limiter.limit("3/minute")
+def admin_sync_github_identities(request: Request, req: IdentitySyncRequest) -> JSONResponse:
     """Pull (login → SSO email) mappings from GitHub SAML and stamp them on
     the users table. Once synced, the unified_user_costs view treats users
     sharing an email as one person across Copilot + Claude Code."""
