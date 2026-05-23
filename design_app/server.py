@@ -66,7 +66,18 @@ from aeuf.dashboard.lib.forecast import OPTIMISATIONS
 from design_app.auth import auth_middleware, require_admin  # noqa: E402
 
 STATIC_DIR = Path(__file__).parent / "static"
-DB_PATH = Path("data/events.duckdb")
+# AEUF_DB is set to /data/events.duckdb by the bicep — the Azure Files mount.
+# Without honouring this env var, the relative path resolves to
+# /app/data/events.duckdb from WORKDIR=/app, which is on the container's
+# ephemeral filesystem and gets wiped on every revision restart. This was a
+# silent data-loss bug from day one of the dev deploy until the empty-practices
+# dropdown in PR #11's new admin UI surfaced it. aeuf.core.auth already reads
+# the same env var for its bu_role_mapping read-only conn fallback; keep these
+# two in sync.
+DB_PATH = Path(os.environ.get("AEUF_DB", "data/events.duckdb"))
+# Uploads stay ephemeral by design — each ingest writes its CSV/JSON to a
+# per-ingest subdir, then never reads it back. Losing them on revision
+# restart is fine and avoids filling Azure Files with stale uploads.
 UPLOAD_ROOT = Path("data/uploads")
 
 # Map our practice slugs ↔ design's pill IDs so the CSS pill-pr-* classes apply unchanged.
