@@ -118,6 +118,49 @@ def test_auto_create_users_parameterises_vendor_blocks_sqli(conn):
     assert bob == 0, "hostile call must not have touched legitimate-vendor rows"
 
 
+# ── ensure_identity_schema auto-seeds practices from CSV ────────────────────
+def test_ensure_identity_schema_seeds_practices_from_env_pointed_csv(tmp_path, monkeypatch):
+    """Fresh DB + env-pointed CSV present → practices table populated on first run."""
+    csv_path = tmp_path / "practices.csv"
+    csv_path.write_text(
+        "name,display_name,colour,owner_name\n"
+        "ops,Operations,#94A3B8,\n"
+        "cto,CTO,#FF00FF,\n"
+    )
+    monkeypatch.setenv("AEUF_PRACTICES_SEED_CSV", str(csv_path))
+    c = duckdb.connect(":memory:")
+    ensure_events_schema(c)
+    ensure_identity_schema(c)
+    rows = c.execute("SELECT name FROM practices ORDER BY name").fetchall()
+    assert rows == [("cto",), ("ops",)]
+
+
+def test_ensure_identity_schema_skips_seed_when_already_populated(tmp_path, monkeypatch):
+    """Idempotent — re-running ensure_identity_schema doesn't re-import the CSV."""
+    csv_path = tmp_path / "practices.csv"
+    csv_path.write_text("name,display_name,colour,owner_name\nfresh,Fresh,,\n")
+    monkeypatch.setenv("AEUF_PRACTICES_SEED_CSV", str(csv_path))
+    c = duckdb.connect(":memory:")
+    ensure_events_schema(c)
+    ensure_identity_schema(c)
+    # Mutate the row (admin edit through the UI would look like this)
+    c.execute("UPDATE practices SET display_name = 'Renamed By Admin' WHERE name = 'fresh'")
+    # New CSV that would seed a different row — must NOT be applied
+    csv_path.write_text("name,display_name,colour,owner_name\nINJECTED,Bad,,\n")
+    ensure_identity_schema(c)
+    rows = c.execute("SELECT name, display_name FROM practices ORDER BY name").fetchall()
+    assert rows == [("fresh", "Renamed By Admin")], "re-run must not overwrite admin edits"
+
+
+def test_ensure_identity_schema_seed_missing_csv_is_noop(tmp_path, monkeypatch):
+    """Image without the seed CSV shouldn't crash — admin populates via UI."""
+    monkeypatch.setenv("AEUF_PRACTICES_SEED_CSV", str(tmp_path / "absent.csv"))
+    c = duckdb.connect(":memory:")
+    ensure_events_schema(c)
+    ensure_identity_schema(c)
+    assert c.execute("SELECT COUNT(*) FROM practices").fetchone()[0] == 0
+
+
 def test_upsert_user_email_enables_cross_vendor_collapse(conn):
     """A Claude Code user and a Copilot user sharing an email collapse to one
     canonical_user_key in unified_user_costs."""

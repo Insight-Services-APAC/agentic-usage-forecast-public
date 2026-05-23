@@ -11,6 +11,7 @@ change per-event; if a user upgrades Pro → Max, only this table updates. The
 from __future__ import annotations
 
 import csv
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -146,6 +147,20 @@ def ensure_identity_schema(conn: duckdb.DuckDBPyConnection) -> None:
     conn.execute(ingest_runs_ddl())
     conn.execute(identity_sync_log_ddl())
     conn.execute(UNIFIED_VIEW_SQL)
+    # One-time seed-from-CSV for the practices catalogue. Mirrors the
+    # admin-editable bu_role_mapping / department_to_practice migrations: only
+    # seeds when the table is empty, so re-deploys / re-starts are no-ops and
+    # admin edits made via the dashboard are never overwritten. Without this,
+    # a fresh DB ships an empty practices catalogue (every dropdown that
+    # consumes window.AEUF.PRACTICES — BU role mapping, Department mapping,
+    # Users → practice picker — renders zero options). bulk_setup used to be
+    # the only path that populated this table; it stays available for the
+    # full local-dev seed but is no longer required for first-run dashboards.
+    existing = conn.execute("SELECT COUNT(*) FROM practices").fetchone()[0]
+    if existing == 0:
+        seed_path = Path(os.environ.get("AEUF_PRACTICES_SEED_CSV", "data/practices.csv"))
+        if seed_path.exists():
+            load_practices_csv(conn, seed_path)
     # Admin-editable runtime tables that used to live as image-baked CSVs.
     # Each module owns its own DDL + one-time seed-from-CSV migration.
     from aeuf.core.bu_role_mapping import ensure_bu_role_mapping_schema

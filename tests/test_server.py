@@ -52,6 +52,7 @@ def app_with_isolated_db(tmp_path, monkeypatch):
     # test fixtures with unexpected rows.
     monkeypatch.setenv("AEUF_BU_ROLE_MAPPING_SEED_CSV", str(tmp_path / "no-bu-seed.csv"))
     monkeypatch.setenv("AEUF_DEPT_PRACTICE_SEED_CSV",   str(tmp_path / "no-dept-seed.csv"))
+    monkeypatch.setenv("AEUF_PRACTICES_SEED_CSV",       str(tmp_path / "no-practices-seed.csv"))
     from design_app import server as server_mod
     monkeypatch.setattr(server_mod, "DB_PATH", db)
     monkeypatch.setattr(server_mod, "UPLOAD_ROOT", uploads)
