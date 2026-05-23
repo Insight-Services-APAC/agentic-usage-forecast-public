@@ -12,8 +12,10 @@ from aeuf.core.github_identity import (
     IdentityMapping,
     apply_mappings_to_copilot_users,
     fetch_identities,
+    parse_identity_csv,
     record_sync_run,
     sync_github_identities,
+    sync_identities_from_file,
 )
 from aeuf.core.identity import ensure_identity_schema
 from aeuf.core.store import ensure_events_schema
@@ -258,3 +260,63 @@ def test_record_sync_run_writes_audit_log(conn):
         "SELECT sync_id, source, fetched, matched, updated, status FROM identity_sync_log"
     ).fetchone()
     assert row == ("x", "github-saml", 12, 10, 11, "success")
+
+
+# ── CSV identity import (no-API path) ───────────────────────────────────────
+def test_parse_identity_csv_basic(tmp_path):
+    csv_path = tmp_path / "export.csv"
+    csv_path.write_text(
+        "login,name,role,saml_name_id\n"
+        "alovelace,Ada Lovelace,Member,Ada.Lovelace@EXAMPLE.com\n"
+        "AaronBell,,Member,aaron.bell@example.com\n",
+        encoding="utf-8",
+    )
+    out = parse_identity_csv(csv_path)
+    # email lowercased, login preserved, blank name → None
+    assert IdentityMapping("alovelace", "ada.lovelace@example.com", "Ada Lovelace") in out
+    assert IdentityMapping("AaronBell", "aaron.bell@example.com", None) in out
+
+
+def test_parse_identity_csv_skips_rows_without_usable_email(tmp_path):
+    csv_path = tmp_path / "export.csv"
+    csv_path.write_text(
+        "login,saml_name_id\n"
+        "noemail,\n"
+        "weird,not-an-email\n"
+        ",no-login@x.com\n"
+        "ok,ok@x.com\n",
+        encoding="utf-8",
+    )
+    assert [m.login for m in parse_identity_csv(csv_path)] == ["ok"]
+
+
+def test_parse_identity_csv_accepts_email_column(tmp_path):
+    """Falls back to a plain `email` column when `saml_name_id` is absent."""
+    csv_path = tmp_path / "export.csv"
+    csv_path.write_text("login,email\nok,ok@x.com\n", encoding="utf-8")
+    assert parse_identity_csv(csv_path) == [IdentityMapping("ok", "ok@x.com", None)]
+
+
+def test_sync_identities_from_file_happy_path(conn, tmp_path):
+    csv_path = tmp_path / "export.csv"
+    csv_path.write_text(
+        "login,name,saml_name_id\n"
+        "alovelace,Ada,ada.lovelace@example.com\n"
+        "AaronBell,Aaron Bell,aaron.bell@example.com\n",
+        encoding="utf-8",
+    )
+    result = sync_identities_from_file(conn, path=csv_path)
+    assert result["status"] == "success"
+    assert result["fetched"] == 2
+    assert result["matched_logins"] == 2
+    assert result["updated_rows"] == 3       # alovelace appears in 2 orgs → 2 rows
+    log = conn.execute(
+        "SELECT scope, source, fetched, matched, updated, status FROM identity_sync_log"
+    ).fetchone()
+    assert log == ("file", "github-csv-export", 2, 2, 3, "success")
+
+
+def test_sync_identities_from_file_records_failure(conn, tmp_path):
+    result = sync_identities_from_file(conn, path=tmp_path / "does-not-exist.csv")
+    assert result["status"] == "error"
+    assert conn.execute("SELECT status FROM identity_sync_log").fetchone()[0] == "error"

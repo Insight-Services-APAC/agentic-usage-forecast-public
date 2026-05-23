@@ -237,26 +237,33 @@ def build_bootstrap_data(period: str | None = None) -> dict[str, Any]:
                 "spend_cc":      d["spend_cc"],
             })
 
-        # Users — every user with rolled-up totals + token shape, scoped to period
+        # Users — every PERSON (collapsed across vendors/orgs by canonical_user_key)
+        # with rolled-up totals + token shape, scoped to period. unified_user_costs
+        # is an INNER join, so users with no events in the period drop out — which
+        # is the desired behaviour for the user list.
         user_rows = conn.execute(
             f"""
-            SELECT u.user_key,
-                   MAX(u.display_name)                 AS display_name,
-                   MAX(u.practice)                     AS practice_slug,
-                   STRING_AGG(DISTINCT u.vendor, ',')   AS vendors,
-                   MAX(CASE WHEN u.vendor='claude-code' THEN u.plan_type END) AS plan_cc,
-                   COALESCE(SUM(e.native_cost_usd), 0) AS spend_total,
-                   COALESCE(SUM(CASE WHEN e.vendor='copilot'     THEN e.native_cost_usd END), 0) AS spend_copilot,
-                   COALESCE(SUM(CASE WHEN e.vendor='claude-code' THEN e.native_cost_usd END), 0) AS spend_cc,
-                   COUNT(e.source_row_hash)             AS events,
-                   COALESCE(SUM(e.input_tokens), 0)    AS input_tokens,
-                   COALESCE(SUM(e.output_tokens), 0)   AS output_tokens,
-                   COALESCE(SUM(e.cache_read_tokens), 0) AS cache_read,
-                   COALESCE(SUM(e.cache_creation_tokens), 0) AS cache_creation
-            FROM users u
-            LEFT JOIN events e ON e.actor_id = u.actor_id AND e.vendor = u.vendor
-                AND {period_clause}
-            GROUP BY u.user_key
+            SELECT canonical_user_key                                            AS user_key,
+                   -- Prefer the Claude Code display_name (operator-supplied at
+                   -- ccusage upload) over the auto-derived Copilot one.
+                   COALESCE(
+                     MAX(CASE WHEN vendor='claude-code' THEN display_name END),
+                     MAX(display_name)
+                   )                                                             AS display_name,
+                   MAX(practice)                                                 AS practice_slug,
+                   STRING_AGG(DISTINCT vendor, ',')                              AS vendors,
+                   MAX(CASE WHEN vendor='claude-code' THEN plan_type END)        AS plan_cc,
+                   COALESCE(SUM(native_cost_usd), 0)                             AS spend_total,
+                   COALESCE(SUM(CASE WHEN vendor='copilot'     THEN native_cost_usd END), 0) AS spend_copilot,
+                   COALESCE(SUM(CASE WHEN vendor='claude-code' THEN native_cost_usd END), 0) AS spend_cc,
+                   COUNT(source_row_hash)                                        AS events,
+                   COALESCE(SUM(input_tokens), 0)                                AS input_tokens,
+                   COALESCE(SUM(output_tokens), 0)                               AS output_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0)                           AS cache_read,
+                   COALESCE(SUM(cache_creation_tokens), 0)                       AS cache_creation
+            FROM unified_user_costs
+            WHERE {period_clause}
+            GROUP BY canonical_user_key
             """, period_params,
         ).fetchall()
 
@@ -266,11 +273,10 @@ def build_bootstrap_data(period: str | None = None) -> dict[str, Any]:
         # interactive / coding-agent / code-review / auto-routed.
         per_user_model_rows = conn.execute(
             f"""
-            SELECT u.user_key, e.vendor, e.model,
-                   COALESCE(SUM(e.native_cost_usd), 0) AS spend,
+            SELECT canonical_user_key, vendor, model,
+                   COALESCE(SUM(native_cost_usd), 0) AS spend,
                    COUNT(*) AS events
-            FROM users u
-            JOIN events e ON e.actor_id = u.actor_id AND e.vendor = u.vendor
+            FROM unified_user_costs
             WHERE {period_clause}
             GROUP BY 1, 2, 3
             """, period_params,
@@ -284,11 +290,10 @@ def build_bootstrap_data(period: str | None = None) -> dict[str, Any]:
 
         per_user_agent_rows = conn.execute(
             f"""
-            SELECT u.user_key, e.vendor, e.agent_kind,
-                   COALESCE(SUM(e.native_cost_usd), 0) AS spend,
+            SELECT canonical_user_key, vendor, agent_kind,
+                   COALESCE(SUM(native_cost_usd), 0) AS spend,
                    COUNT(*) AS events
-            FROM users u
-            JOIN events e ON e.actor_id = u.actor_id AND e.vendor = u.vendor
+            FROM unified_user_costs
             WHERE {period_clause}
             GROUP BY 1, 2, 3
             """, period_params,
@@ -311,7 +316,7 @@ def build_bootstrap_data(period: str | None = None) -> dict[str, Any]:
                     """
                     SELECT COALESCE(SUM(e.native_cost_usd),0)
                     FROM unified_user_costs e
-                    WHERE e.user_key = ? AND e.vendor='claude-code' AND lower(e.model) LIKE '%opus%'
+                    WHERE e.canonical_user_key = ? AND e.vendor='claude-code' AND lower(e.model) LIKE '%opus%'
                     """, [uk]
                 ).fetchone()
                 opus_share = float(op_row[0] or 0) / float(st_cc)
@@ -339,7 +344,7 @@ def build_bootstrap_data(period: str | None = None) -> dict[str, Any]:
         # Compute per-user daily CV for the variance signal
         daily_rows = conn.execute(
             """
-            SELECT user_key, event_date, SUM(native_cost_usd) AS daily
+            SELECT canonical_user_key, event_date, SUM(native_cost_usd) AS daily
             FROM unified_user_costs
             GROUP BY 1, 2
             """
@@ -592,6 +597,7 @@ async def ingest_ccusage(
     display_name: str = Form(...),
     plan_type: str = Form("max"),
     practice: str = Form(...),
+    email: str = Form(""),
 ) -> dict:
     """Ingest a ccusage JSON via the existing adapter."""
     ingest_id = _new_ingest_id()
@@ -608,11 +614,21 @@ async def ingest_ccusage(
         df = cc_ingest(target, actor=user_key, source=f"claude-code:{file.filename}:{ingest_id}")
         new_rows, _ = insert_events(conn, df, staging=f"staging_{ingest_id.replace('-', '_')}")
         cost = float(df["native_cost_usd"].sum())
+        # Cross-vendor identity: a Claude Code user collapses with their Copilot
+        # rows only when they share an SSO email. If the upload omits one, keep
+        # whatever the user already has so a re-ingest does not wipe it.
+        norm_email = email.strip().lower() or None
+        if norm_email is None:
+            prev = conn.execute(
+                "SELECT email FROM users WHERE user_key = ? AND vendor = 'claude-code'",
+                [user_key],
+            ).fetchone()
+            norm_email = prev[0] if prev else None
         upsert_user(
             conn,
             user_key=user_key, display_name=display_name,
             vendor="claude-code", actor_id=f"claude-code:_:{user_key}",
-            plan_type=plan_type, practice=practice,
+            plan_type=plan_type, practice=practice, email=norm_email,
         )
         record_ingest_run(
             conn, ingest_id=ingest_id, file_index=0,

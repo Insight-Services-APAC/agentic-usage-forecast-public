@@ -146,16 +146,22 @@ def upsert_user(
     actor_id: str,
     plan_type: str | None,
     practice: str | None,
+    email: str | None = None,
 ) -> None:
-    """Insert or update one row in users. Idempotent on (user_key, vendor)."""
+    """Insert or update one row in users. Idempotent on (user_key, vendor).
+
+    `email` is the SSO email used by `unified_user_costs` to collapse a person
+    across vendors — pass it so a Claude Code user lines up with their Copilot
+    identity. Callers that omit it leave the column NULL.
+    """
     conn.execute(
         "DELETE FROM users WHERE user_key = ? AND vendor = ?",
         [user_key, vendor],
     )
     conn.execute(
-        "INSERT INTO users (user_key, display_name, vendor, actor_id, plan_type, practice) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        [user_key, display_name, vendor, actor_id, plan_type, practice],
+        "INSERT INTO users (user_key, display_name, vendor, actor_id, plan_type, practice, email) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [user_key, display_name, vendor, actor_id, plan_type, practice, email],
     )
 
 

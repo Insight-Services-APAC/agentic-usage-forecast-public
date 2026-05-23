@@ -19,12 +19,14 @@ network access.
 """
 from __future__ import annotations
 
+import csv
 import json
 import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Callable, Iterable, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -159,6 +161,31 @@ def fetch_identities(
     return mappings
 
 
+# ── CSV import (no-API path) ────────────────────────────────────────────────
+def parse_identity_csv(path: Path | str) -> list[IdentityMapping]:
+    """Parse a GitHub org member CSV export into (login -> SSO email) mappings.
+
+    GitHub's People > Export CSV carries the SSO email under `saml_name_id`;
+    a plain `email` column is also accepted. Header matching is case-insensitive.
+    Rows without a usable email are skipped — the same filter the API path applies.
+
+    Identity matching downstream is by login alone, so an export taken from ANY
+    org the same people belong to works — it need not be the org the Copilot
+    usage came from.
+    """
+    out: list[IdentityMapping] = []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            cols = {(k or "").strip().lower(): (v or "") for k, v in row.items()}
+            login = cols.get("login", "").strip()
+            email = (cols.get("saml_name_id") or cols.get("email") or "").strip().lower()
+            name = cols.get("name", "").strip() or None
+            if not login or not email or "@" not in email:
+                continue
+            out.append(IdentityMapping(login=login, email=email, display_name=name))
+    return out
+
+
 # ── DB writers ──────────────────────────────────────────────────────────────
 def apply_mappings_to_copilot_users(
     conn: duckdb.DuckDBPyConnection, mappings: Iterable[IdentityMapping],
@@ -257,6 +284,43 @@ def sync_github_identities(
             conn, sync_id=sync_id, started_at=started,
             completed_at=datetime.now(), source="github-saml",
             scope=scope, target_slug=slug,
+            fetched=0, matched=0, updated=0,
+            status="error", error_msg=str(e)[:400],
+        )
+        return {"sync_id": sync_id, "status": "error", "error": str(e)[:400]}
+
+
+def sync_identities_from_file(
+    conn: duckdb.DuckDBPyConnection, *, path: Path | str, slug: str | None = None,
+) -> dict:
+    """Import (login -> SSO email) pairs from a GitHub member CSV export.
+
+    Same effect as sync_github_identities — writes users.email and records an
+    identity_sync_log row — but sourced from a file, so it needs no admin:org
+    PAT. Always writes a log row, including on failure.
+    """
+    sync_id = f"file-{int(datetime.now().timestamp())}-{uuid.uuid4().hex[:6]}"
+    started = datetime.now()
+    target = slug or Path(path).name
+    try:
+        mappings = parse_identity_csv(path)
+        matched, updated = apply_mappings_to_copilot_users(conn, mappings)
+        record_sync_run(
+            conn, sync_id=sync_id, started_at=started, completed_at=datetime.now(),
+            source="github-csv-export", scope="file", target_slug=target,
+            fetched=len(mappings), matched=matched, updated=updated,
+            status="success", error_msg=None,
+        )
+        return {
+            "sync_id": sync_id, "status": "success",
+            "fetched": len(mappings), "matched_logins": matched,
+            "updated_rows": updated,
+        }
+    except Exception as e:  # noqa: BLE001 — surface to caller
+        record_sync_run(
+            conn, sync_id=sync_id, started_at=started,
+            completed_at=datetime.now(), source="github-csv-export",
+            scope="file", target_slug=target,
             fetched=0, matched=0, updated=0,
             status="error", error_msg=str(e)[:400],
         )
