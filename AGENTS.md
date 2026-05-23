@@ -317,6 +317,11 @@ ruff check . && ruff format --check .
 Real data is normally loaded through the UI: **Upload → Copilot CSV** or **Upload →
 Claude Code JSON**. Ingest auto-creates `users` rows; assign business unit / SSO email
 via **Admin → Users**, or run a GitHub SAML sync via **Admin → Identity sync**.
+Once emails are populated, `python -m aeuf.tools.sync_practices` (Microsoft Graph,
+client-credentials flow against the AEUF app reg) stamps practice slugs from
+each user's Entra `department` via the editable `data/department_to_practice.csv`
+mapping. Manual practice assignments are never overwritten; `--dry-run` previews
+matches without applying.
 
 ## Sample & synthetic data
 

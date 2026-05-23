@@ -24,6 +24,7 @@ data/*
 !data/practices.csv
 !data/licenses.yaml
 !data/bu_role_mapping.csv
+!data/department_to_practice.csv
 !data/claude_code/
 
 # Inside data/claude_code only the synth_*.json samples are tracked

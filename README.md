@@ -72,6 +72,8 @@ Open <http://localhost:3420/>. The Enterprise overview is the landing page; pick
 
 Upload your Copilot CSV via **Upload → Copilot CSV**. The CSV must match GitHub's "Premium Request Usage Report" schema. After ingest the data is auto-attributed to users; assign BU and SSO email via **Admin → Users** or run a GitHub SAML sync via **Admin → Identity sync** (needs a PAT with `admin:org` or `read:enterprise`).
 
+Once `users.email` is populated, run `python -m aeuf.tools.sync_practices --dry-run` to preview which users would be auto-stamped with a practice via their Entra `department` (mapping in `data/department_to_practice.csv`). Drop `--dry-run` to apply. Manual practice assignments are never overwritten.
+
 ## Deploy
 
 Production runs on Azure Container Apps in `australiaeast`. End-to-end deploy + ops runbook in [`infra/README.md`](infra/README.md). Estimated monthly cost ≈ $45–50.
