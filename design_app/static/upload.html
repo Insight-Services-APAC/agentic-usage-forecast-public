@@ -39,10 +39,13 @@
     .staged .remove:hover { background: var(--error-lite); color: var(--error); }
     .staged .attribution {
       grid-column: 1 / -1;
-      display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px;
       padding-top: 10px; margin-top: 4px; border-top: 1px dashed var(--b-light);
     }
-    @media (max-width: 720px) { .staged .attribution { grid-template-columns: 1fr; } }
+    @media (max-width: 920px) { .staged .attribution { grid-template-columns: 1fr 1fr; } }
+    @media (max-width: 600px) { .staged .attribution { grid-template-columns: 1fr; } }
+    .staged .attribution label { display: block; font-size: 0.7rem; color: var(--t-muted); margin-bottom: 3px; font-weight: 600; }
+    .staged .attribution .input { width: 100%; font-size: 0.84rem; padding: 6px 8px; }
 
     .ingest-bar { display: flex; justify-content: space-between; align-items: center; padding: 14px 20px; background: var(--s-card-solid); border: 1px solid var(--b-medium); border-radius: var(--r-card); }
     .ingest-bar .num { font-weight: 700; color: var(--t-primary); font-size: 1.1rem; }
@@ -62,10 +65,12 @@
     .ingest-progress .row:last-child { border-bottom: none; }
     .ingest-progress .row .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--b-medium); flex-shrink: 0; }
     .ingest-progress .row.done .dot { background: var(--success); }
+    .ingest-progress .row.fail .dot { background: var(--error); }
     .ingest-progress .row.run .dot { background: var(--harmony); animation: pulse 1.2s infinite; }
     @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
     .ingest-progress .row .name { flex: 1; color: var(--t-primary); }
     .ingest-progress .row .ts { font-size: 0.78rem; color: var(--t-muted); }
+    .ingest-progress .row .err { color: var(--error); font-size: 0.78rem; }
 
     .result-card {
       background: var(--success-lite); color: var(--success);
@@ -73,8 +78,9 @@
       display: none; border: 1px solid rgba(34,197,94,0.3);
     }
     .result-card.active { display: block; }
-    .result-card h3 { color: var(--success); margin-bottom: 6px; }
-    .result-card .body { color: #0f5132; font-size: 0.9rem; }
+    .result-card.error { background: var(--error-lite); border-color: rgba(220,38,38,0.3); color: var(--error); }
+    .result-card h3 { color: inherit; margin-bottom: 6px; }
+    .result-card .body { color: inherit; font-size: 0.9rem; }
   </style>
 </head>
 <body data-screen-label="05 Upload">
@@ -87,12 +93,17 @@
         <h1>Bring your usage data into AEUF</h1>
         <div class="divider-bar"></div>
         <p class="subtitle">
-          Drop GitHub Copilot CSV exports or Claude Code <code>ccusage daily --json</code> files.
-          Files ingest immediately; the pricebook refreshes from LiteLLM and the normaliser runs
-          automatically when ingestion finishes.
+          Drop a GitHub Copilot CSV export or one or more Claude Code <code>ccusage daily --json</code> files.
+          Each ccusage file needs per-user attribution (the JSON has no built-in user field). Copilot rows
+          carry their own usernames so attribution is automatic. The pricebook refreshes from LiteLLM and
+          the normaliser runs as part of each ingest.
         </p>
       </div>
     </section>
+
+    <!-- Hidden file inputs that the browse links trigger -->
+    <input type="file" id="file-cp" accept=".csv,text/csv" style="display: none;">
+    <input type="file" id="file-cc" accept=".json,application/json" multiple style="display: none;">
 
     <!-- Source drop zones -->
     <section class="src-grid mb-6">
@@ -104,7 +115,7 @@
         <div class="drop" id="drop-cp">
           <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div>
           <h3>Drop CSV file here</h3>
-          <div class="hint">or <a href="#" style="color: var(--harmony); font-weight:600;" onclick="event.preventDefault(); fakeIngestCopilot();">browse</a></div>
+          <div class="hint">or <a href="#" id="browse-cp" style="color: var(--harmony); font-weight:600;">browse</a></div>
           <div class="types">.csv · accepts one file</div>
         </div>
       </div>
@@ -117,7 +128,7 @@
         <div class="drop" id="drop-cc">
           <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 13a4 4 0 0 1 0 8H7a5 5 0 1 1 4.9-6"/><path d="M10 13l2-2 2 2"/><path d="M12 11v6"/></svg></div>
           <h3>Drop one or more JSON files</h3>
-          <div class="hint">or <a href="#" style="color: var(--harmony); font-weight:600;" onclick="event.preventDefault(); fakeIngestCC();">browse</a></div>
+          <div class="hint">or <a href="#" id="browse-cc" style="color: var(--harmony); font-weight:600;">browse</a></div>
           <div class="types">.json · multi-file</div>
         </div>
       </div>
@@ -135,9 +146,8 @@
       <div id="staged-list"></div>
       <div class="ingest-bar mt-3">
         <div class="flex gap-6">
-          <div><div class="num" id="row-count">0</div><div class="lbl">rows to ingest</div></div>
-          <div><div class="num" id="user-add">0</div><div class="lbl">new users</div></div>
-          <div><div class="num" id="date-range">—</div><div class="lbl">date range</div></div>
+          <div><div class="num" id="file-count">0</div><div class="lbl">files queued</div></div>
+          <div><div class="num" id="size-total">—</div><div class="lbl">total size</div></div>
         </div>
         <button class="btn btn-primary" id="ingest-btn">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
@@ -151,7 +161,7 @@
       <div class="card-head" style="border:none;">
         <div>
           <h2>Ingesting…</h2>
-          <div class="text-xs text-muted mt-2">Phase-by-phase status — keep this tab open</div>
+          <div class="text-xs text-muted mt-2">Per-file status — keep this tab open until every file is done</div>
         </div>
       </div>
       <div id="progress-list"></div>
@@ -159,10 +169,7 @@
 
     <!-- Result -->
     <section class="result-card" id="result-card">
-      <h3>
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align: -3px; margin-right:6px;"><polyline points="20 6 9 17 4 12"/></svg>
-        Ingest complete
-      </h3>
+      <h3 id="result-title">Ingest complete</h3>
       <div class="body" id="result-body"></div>
     </section>
 
@@ -171,10 +178,13 @@
       <div class="card-head">
         <div>
           <h2>Recent ingests</h2>
-          <div class="text-xs text-muted mt-2">Persisted in the events database</div>
+          <div class="text-xs text-muted mt-2">Last 25 rows from <code>ingest_runs</code></div>
         </div>
+        <button class="btn btn-ghost btn-sm" id="refresh-history">Refresh</button>
       </div>
-      <table class="tbl" id="history-tbl"></table>
+      <div class="table-scroll" style="overflow-x: auto;">
+        <table class="tbl" id="history-tbl"></table>
+      </div>
     </section>
 
     <!-- Help -->
@@ -183,10 +193,11 @@
       <div style="flex:1;">
         <div class="head"><div class="title">Two ingestion modes · attribution rules</div></div>
         <p class="verdict">
-          The <b>Copilot CSV</b> already includes a <code>username</code> per row — attribution is automatic. The
-          <b>Claude Code JSON</b> has no built-in user field; we require you to pick a user (or create one),
-          a plan tier, and a practice for each file. The filename without extension is suggested as the actor identity by default.
-          Power users can bypass the UI entirely with <code>python -m aeuf.tools.bulk_setup</code> from the CLI.
+          The <b>Copilot CSV</b> already includes a <code>username</code> per row — attribution is automatic, just drop the file.
+          The <b>Claude Code JSON</b> has no built-in user field; for each file pick (or create) a user, a plan tier, and a practice.
+          The filename without extension is used as the default user_key when creating a new user.
+          Power users can bypass the UI entirely with <code>python -m aeuf.tools.bulk_setup</code> or the
+          <code>POST /api/ingest/*</code> endpoints from the CLI.
         </p>
       </div>
     </section>
@@ -198,79 +209,144 @@
     AEUFShell.mount({ page: "upload" });
     const A = window.AEUF;
 
-    // ─── Staging ───
-    const staged = []; // {id, file, vendor, rows, dates, totalCost, attribution: {user, plan, practice}}
+    // ─── XSS-safe HTML escape (CSP keeps 'unsafe-inline'; admin self-pwn risk
+    //     for the staged-list render, which interpolates filenames).
+    function esc(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
 
-    function fakeIngestCopilot() {
+    function fmtBytes(n) {
+      if (n < 1024) return n + " B";
+      if (n < 1024*1024) return (n/1024).toFixed(1) + " KB";
+      if (n < 1024*1024*1024) return (n/(1024*1024)).toFixed(1) + " MB";
+      return (n/(1024*1024*1024)).toFixed(2) + " GB";
+    }
+
+    // ─── Staging ───
+    // Each entry: {id, file: File, vendor: 'copilot'|'claude-code', attribution?: {user_key, display_name, plan_type, practice, email}}
+    const staged = [];
+
+    function defaultAttribution(file) {
+      // user_key default: filename without .json (e.g., "v.aaltonen.json" -> "v.aaltonen")
+      const base = file.name.replace(/\.(json|csv)$/i, "");
+      return {
+        user_key: base,
+        display_name: base,
+        plan_type: "max",
+        practice: (A.PRACTICES && A.PRACTICES[0]) ? (A.PRACTICES[0].slug || A.PRACTICES[0].id) : "",
+        email: "",
+      };
+    }
+
+    function addCopilotFile(file) {
+      // Copilot only takes ONE file per ingest call — replace any existing copilot entry.
+      const existing = staged.findIndex(s => s.vendor === 'copilot');
+      if (existing >= 0) staged.splice(existing, 1);
       staged.push({
         id: Math.random().toString(36).slice(2),
-        file: "copilot_2026-05.csv", vendor: "copilot",
-        rows: 12340, dates: "May 1 → May 12, 2026", totalCost: 4810, users: 38,
-        attribution: null,
+        file, vendor: 'copilot', attribution: null,
       });
       renderStaged();
     }
-    function fakeIngestCC() {
-      const fakeFiles = [
-        { file: "v.aaltonen.json", rows: 412, dates: "Apr 14 → May 12", totalCost: 187.45 },
-        { file: "j.nieminen.json", rows: 318, dates: "Apr 18 → May 12", totalCost: 142.30 },
-        { file: "m.virtanen.json", rows: 289, dates: "Apr 20 → May 12", totalCost: 98.72 },
-      ];
-      fakeFiles.forEach(f => {
+
+    function addCcusageFiles(files) {
+      for (const f of files) {
         staged.push({
           id: Math.random().toString(36).slice(2),
-          ...f, vendor: "claude-code",
-          attribution: { user: "__new__", plan: "max", practice: A.PRACTICES[2].id },
+          file: f, vendor: 'claude-code',
+          attribution: defaultAttribution(f),
         });
-      });
+      }
       renderStaged();
     }
 
-    document.getElementById("drop-cp").addEventListener("click", fakeIngestCopilot);
-    document.getElementById("drop-cc").addEventListener("click", fakeIngestCC);
-    ;["dragover","dragenter"].forEach(ev => {
-      document.querySelectorAll(".drop").forEach(d => d.addEventListener(ev, e => { e.preventDefault(); d.classList.add("dragover"); }));
+    // ─── Browse links → trigger hidden file inputs ───
+    document.getElementById("browse-cp").addEventListener("click", e => {
+      e.preventDefault();
+      document.getElementById("file-cp").click();
     });
-    ;["dragleave","drop"].forEach(ev => {
-      document.querySelectorAll(".drop").forEach(d => d.addEventListener(ev, e => { e.preventDefault(); d.classList.remove("dragover"); }));
+    document.getElementById("browse-cc").addEventListener("click", e => {
+      e.preventDefault();
+      document.getElementById("file-cc").click();
     });
-    document.getElementById("drop-cp").addEventListener("drop", fakeIngestCopilot);
-    document.getElementById("drop-cc").addEventListener("drop", fakeIngestCC);
+    document.getElementById("file-cp").addEventListener("change", e => {
+      if (e.target.files && e.target.files[0]) addCopilotFile(e.target.files[0]);
+      e.target.value = "";  // reset so re-selecting the same file fires change again
+    });
+    document.getElementById("file-cc").addEventListener("change", e => {
+      if (e.target.files && e.target.files.length) addCcusageFiles(e.target.files);
+      e.target.value = "";
+    });
 
+    // ─── Drop zones — read the actual files ───
+    ;["dragover","dragenter"].forEach(ev => {
+      document.querySelectorAll(".drop").forEach(d => d.addEventListener(ev, e => {
+        e.preventDefault(); d.classList.add("dragover");
+      }));
+    });
+    ;["dragleave","dragend"].forEach(ev => {
+      document.querySelectorAll(".drop").forEach(d => d.addEventListener(ev, e => {
+        e.preventDefault(); d.classList.remove("dragover");
+      }));
+    });
+    document.getElementById("drop-cp").addEventListener("drop", e => {
+      e.preventDefault();
+      e.currentTarget.classList.remove("dragover");
+      const files = e.dataTransfer?.files;
+      if (files && files[0]) addCopilotFile(files[0]);
+    });
+    document.getElementById("drop-cc").addEventListener("drop", e => {
+      e.preventDefault();
+      e.currentTarget.classList.remove("dragover");
+      const files = e.dataTransfer?.files;
+      if (files && files.length) addCcusageFiles(files);
+    });
+
+    // ─── Staged list render ───
     function renderStaged() {
       const card = document.getElementById("staged-card");
       card.style.display = staged.length ? "" : "none";
       document.getElementById("staged-meta").textContent =
-        `${staged.length} file${staged.length !== 1 ? 's' : ''} queued · review attribution below`;
-      const totalRows = staged.reduce((s, f) => s + f.rows, 0);
-      document.getElementById("row-count").textContent = totalRows.toLocaleString();
-      const newUsers = staged.filter(s => s.vendor === "claude-code" && s.attribution?.user === "__new__").length;
-      document.getElementById("user-add").textContent = newUsers;
-      const dates = staged.flatMap(s => s.dates).join(", ");
-      document.getElementById("date-range").textContent = staged.length ? "Apr 14 → May 12" : "—";
+        `${staged.length} file${staged.length !== 1 ? 's' : ''} queued` +
+        (staged.some(s => s.vendor === 'claude-code') ? ' · review attribution below for ccusage files' : '');
+      document.getElementById("file-count").textContent = staged.length;
+      const totalSize = staged.reduce((s, f) => s + (f.file?.size || 0), 0);
+      document.getElementById("size-total").textContent = staged.length ? fmtBytes(totalSize) : "—";
 
       const list = document.getElementById("staged-list");
-      const practiceOpts = A.PRACTICES.map(p => `<option value="${p.id}">${p.name}</option>`).join("");
-      const userOpts = `<option value="__new__">+ Create new user</option>` + A.USERS.slice(0, 20).map(u => `<option value="${u.user_key}">${u.display_name}</option>`).join("");
+      const practiceOpts = (A.PRACTICES || []).map(p =>
+        `<option value="${esc(p.slug || p.id)}">${esc(p.name)}</option>`
+      ).join("");
+
       list.innerHTML = staged.map(f => {
         const attribution = f.vendor === "claude-code" ? `
           <div class="attribution">
             <div class="field">
-              <label>Attribute to user</label>
-              <select class="input" data-attr="user" data-id="${f.id}">${userOpts}</select>
+              <label>user_key</label>
+              <input class="input" data-attr="user_key" data-id="${esc(f.id)}" value="${esc(f.attribution.user_key)}">
+            </div>
+            <div class="field">
+              <label>Display name</label>
+              <input class="input" data-attr="display_name" data-id="${esc(f.id)}" value="${esc(f.attribution.display_name)}">
             </div>
             <div class="field">
               <label>Plan tier</label>
-              <select class="input" data-attr="plan" data-id="${f.id}">
-                <option value="pro">Pro · $20/mo</option>
-                <option value="max" selected>Max · $100/mo</option>
-                <option value="max20">Max 20 · $200/mo</option>
-                <option value="api">API · usage-based</option>
+              <select class="input" data-attr="plan_type" data-id="${esc(f.id)}">
+                <option value="pro"   ${f.attribution.plan_type === 'pro'   ? 'selected' : ''}>Pro · $20/mo</option>
+                <option value="max"   ${f.attribution.plan_type === 'max'   ? 'selected' : ''}>Max · $100/mo</option>
+                <option value="max20" ${f.attribution.plan_type === 'max20' ? 'selected' : ''}>Max 20 · $200/mo</option>
+                <option value="api"   ${f.attribution.plan_type === 'api'   ? 'selected' : ''}>API · usage-based</option>
               </select>
             </div>
             <div class="field">
               <label>Practice</label>
-              <select class="input" data-attr="practice" data-id="${f.id}">${practiceOpts}</select>
+              <select class="input" data-attr="practice" data-id="${esc(f.id)}">${practiceOpts}</select>
+            </div>
+            <div class="field">
+              <label>SSO email <span style="color:var(--t-muted);font-weight:400;">(optional, for cross-vendor collapse)</span></label>
+              <input class="input" data-attr="email" data-id="${esc(f.id)}" type="email" value="${esc(f.attribution.email)}" placeholder="alice@example.com">
             </div>
           </div>` : "";
         return `<div class="staged ${f.vendor === 'claude-code' ? 'cc' : ''}">
@@ -280,19 +356,24 @@
               : '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>'}
           </div>
           <div>
-            <div class="fname">${f.file}</div>
+            <div class="fname">${esc(f.file.name)}</div>
             <div class="meta">
-              <span>${f.rows.toLocaleString()} rows</span><span>·</span>
-              <span>${f.dates}</span><span>·</span>
-              <span>Cost <b style="color:var(--t-primary);">${A.fmtUsd(f.totalCost)}</b></span>
-              ${f.users ? `<span>·</span><span>${f.users} usernames</span>` : ""}
+              <span>${fmtBytes(f.file.size)}</span><span>·</span>
+              <span>${esc(f.vendor === 'copilot' ? 'Copilot CSV' : 'Claude Code JSON')}</span>
             </div>
           </div>
-          <button class="remove" data-rem="${f.id}" title="Remove from queue"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+          <button class="remove" data-rem="${esc(f.id)}" title="Remove from queue"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
           ${attribution}
         </div>`;
       }).join("");
 
+      // Set the practice <select> values (innerHTML option re-render loses selectedness)
+      list.querySelectorAll('select[data-attr="practice"]').forEach(sel => {
+        const f = staged.find(s => s.id === sel.dataset.id);
+        if (f) sel.value = f.attribution.practice;
+      });
+
+      // Remove buttons
       list.querySelectorAll("[data-rem]").forEach(b => {
         b.addEventListener("click", () => {
           const idx = staged.findIndex(s => s.id === b.dataset.rem);
@@ -300,79 +381,174 @@
           renderStaged();
         });
       });
-      list.querySelectorAll("[data-attr]").forEach(sel => {
-        sel.addEventListener("change", () => {
-          const f = staged.find(s => s.id === sel.dataset.id);
-          if (f) { f.attribution = f.attribution || {}; f.attribution[sel.dataset.attr] = sel.value; }
+      // Attribution input/select changes
+      list.querySelectorAll("[data-attr]").forEach(el => {
+        el.addEventListener("change", () => {
+          const f = staged.find(s => s.id === el.dataset.id);
+          if (f && f.attribution) f.attribution[el.dataset.attr] = el.value;
+        });
+        el.addEventListener("input", () => {
+          const f = staged.find(s => s.id === el.dataset.id);
+          if (f && f.attribution) f.attribution[el.dataset.attr] = el.value;
         });
       });
     }
 
-    document.getElementById("clear-staged").addEventListener("click", () => { staged.length = 0; renderStaged(); });
+    document.getElementById("clear-staged").addEventListener("click", () => {
+      staged.length = 0; renderStaged();
+    });
     document.getElementById("ingest-btn").addEventListener("click", runIngest);
 
+    // ─── Real ingest — POST each file to the appropriate endpoint ───
+    async function ingestOne(entry) {
+      const fd = new FormData();
+      fd.append("file", entry.file);
+      let url;
+      if (entry.vendor === "copilot") {
+        url = "/api/ingest/copilot";
+      } else {
+        url = "/api/ingest/ccusage";
+        const a = entry.attribution;
+        if (!a.user_key || !a.display_name || !a.practice) {
+          throw new Error("user_key, display_name, and practice are required for ccusage");
+        }
+        fd.append("user_key",     a.user_key);
+        fd.append("display_name", a.display_name);
+        fd.append("plan_type",    a.plan_type || "max");
+        fd.append("practice",     a.practice);
+        fd.append("email",        a.email || "");
+      }
+      const res = await fetch(url, { method: "POST", body: fd });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = body.detail || body.error || `HTTP ${res.status}`;
+        throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+      }
+      return body;
+    }
+
     async function runIngest() {
+      if (!staged.length) return;
+      const ingestBtn = document.getElementById("ingest-btn");
+      ingestBtn.disabled = true;
+      const resultCard = document.getElementById("result-card");
+      resultCard.classList.remove("active", "error");
+
       const progressCard = document.getElementById("progress-card");
       progressCard.classList.add("active");
       const list = document.getElementById("progress-list");
-      const phases = [
-        ...staged.map(f => ({ label: `Ingesting <code>${f.file}</code>`, rows: f.rows })),
-        { label: "Refreshing pricing from LiteLLM" },
-        { label: "Normalising · recomputing cost from canonical rates" },
-        { label: "Invalidating cached aggregates" },
-      ];
-      list.innerHTML = phases.map((p, i) => `
+      list.innerHTML = staged.map((f, i) => `
         <div class="row" data-i="${i}">
           <span class="dot"></span>
-          <span class="name">${p.label}${p.rows ? ` <span class="text-muted text-xs">· ${p.rows.toLocaleString()} rows</span>` : ''}</span>
-          <span class="ts">—</span>
+          <span class="name"><code>${esc(f.file.name)}</code> <span class="text-muted text-xs">· ${esc(f.vendor)} · ${fmtBytes(f.file.size)}</span></span>
+          <span class="ts">queued</span>
         </div>`).join("");
       const rows = list.querySelectorAll(".row");
-      for (let i = 0; i < rows.length; i++) {
-        rows[i].classList.add("run");
-        rows[i].querySelector(".ts").textContent = "running";
-        await new Promise(r => setTimeout(r, 380 + Math.random() * 400));
-        rows[i].classList.remove("run");
-        rows[i].classList.add("done");
-        rows[i].querySelector(".ts").textContent = (140 + Math.floor(Math.random() * 600)) + " ms";
+
+      const results = [];
+      const errors = [];
+      for (let i = 0; i < staged.length; i++) {
+        const entry = staged[i];
+        const row = rows[i];
+        row.classList.add("run");
+        row.querySelector(".ts").textContent = "uploading";
+        const t0 = Date.now();
+        try {
+          const body = await ingestOne(entry);
+          row.classList.remove("run");
+          row.classList.add("done");
+          const dt = Date.now() - t0;
+          row.querySelector(".ts").innerHTML =
+            `${(dt/1000).toFixed(1)}s · <b>${body.rows || 0}</b> rows · <b>${body.new_rows ?? body.rows ?? 0}</b> new`;
+          results.push({ entry, body });
+        } catch (e) {
+          row.classList.remove("run");
+          row.classList.add("fail");
+          row.querySelector(".ts").innerHTML = `<span class="err">failed: ${esc(e.message)}</span>`;
+          errors.push({ entry, error: e.message });
+        }
       }
-      // Result
-      const totalRows = staged.reduce((s, f) => s + f.rows, 0);
-      const newUsers = staged.filter(s => s.vendor === "claude-code").length;
-      document.getElementById("result-body").innerHTML = `
-        <b>${totalRows.toLocaleString()}</b> events ingested · <b>${newUsers}</b> new users created · pricebook refreshed (LiteLLM @ 2026-05-12) · <b>0</b> models without a match.
-        <br><a href="enterprise.html" style="color:var(--success); font-weight:700; text-decoration:underline;">Open Enterprise overview</a> to see the updated numbers.`;
-      document.getElementById("result-card").classList.add("active");
-      // Move to history
-      const histRows = [...staged.map(f => ({ ts: new Date().toLocaleString(), file: f.file, vendor: f.vendor, rows: f.rows, status: "ok" })),
-        ...A.UPLOADS];
-      renderHistory(histRows);
-      staged.length = 0;
+
+      // Banner
+      const totalRows = results.reduce((s, r) => s + (r.body.rows || 0), 0);
+      const totalNew = results.reduce((s, r) => s + (r.body.new_rows ?? r.body.rows ?? 0), 0);
+      const newUsers = results.reduce((s, r) => s + (r.body.new_users || 0), 0);
+      const okCount = results.length, failCount = errors.length;
+
+      if (failCount === 0) {
+        resultCard.classList.add("active");
+        document.getElementById("result-title").textContent = `✓ Ingest complete — ${okCount} file${okCount !== 1 ? 's' : ''}`;
+        document.getElementById("result-body").innerHTML =
+          `<b>${totalRows.toLocaleString()}</b> events ingested (${totalNew.toLocaleString()} new) · ` +
+          `<b>${newUsers}</b> new users · pricing refreshed + normalisation re-run. ` +
+          `<a href="enterprise.html" style="color:var(--success); font-weight:700; text-decoration:underline;">Open Enterprise overview</a> to see updated numbers.`;
+      } else {
+        resultCard.classList.add("active", "error");
+        document.getElementById("result-title").textContent =
+          `Ingest finished with errors — ${okCount} succeeded, ${failCount} failed`;
+        document.getElementById("result-body").innerHTML =
+          `<b>${totalRows.toLocaleString()}</b> events ingested across ${okCount} file${okCount !== 1 ? 's' : ''}. ` +
+          `${failCount} file${failCount !== 1 ? 's' : ''} failed — see per-file status above for details.`;
+      }
+
+      // Only clear successes from the queue so user can retry failures
+      const failedIds = new Set(errors.map(e => e.entry.id));
+      for (let i = staged.length - 1; i >= 0; i--) {
+        if (!failedIds.has(staged[i].id)) staged.splice(i, 1);
+      }
       renderStaged();
+      ingestBtn.disabled = false;
+      loadHistory();
     }
 
-    function renderHistory(rows) {
-      const data = rows || A.UPLOADS;
+    // ─── Recent ingests — real query against /api/admin/ingests ───
+    async function loadHistory() {
       const host = document.getElementById("history-tbl");
-      host.innerHTML = `
-        <thead><tr><th>Timestamp</th><th>File</th><th>Vendor</th><th class="right">Rows</th><th>Status</th><th></th></tr></thead>
-        <tbody>
-          ${data.map(r => {
-            const sCls = r.status === 'ok' ? 'pill success' : r.status === 'warn' ? 'pill warning' : 'pill error';
-            const sLbl = r.status === 'ok' ? '✓ OK' : r.status === 'warn' ? '⚠ Warning' : '✕ Failed';
-            return `<tr>
-              <td class="text-muted text-sm">${r.ts}</td>
-              <td><code style="background:var(--s-overlay); padding: 2px 7px; border-radius: 4px; font-size: 0.78rem;">${r.file}</code></td>
-              <td><span class="vsw vsw-${r.vendor === 'copilot' ? 'copilot' : 'cc'}"></span>${A.VENDORS[r.vendor].short}</td>
-              <td class="right tnum">${r.rows.toLocaleString()}</td>
-              <td><span class="${sCls}">${sLbl}</span>${r.note ? `<span class="text-xs text-muted" style="margin-left:8px;">${r.note}</span>` : ''}</td>
-              <td class="right"><a href="#" class="text-xs text-muted" style="text-decoration:underline;">remove</a></td>
-            </tr>`;
-          }).join("")}
-        </tbody>`;
+      try {
+        const res = await fetch("/api/admin/ingests?limit=25");
+        if (!res.ok) {
+          host.innerHTML = `<tbody><tr><td style="padding:14px; color: var(--t-muted); text-align:center;">Sign-in required to view ingest history (admin role).</td></tr></tbody>`;
+          return;
+        }
+        const data = await res.json();
+        const rows = data.ingests || [];
+        if (!rows.length) {
+          host.innerHTML = `<tbody><tr><td style="padding:14px; color: var(--t-muted); text-align:center;">No ingests yet — upload a file above.</td></tr></tbody>`;
+          return;
+        }
+        host.innerHTML = `
+          <thead><tr>
+            <th>Timestamp</th><th>File</th><th>Vendor</th><th>Attributed</th>
+            <th class="right">Rows</th><th class="right">New rows</th>
+            <th class="right">Cost (native)</th><th>Status</th>
+          </tr></thead>
+          <tbody>
+            ${rows.map(r => {
+              const isErr = r.status !== 'success';
+              return `<tr>
+                <td class="text-muted text-sm"><code style="font-size:0.78rem;">${esc(r.started_at)}</code></td>
+                <td><code style="background:var(--s-overlay); padding: 2px 7px; border-radius: 4px; font-size: 0.78rem;">${esc(r.file_name)}</code></td>
+                <td><span class="vsw vsw-${r.vendor === 'copilot' ? 'copilot' : 'cc'}"></span>${esc((A.VENDORS && A.VENDORS[r.vendor]?.short) || r.vendor)}</td>
+                <td class="text-xs text-muted">${esc(r.user_key || '(auto)')}</td>
+                <td class="right tnum">${(r.rows_ingested || 0).toLocaleString()}</td>
+                <td class="right tnum fw-700">${(r.new_rows || 0).toLocaleString()}</td>
+                <td class="right tnum">${A.fmtUsd(r.native_cost_usd || 0)}</td>
+                <td>${isErr
+                  ? `<span class="pill alert">error</span>${r.error_msg ? `<div class="text-xs text-muted" style="margin-top:4px;">${esc(r.error_msg.slice(0, 80))}</div>` : ''}`
+                  : '<span class="pill success">success</span>'}</td>
+              </tr>`;
+            }).join("")}
+          </tbody>`;
+      } catch (e) {
+        host.innerHTML = `<tbody><tr><td style="padding:14px; color: var(--error); text-align:center;">Could not load recent ingests: ${esc(e.message)}</td></tr></tbody>`;
+      }
     }
 
-    renderHistory(); renderStaged();
+    document.getElementById("refresh-history").addEventListener("click", loadHistory);
+
+    // Initial render
+    loadHistory();
+    renderStaged();
   </script>
 </body>
 </html>
