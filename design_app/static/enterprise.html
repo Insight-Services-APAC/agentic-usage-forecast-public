@@ -137,8 +137,12 @@
     const C = window.AEUFCharts;
 
     function currentPractice() {
-      const p = AEUFShell.getPractice();
-      return p === "all" ? null : p;
+      // OVERVIEW IS ALWAYS ORG-WIDE. Practice scope from the nav dropdown is
+      // honoured on Cost Analysis (its own BU dropdown) and Business Units
+      // (per-BU tabs), but not here — having Overview filter by practice was
+      // confusing cross-page (user picks CTO in Business Units → Overview
+      // becomes CTO-only without them realising). Reported and removed.
+      return null;
     }
     function scoped() {
       const pid = currentPractice();
@@ -224,12 +228,12 @@
         metricsHost.innerHTML = `
           ${metricCard("Practice users", A.fmtInt(s.users.length),
             `${A.fmtInt(s.cpUsers)} Copilot · ${A.fmtInt(s.ccUsers)} Claude Code`, "users")}
-          ${metricCard("Practice inference cost", A.fmtUsd(totalSpend),
+          ${metricCard("Practice inference cost (USD)", A.fmtUsd(totalSpend),
             `what providers charged for this practice's usage${orgShareSuffix}`,
             "dollar", "brand")}
-          ${metricCard("Avg inference per user", A.fmtUsd(avgPracticeUser, 0),
+          ${metricCard("Avg inference per user (USD)", A.fmtUsd(avgPracticeUser, 0),
             "practice inference ÷ practice users", "trend")}
-          ${metricCard("Org billed cost", A.fmtUsd(curBill),
+          ${metricCard("Org billed cost (USD)", A.fmtUsd(curBill),
             "pool-shared — see All practices for billed view", "scale", null, null,
             "Copilot's AIC pool is shared across the whole org; per-practice billed cost can't be honestly attributed without modelling who tipped the pool into overage. The headline number you see here is the ORG bill. Switch to All practices to see the bill view.")}
         `;
@@ -258,9 +262,9 @@
           : `${A.fmtInt(s.users.length)} active users`;
         metricsHost.innerHTML = `
           ${metricCard("Active users / seats", `${A.fmtInt(s.users.length)} / ${A.fmtInt(seatTotal)}`, seatLine, "users")}
-          ${metricCard("Current bill (subscription)", A.fmtUsd(curBill), subCurrent, "dollar", "brand", null, tooltipInf)}
-          ${metricCard(`Usage-based bill (from ${transition})`, A.fmtUsd(usageBill), subUsage, "scale", null, null, tooltipInf)}
-          ${metricCard("Avg cost per active user", A.fmtUsd(avgPerUser, 0), "current bill ÷ active users", "trend")}
+          ${metricCard("Current bill · subscription (USD)", A.fmtUsd(curBill), subCurrent, "dollar", "brand", null, tooltipInf)}
+          ${metricCard(`UBB total (USD, from ${transition})`, A.fmtUsd(usageBill), subUsage, "scale", null, null, tooltipInf)}
+          ${metricCard("Avg cost per active user (USD)", A.fmtUsd(avgPerUser, 0), "current bill ÷ active users", "trend")}
         `;
         const banner = document.getElementById("scope-banner");
         if (banner) banner.innerHTML = "";

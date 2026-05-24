@@ -491,21 +491,37 @@ def build_bootstrap_data(
         # bouncing tabs. See research note + the screenshots in the PR body.
         # ───────────────────────────────────────────────────────────────────
 
-        # 1. Cumulative AIC chart data — per-day cumulative AICs (Copilot only;
-        # this is the Copilot pool view that GitHub shows). Each day carries
-        # the running total in $; the UI then splits the line at the org-pool
-        # threshold (green within, red above). When `practice` is set, only
-        # events whose user belongs to that BU contribute (joined via
-        # unified_user_costs); the pool threshold itself stays org-wide
-        # because the credit allotment is pooled at the billing entity, not
-        # per-BU. The chart then visualises "this BU's contribution to the
-        # org pool" — useful for "is CTO eating most of the allotment?".
+        # 1. Cumulative AIC chart data — per-day cumulative AICs (Copilot
+        # only; this is the Copilot pool view that GitHub shows). Each day
+        # carries the running total in $; the UI then splits the line at the
+        # pool threshold (green within, red above).
+        #
+        # When `practice` is set, only events whose user belongs to that BU
+        # contribute (joined via unified_user_costs), AND the pool threshold
+        # scales down proportionally:
+        #     scoped_pool = org_pool × (users_in_BU / org_licence_count)
+        # This makes the chart answer "is THIS BU using more than its
+        # proportional share of the pool?" instead of "is the WHOLE org over
+        # pool?" (the latter is the All-practices view).
         cumulative_aic = []
-        pool_threshold_usd = sum(
+        org_pool_usd = sum(
             (v.get("pool_total_org_usd") or 0.0)
             for v in billing.get("vendors", {}).values()
             if v.get("vendor") == "copilot"
         )
+        copilot_v = billing.get("vendors", {}).get("copilot", {})
+        org_licence_count = int(copilot_v.get("licence_count") or 0)
+        if practice_db_slug and org_licence_count > 0:
+            practice_user_count = conn.execute(
+                "SELECT COUNT(DISTINCT actor_id) FROM users "
+                "WHERE vendor = 'copilot' AND practice = ?",
+                [practice_db_slug],
+            ).fetchone()[0] or 0
+            pool_threshold_usd = round(
+                org_pool_usd * practice_user_count / org_licence_count, 2
+            )
+        else:
+            pool_threshold_usd = org_pool_usd
         if practice_db_slug:
             cum_query = f"""
                 SELECT event_date::DATE AS d,
@@ -535,20 +551,22 @@ def build_bootstrap_data(
                 "within_pool":    running <= pool_threshold_usd,
             })
 
-        # 2. Spend Insights — concentration metrics + percentile segments. The
-        # GitHub tool shows "top 10% drive 59% of cost" as a one-liner and a
-        # segments table (Power/Heavy/Typical/Light/Near-zero). When practice
-        # is scoped, narrow to that BU's users.
+        # 2. Spend Insights — concentration + percentile segments across
+        # BOTH vendors (Copilot + Claude). Cross-vendor matches the user's
+        # spec that Cost Analysis sections should be cross-vendor where
+        # possible; previously this was Copilot-only.
         si_practice_clause = "AND practice = ?" if practice_db_slug else ""
-        si_params = [practice_db_slug, *period_params] if practice_db_slug else period_params
+        # Params order must match the clause order: period_params first, then
+        # the practice slug last (because si_practice_clause is appended).
+        si_params = [*period_params, practice_db_slug] if practice_db_slug else period_params
         user_aic_rows = conn.execute(
             f"""
             SELECT canonical_user_key,
-                   display_name,
+                   MAX(display_name),
                    COALESCE(SUM(native_cost_usd), 0) AS aic_gross_usd
             FROM unified_user_costs
-            WHERE vendor = 'copilot' {si_practice_clause} AND {period_clause}
-            GROUP BY 1, 2
+            WHERE {period_clause} {si_practice_clause}
+            GROUP BY 1
             HAVING aic_gross_usd > 0
             ORDER BY aic_gross_usd DESC
             """, si_params,
@@ -1176,6 +1194,43 @@ class PricingPatch(BaseModel):
 
 class DiscountPatch(BaseModel):
     discount_pct: float    # e.g. 22.0 means 22% off the LiteLLM rate
+
+
+@app.get("/api/admin/practice-coverage", dependencies=[Depends(require_admin)])
+def admin_practice_coverage() -> JSONResponse:
+    """Per-vendor breakdown of users with a business unit assigned vs none.
+
+    Surfaces a stat the Cost Analysis page silently depends on: when
+    most users have practice=NULL, the BU filter returns "No data"
+    everywhere even though the events exist. The Admin → Users tab
+    uses this to render a banner pointing the admin at People Sync.
+    Returned shape: {vendor: {with_practice: int, no_practice: int,
+    coverage_pct: float}}.
+    """
+    conn = _get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT vendor,
+                   SUM(CASE WHEN practice IS NOT NULL AND practice <> '' THEN 1 ELSE 0 END) AS with_practice,
+                   SUM(CASE WHEN practice IS NULL OR practice = '' THEN 1 ELSE 0 END)       AS no_practice
+            FROM users
+            GROUP BY vendor
+            """
+        ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            vendor, withp, nop = r[0], int(r[1] or 0), int(r[2] or 0)
+            total = withp + nop
+            out[vendor] = {
+                "with_practice": withp,
+                "no_practice":   nop,
+                "total":         total,
+                "coverage_pct":  round(100 * withp / total, 1) if total else 0,
+            }
+        return JSONResponse({"vendors": out})
+    finally:
+        conn.close()
 
 
 @app.get("/api/admin/users", dependencies=[Depends(require_admin)])

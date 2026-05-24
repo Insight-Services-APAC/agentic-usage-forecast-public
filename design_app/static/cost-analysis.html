@@ -39,34 +39,37 @@
       </div>
     </section>
 
-    <!-- Cumulative AIC -->
-    <section class="card mt-6 anim-fade">
-      <div class="card-head">
-        <div>
-          <h2>Cumulative AIC gross cost: included vs additional</h2>
-          <div class="text-xs text-muted mt-2" id="cumulative-aic-sub">Copilot only · post-June 2026 model</div>
+    <!-- ── Cross-vendor sections first (Copilot + Claude both contribute) ── -->
+
+    <!-- Top models + top users (cross-vendor analytical view) -->
+    <section class="grid mt-6 anim-fade" style="grid-template-columns: 1.4fr 1fr; gap: 20px;">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Top models by spend (USD)</h2>
+            <div class="text-xs text-muted mt-2">Cross-vendor · ranked, colour-coded by vendor</div>
+          </div>
         </div>
+        <div id="model-bar"></div>
       </div>
-      <div id="cumulative-aic" style="height: 320px;"></div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Top users (USD)</h2>
+            <div class="text-xs text-muted mt-2" id="top-users-sub">Cross-vendor · by total normalised spend</div>
+          </div>
+          <a href="users.html" class="text-xs text-magenta fw-700" style="text-decoration: underline;">View all →</a>
+        </div>
+        <table class="tbl" id="top-users-tbl"></table>
+      </div>
     </section>
 
-    <!-- Per-organization -->
+    <!-- Spend insights (cross-vendor: both Copilot + Claude AIC gross) -->
     <section class="card mt-6 anim-fade">
       <div class="card-head">
         <div>
-          <h2>By organization</h2>
-          <div class="text-xs text-muted mt-2">Per-org Copilot consumption (PRUs and AIC gross). Org-pool overage isn't attributed per-org — credits pool at the billing-entity level.</div>
-        </div>
-      </div>
-      <table class="tbl" id="orgs-tbl"></table>
-    </section>
-
-    <!-- Spend insights -->
-    <section class="card mt-6 anim-fade">
-      <div class="card-head">
-        <div>
-          <h2>Spend insights</h2>
-          <div class="text-xs text-muted mt-2">How concentrated is the spend?</div>
+          <h2>Spend insights (USD)</h2>
+          <div class="text-xs text-muted mt-2">Cross-vendor · how concentrated is the spend across Copilot + Claude?</div>
         </div>
       </div>
       <div id="spend-insights-headline" class="text-sm mt-2" style="margin-bottom:12px;color:var(--t-primary);"></div>
@@ -86,27 +89,35 @@
       </div>
     </section>
 
-    <!-- Top models + top users (cross-vendor analytical view) -->
-    <section class="grid mt-6 anim-fade" style="grid-template-columns: 1.4fr 1fr; gap: 20px;">
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2>Top models by spend</h2>
-            <div class="text-xs text-muted mt-2">Ranked, colour-coded by vendor</div>
-          </div>
-        </div>
-        <div id="model-bar"></div>
+    <!-- ── Copilot-only sections (kept distinct; can't meaningfully cross-vendor) ── -->
+
+    <!-- Divider / heading for the Copilot-only block -->
+    <div class="mt-6 anim-fade" style="border-top:1px dashed var(--harmony);padding-top:18px;margin-top:32px;">
+      <div class="text-xs text-muted" style="text-transform:uppercase;letter-spacing:0.08em;font-weight:600;color:var(--t-muted);">
+        Copilot-only · the credit-pool and per-org concepts don't apply to Claude
       </div>
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2>Top users</h2>
-            <div class="text-xs text-muted mt-2" id="top-users-sub">By total normalised spend</div>
-          </div>
-          <a href="users.html" class="text-xs text-magenta fw-700" style="text-decoration: underline;">View all →</a>
+    </div>
+
+    <!-- Cumulative AIC -->
+    <section class="card mt-3 anim-fade">
+      <div class="card-head">
+        <div>
+          <h2>Cumulative AIC gross cost: included vs additional <span class="pill indigo" style="margin-left:8px;font-size:0.7rem;"><span class="vsw vsw-copilot"></span>Copilot</span></h2>
+          <div class="text-xs text-muted mt-2" id="cumulative-aic-sub">Copilot only · post-1-Jun-2026 model</div>
         </div>
-        <table class="tbl" id="top-users-tbl"></table>
       </div>
+      <div id="cumulative-aic" style="height: 320px;"></div>
+    </section>
+
+    <!-- Per-organization -->
+    <section class="card mt-6 anim-fade">
+      <div class="card-head">
+        <div>
+          <h2>By organization (USD) <span class="pill indigo" style="margin-left:8px;font-size:0.7rem;"><span class="vsw vsw-copilot"></span>Copilot</span></h2>
+          <div class="text-xs text-muted mt-2">Per-org Copilot consumption (PRUs and AIC gross). Org-pool overage isn't attributed per-org — credits pool at the billing-entity level.</div>
+        </div>
+      </div>
+      <table class="tbl" id="orgs-tbl"></table>
     </section>
 
   </main>
@@ -232,8 +243,9 @@
         const last = A.CUMULATIVE_AIC.length
           ? A.CUMULATIVE_AIC[A.CUMULATIVE_AIC.length - 1]
           : { cumulative_usd: 0 };
-        const scopeNote = (window.AEUF_BOOT && window.AEUF_BOOT.practice_scope)
-          ? `${A.practiceById(pid)?.name || window.AEUF_BOOT.practice_scope}'s contribution`
+        const scopedBu = window.AEUF_BOOT && window.AEUF_BOOT.practice_scope;
+        const scopeNote = scopedBu
+          ? `${A.practiceById(pid)?.name || scopedBu} · proportional pool (BU users ÷ org seats × org pool)`
           : `whole org`;
         cumSub.textContent = `Copilot · cumulative ${A.fmtUsd(last.cumulative_usd)} of ${A.fmtUsd(A.POOL_THRESHOLD, 0)} included pool · ${scopeNote}`;
       }

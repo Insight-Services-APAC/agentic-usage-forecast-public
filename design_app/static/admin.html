@@ -118,6 +118,12 @@
 
     <!-- ─────────────────────────── Users tab ─────────────────────────── -->
     <section class="pane active" id="pane-users">
+      <!-- Practice-coverage banner. Populated by loadPracticeCoverage()
+           when a vendor has <80% of users with a business unit assigned.
+           Cost Analysis BU filter silently returns "no data" for vendors
+           whose users have practice=NULL, so this banner points the
+           operator at People Sync before they assume there's a code bug. -->
+      <div id="practice-coverage-banner" style="margin-bottom: 14px;"></div>
       <div class="card">
         <div class="admin-toolbar">
           <input class="input" id="users-search" placeholder="Search by name or handle…">
@@ -478,7 +484,7 @@
       btn.addEventListener('click', () => {
         document.querySelectorAll('.admin-tabs button').forEach(b => b.classList.toggle('active', b === btn));
         document.querySelectorAll('.pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + btn.dataset.pane));
-        if (btn.dataset.pane === 'users')         loadUsers();
+        if (btn.dataset.pane === 'users')         { loadUsers(); loadPracticeCoverage(); }
         if (btn.dataset.pane === 'files')         loadIngests();
         if (btn.dataset.pane === 'pricing')       loadPricing();
         if (btn.dataset.pane === 'licences')      loadLicences();
@@ -520,6 +526,50 @@
 
     // ── Users tab ───────────────────────────────────────────────────────
     let _userCache = [];
+
+    // Practice-coverage banner: warn when a vendor's users mostly lack a
+    // business-unit assignment. The Cost Analysis BU filter depends on
+    // users.practice; "no data" results from missing mappings, not bugs.
+    async function loadPracticeCoverage() {
+      const host = document.getElementById('practice-coverage-banner');
+      if (!host) return;
+      try {
+        const data = await fetch('/api/admin/practice-coverage').then(r => r.json());
+        const vendors = data.vendors || {};
+        const LOW_COVERAGE_PCT = 80;  // below this, surface the warning
+        const lowVendors = Object.entries(vendors).filter(
+          ([_, v]) => v.total > 0 && v.coverage_pct < LOW_COVERAGE_PCT
+        );
+        if (!lowVendors.length) {
+          host.innerHTML = '';
+          return;
+        }
+        const lines = lowVendors.map(([vendor, v]) =>
+          `<strong>${esc(vendor)}</strong>: ${v.no_practice} of ${v.total} users (${(100 - v.coverage_pct).toFixed(0)}%) have no business unit`
+        ).join(' · ');
+        host.innerHTML = `
+          <div style="background:var(--warning-sheer, #fef3c7);border:1px solid var(--warning, #f59e0b);border-radius:8px;padding:12px 16px;display:flex;gap:12px;align-items:flex-start;">
+            <div style="flex-shrink:0;font-size:1.2rem;line-height:1;">⚠</div>
+            <div style="flex:1;font-size:0.88rem;color:var(--t-primary);">
+              <div style="font-weight:600;margin-bottom:4px;">Practice-coverage low &mdash; Cost Analysis BU filter will return empty for these vendors</div>
+              <div style="color:var(--t-muted);margin-bottom:8px;">${lines}.</div>
+              <div>
+                Run <button class="action-btn" id="run-people-sync" style="margin-right:6px;">People Sync</button>
+                from the <em>People sync</em> tab to populate <code>users.practice</code> from the Microsoft Graph manager chain, or import a CSV mapping from <em>BU role mapping</em>.
+              </div>
+            </div>
+          </div>`;
+        // Wire the inline "People Sync" button to switch tabs.
+        const btn = document.getElementById('run-people-sync');
+        if (btn) btn.addEventListener('click', () => {
+          const tab = document.querySelector('[data-pane="identity"]');
+          if (tab) tab.click();
+        });
+      } catch (_) {
+        // Fail silently — the banner is supplementary, not load-bearing.
+        host.innerHTML = '';
+      }
+    }
 
     async function loadUsers() {
       const q = document.getElementById('users-search').value.trim();
@@ -1284,6 +1334,7 @@
 
     populatePracticeFilter();
     loadUsers();
+    loadPracticeCoverage();
   </script>
 </body>
 </html>
