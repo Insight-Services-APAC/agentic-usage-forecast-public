@@ -4,8 +4,14 @@
   const boot = window.AEUF_BOOT || {};
   const PRACTICES = boot.practices || [];
   const USERS     = boot.users || [];
+  // Per-vendor cells may be `null` (vendor had no data this week — e.g. the
+  // Copilot CSV hasn't been exported for the in-flight month yet). Preserve
+  // null so Plotly renders a gap; coercing to 0 produced a misleading cliff.
+  const _nullsafe = (v) => (v === null || v === undefined ? null : Number(v));
   const WEEKS     = (boot.weeks || []).map(w => ({
-    week: w.week, copilot: Number(w["copilot"] || 0), "claude-code": Number(w["claude-code"] || 0),
+    week: w.week,
+    copilot:       _nullsafe(w["copilot"]),
+    "claude-code": _nullsafe(w["claude-code"]),
   }));
   const PRACTICE_ROLLUP = boot.practice_rollup || [];
   const PLAN_MIX  = boot.plan_mix || [];

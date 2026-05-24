@@ -51,3 +51,6 @@ docs/screenshots/audit/
 
 # Local security audit blackboard
 .claude-audit/
+
+# Scratch / drop-in code from external sources we're reading, not shipping
+tmp/

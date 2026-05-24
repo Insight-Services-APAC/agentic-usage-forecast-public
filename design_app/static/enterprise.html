@@ -80,7 +80,7 @@
       <div class="card-head">
         <div>
           <h2>Weekly spend trend</h2>
-          <div class="text-xs text-muted mt-2">Native cost, 14-week rolling window</div>
+          <div class="text-xs text-muted mt-2" id="weekly-trend-sub">Native cost</div>
         </div>
         <div class="seg" id="trend-toggle">
           <button class="active" data-mode="both">Both vendors</button>
@@ -165,9 +165,12 @@
       const pid = currentPractice();
       const users = pid ? A.USERS.filter(u => u.practice_id === pid) : A.USERS;
       const factor = pid ? users.reduce((s,u)=>s+u.spend_total,0) / Math.max(A.totals.native_usd,1) : 1;
+      // Null-safe scaling: a null cell (vendor had no data this week)
+      // stays null so the chart shows a gap, not a fake $0 cliff.
+      const _scale = (v) => (v === null || v === undefined ? null : Math.round(v * factor));
       const weeks = A.WEEKS.map(w => ({ week: w.week,
-        copilot: Math.round(w.copilot * factor),
-        "claude-code": Math.round(w["claude-code"] * factor),
+        copilot:       _scale(w.copilot),
+        "claude-code": _scale(w["claude-code"]),
       }));
       const cpUsers = users.filter(u => u.vendors.includes("copilot")).length;
       const ccUsers = users.filter(u => u.vendors.includes("claude-code")).length;
@@ -313,7 +316,15 @@
           <span class="val">${A.fmtUsd(p.spend)}</span>
         </div>`).join("");
 
-      // Weekly trend
+      // Weekly trend — subtitle reflects what we're actually showing: the
+      // selected period when scoped, else a rolling 14 weeks.
+      const wkSub = document.getElementById("weekly-trend-sub");
+      if (wkSub) {
+        const periodCur = (A.BOOT && A.BOOT.period && A.BOOT.period.current) || "all";
+        wkSub.textContent = periodCur && periodCur !== "all"
+          ? `Native cost · ${periodCur} (period scope)`
+          : `Native cost · rolling ${s.weeks.length}-week window`;
+      }
       C.weeklyTrend(document.getElementById("weekly-trend"), s.weeks);
 
       // Top models by spend (scaled by practice)

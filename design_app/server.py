@@ -211,25 +211,35 @@ def build_bootstrap_data(
         ).fetchall():
             models.append({"vendor": r[0], "model": r[1], "spend": float(r[2] or 0)})
 
-        # Weekly trend (14 most-recent weeks, per vendor)
+        # Weekly trend — honours the period scope. When scoped to a month
+        # we show every week in that month; when unscoped we show the last
+        # 14 weeks of available data. Crucially, weeks beyond a vendor's
+        # last event_date get `null` (not 0) for that vendor — Plotly skips
+        # nulls, so each vendor's line stops cleanly at its real last
+        # data-point instead of dropping to zero (the "cliff" misread:
+        # Copilot CSV ends mid-month and the chart showed it crashing to
+        # $0, when in fact the data simply hadn't been exported yet).
         weekly_rows = conn.execute(
-            """
+            f"""
             SELECT date_trunc('week', event_date)::DATE AS w,
                    vendor,
                    COALESCE(SUM(native_cost_usd),0) AS spend
             FROM unified_user_costs
+            WHERE {period_clause}
             GROUP BY 1, 2 ORDER BY 1
-            """
+            """, period_params,
         ).fetchall()
-        by_week: dict[str, dict[str, float]] = {}
+
+        by_week: dict[str, dict[str, float | None]] = {}
         for w, v, s in weekly_rows:
             wk = w.isoformat() if hasattr(w, "isoformat") else str(w)
-            by_week.setdefault(wk, {"week": wk, "copilot": 0.0, "claude-code": 0.0})
+            # Default both vendor cells to None (no data) — only the vendors
+            # that actually have a row for this week get a numeric value.
+            by_week.setdefault(wk, {"week": wk, "copilot": None, "claude-code": None})
             by_week[wk][v] = float(s or 0)
-        weeks = list(by_week.values())[-14:]
-        for w in weeks:  # ensure both keys exist
-            w.setdefault("copilot", 0)
-            w.setdefault("claude-code", 0)
+
+        all_weekly = list(by_week.values())
+        weeks = all_weekly if (period and period != "all") else all_weekly[-14:]
 
         # Per-practice rollup — scoped
         practice_rollup = []

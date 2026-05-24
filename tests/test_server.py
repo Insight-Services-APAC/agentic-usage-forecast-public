@@ -876,12 +876,21 @@ def test_canonical_endpoints_require_admin(app_with_isolated_db):
 
 # ── bootstrap freshness + last_complete period anchor ───────────────────────
 def _insert_event(conn, ymd, vendor):
-    """Minimal event row helper for bootstrap shape tests."""
+    """Minimal event + user row helper for bootstrap shape tests. The unified
+    view INNER JOINs users on (actor_id, vendor), so a bare event row with no
+    matching user is invisible to bootstrap aggregates."""
+    actor = f"{vendor}:_:u"
+    conn.execute(
+        "INSERT OR IGNORE INTO users (user_key, display_name, vendor, actor_id, "
+        "plan_type, practice, email) "
+        "VALUES (?, 'U', ?, ?, 'enterprise', 'cto', NULL)",
+        ["u", vendor, actor],
+    )
     conn.execute(
         "INSERT INTO events (event_date, vendor, product, agent_kind, model, sku, "
         "actor_id, source, native_cost_usd, source_row_hash) "
         "VALUES (?, ?, 'p', 'k', 'm', 's', ?, 'test', 1.0, ?)",
-        [ymd, vendor, f"{vendor}:_:u", f"{vendor}-{ymd}"],
+        [ymd, vendor, actor, f"{vendor}-{ymd}-{actor}"],
     )
 
 
@@ -941,6 +950,53 @@ def test_bootstrap_last_complete_none_when_only_current_month(
         conn.close()
     boot = server_mod.build_bootstrap_data(today=date(2026, 5, 24))
     assert boot["period"]["last_complete"] is None
+
+
+def test_bootstrap_weekly_trend_honours_period_scope(app_with_isolated_db):
+    """Weekly trend must filter by the period_clause. Previously the SQL
+    omitted the WHERE so a scoped view still pulled every week ever, and
+    the chart drew a 14-week rolling window regardless of the period
+    dropdown — at odds with the rest of the dashboard."""
+    from design_app import server as server_mod
+    conn = server_mod._get_rw_conn()
+    try:
+        _insert_event(conn, "2026-03-15", "copilot")
+        _insert_event(conn, "2026-04-10", "copilot")
+        _insert_event(conn, "2026-04-25", "copilot")
+        _insert_event(conn, "2026-05-05", "copilot")
+    finally:
+        conn.close()
+
+    boot = server_mod.build_bootstrap_data(period="2026-04")
+    weeks_in_april = [w["week"] for w in boot["weeks"]]
+    # Every week bucket must overlap April (date_trunc('week') can return the
+    # last Monday of March for a record dated April 1-7 — that's expected).
+    assert weeks_in_april, "April scope must produce at least one week"
+    assert not any(w.startswith("2026-05") for w in weeks_in_april), \
+        f"May weeks must not appear when scoped to April: {weeks_in_april}"
+
+
+def test_bootstrap_weekly_trend_null_for_vendor_without_data(app_with_isolated_db):
+    """Per-vendor cell must be null (not 0) for weeks where that vendor had
+    no events — Plotly skips nulls and draws a gap, instead of showing the
+    misleading drop-to-zero cliff."""
+    from design_app import server as server_mod
+    conn = server_mod._get_rw_conn()
+    try:
+        # Week A: both vendors had data. Week B: only Claude.
+        _insert_event(conn, "2026-04-07", "copilot")
+        _insert_event(conn, "2026-04-07", "claude-code")
+        _insert_event(conn, "2026-04-14", "claude-code")
+    finally:
+        conn.close()
+
+    boot = server_mod.build_bootstrap_data(period="2026-04")
+    by_week = {w["week"]: w for w in boot["weeks"]}
+    # Week starting 2026-04-13 (Monday for 2026-04-14) has only Claude data.
+    claude_only_week = next(w for w in boot["weeks"]
+                            if w["claude-code"] is not None and w["copilot"] is None)
+    assert claude_only_week is not None, \
+        f"expected a week with copilot=None, claude-code numeric; got {boot['weeks']}"
 
 
 def test_bootstrap_last_complete_skips_future_dated_periods(
