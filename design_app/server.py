@@ -874,6 +874,7 @@ class UserPatch(BaseModel):
     display_name: str | None = None
     plan_type:    str | None = None
     practice:     str | None = None
+    email:        str | None = None  # empty string clears; null leaves unchanged
 
 
 class PricingPatch(BaseModel):
@@ -906,6 +907,7 @@ def admin_list_users(q: str = "", practice: str = "", limit: int = 1000) -> JSON
                    STRING_AGG(DISTINCT u.vendor, ',') AS vendors,
                    STRING_AGG(DISTINCT u.plan_type || ' (' || u.vendor || ')', ', ') AS plans_full,
                    MAX(u.practice) AS practice,
+                   MAX(u.email) AS email,
                    COALESCE(SUM(e.native_cost_usd), 0) AS spend_total,
                    COUNT(e.source_row_hash) AS events,
                    MIN(e.event_date) AS first_seen, MAX(e.event_date) AS last_seen
@@ -919,11 +921,12 @@ def admin_list_users(q: str = "", practice: str = "", limit: int = 1000) -> JSON
             params,
         ).fetchall()
         out = [{
-            "user_key": r[0], "display_name": r[1], "vendors": (r[2] or "").split(",") if r[2] else [],
-            "plans": r[3], "practice": r[4],
-            "spend_total": float(r[5] or 0), "events": int(r[6] or 0),
-            "first_seen": str(r[7]) if r[7] else None,
-            "last_seen": str(r[8]) if r[8] else None,
+            "user_key": r[0], "display_name": r[1],
+            "vendors": (r[2] or "").split(",") if r[2] else [],
+            "plans": r[3], "practice": r[4], "email": r[5],
+            "spend_total": float(r[6] or 0), "events": int(r[7] or 0),
+            "first_seen": str(r[8]) if r[8] else None,
+            "last_seen": str(r[9]) if r[9] else None,
         } for r in rows]
         return JSONResponse({"users": out})
     finally:
@@ -945,12 +948,18 @@ def admin_patch_user(user_key: str, patch: UserPatch) -> JSONResponse:
         if patch.practice is not None:
             updates.append("practice = ?")
             params.append(patch.practice)
+        if patch.email is not None:
+            # Empty string clears (NULL); otherwise lowercased + stripped to
+            # keep cross-vendor collapse case-insensitive.
+            normalised = patch.email.strip().lower() or None
+            updates.append("email = ?")
+            params.append(normalised)
         if not updates:
             return JSONResponse({"updated": 0})
         params.append(user_key)
-        n = conn.execute(
+        conn.execute(
             f"UPDATE users SET {', '.join(updates)} WHERE user_key = ?", params
-        ).fetchall()
+        )
         return JSONResponse({"updated": "ok"})
     finally:
         conn.close()

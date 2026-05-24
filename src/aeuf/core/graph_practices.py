@@ -285,14 +285,31 @@ def map_department_to_practice(
 def apply_practices_to_users(
     conn: duckdb.DuckDBPyConnection, mappings: Iterable[PracticeMapping]
 ) -> tuple[int, int]:
-    """UPDATE users.practice for every emailed user that has a mapping.
+    """UPDATE users.display_name (always, when Entra gave us one) and
+    users.practice (only when previously NULL) for every emailed user
+    Graph returned a profile for.
 
-    Only touches rows where practice IS NULL — never overwrites a
-    manually-assigned practice. Email match is case-insensitive. Returns
-    (matched_users, updated_rows): matched_users counts distinct emails
-    that hit ≥1 previously-unassigned row; updated_rows is the total
-    rows modified (a single user across multiple Copilot orgs counts as
-    one matched user but multiple updated rows).
+    Email match is case-insensitive (LOWER both sides). Returns
+    (matched_users, updated_rows): the practice-attribution counters
+    only — `matched_users` is distinct emails whose practice transitioned
+    from NULL to a concrete slug; `updated_rows` is total rows modified
+    by THAT specific practice update (one person across N Copilot orgs
+    counts as 1 matched user but N updated rows).
+
+    Why display_name is always overwritten (when Entra has a value):
+    the auto-create path that runs after Copilot CSV ingest stamps
+    display_name from the GitHub username (e.g., "alovelace (acme-apac)"),
+    which is rarely the person's real name. Entra is HR-curated and is
+    the source of truth for the human-readable name. Admin who wants a
+    different display name can edit it AFTER each Graph sync; the next
+    sync would overwrite, so for a stable custom name, the admin should
+    avoid re-running Graph sync (or we add a `display_name_locked`
+    column in a future PR if that becomes a pain point).
+
+    Why practice is NOT overwritten when set:
+    a manual practice assignment in Admin → Users is a deliberate
+    admin call (often correcting a Graph misattribution). Respecting it
+    prevents sync from undoing admin work.
     """
     mappings = list(mappings)
     if not mappings:
@@ -300,20 +317,29 @@ def apply_practices_to_users(
     matched_users = 0
     updated_rows = 0
     for m in mappings:
-        if not m.email or not m.practice:
+        if not m.email:
             continue
-        n = conn.execute(
-            "SELECT COUNT(*) FROM users WHERE LOWER(email) = LOWER(?) AND practice IS NULL",
-            [m.email],
-        ).fetchone()[0]
-        if n == 0:
-            continue
-        conn.execute(
-            "UPDATE users SET practice = ? WHERE LOWER(email) = LOWER(?) AND practice IS NULL",
-            [m.practice, m.email],
-        )
-        matched_users += 1
-        updated_rows += int(n)
+        # Always-update display_name from Entra (when provided + non-empty)
+        if m.display_name and m.display_name.strip():
+            conn.execute(
+                "UPDATE users SET display_name = ? WHERE LOWER(email) = LOWER(?)",
+                [m.display_name.strip(), m.email],
+            )
+        # Practice: NULL-only update so admin overrides are preserved
+        if m.practice:
+            n = conn.execute(
+                "SELECT COUNT(*) FROM users WHERE LOWER(email) = LOWER(?) "
+                "AND practice IS NULL",
+                [m.email],
+            ).fetchone()[0]
+            if n > 0:
+                conn.execute(
+                    "UPDATE users SET practice = ? "
+                    "WHERE LOWER(email) = LOWER(?) AND practice IS NULL",
+                    [m.practice, m.email],
+                )
+                matched_users += 1
+                updated_rows += int(n)
     return matched_users, updated_rows
 
 

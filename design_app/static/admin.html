@@ -129,8 +129,9 @@
         <div class="table-scroll" style="overflow-x: auto;">
           <table class="tbl" id="users-table">
             <thead><tr>
-              <th>User</th><th>Handle</th><th>Business Unit</th><th>Plans</th>
-              <th>Vendors</th><th class="right">Events</th><th class="right">Spend</th><th></th>
+              <th>Display name</th><th>user_key (handle)</th><th>Business Unit</th>
+              <th>SSO email</th><th>Plans</th><th>Vendors</th>
+              <th class="right">Events</th><th class="right">Spend</th><th></th>
             </tr></thead>
             <tbody></tbody>
           </table>
@@ -528,16 +529,26 @@
       _userCache = data.users;
       const tbody = document.querySelector('#users-table tbody');
       tbody.innerHTML = data.users.map(u => `
-        <tr data-key="${u.user_key}">
-          <td class="name">${u.display_name || u.user_key}</td>
-          <td><code style="font-size:0.78rem;color:var(--t-muted);">${u.user_key}</code></td>
+        <tr data-key="${esc(u.user_key)}">
+          <td>
+            <input class="input" data-field="display_name"
+              style="font-size:0.86rem;padding:4px 8px;min-width:180px;"
+              value="${esc(u.display_name || '')}" placeholder="${esc(u.user_key)}">
+          </td>
+          <td><code style="font-size:0.78rem;color:var(--t-muted);">${esc(u.user_key)}</code></td>
           <td>
             <select class="input" data-field="practice" style="font-size:0.78rem;padding:4px 8px;">
-              ${(window.AEUF.PRACTICES || []).map(p => `<option value="${p.slug || p.id}" ${u.practice === (p.slug || p.id) ? 'selected' : ''}>${p.name}</option>`).join("")}
+              <option value="">— unset —</option>
+              ${(window.AEUF.PRACTICES || []).map(p => `<option value="${esc(p.slug || p.id)}" ${u.practice === (p.slug || p.id) ? 'selected' : ''}>${esc(p.name)}</option>`).join("")}
             </select>
           </td>
-          <td><code style="font-size:0.74rem;color:var(--t-muted);">${u.plans || '—'}</code></td>
-          <td>${u.vendors.map(v => `<span class="pill ${v==='copilot'?'indigo':'magenta'}">${v}</span>`).join("")}</td>
+          <td>
+            <input class="input" data-field="email" type="email"
+              style="font-size:0.78rem;padding:4px 8px;min-width:180px;"
+              value="${esc(u.email || '')}" placeholder="alice@example.com">
+          </td>
+          <td><code style="font-size:0.74rem;color:var(--t-muted);">${esc(u.plans || '—')}</code></td>
+          <td>${u.vendors.map(v => `<span class="pill ${v==='copilot'?'indigo':'magenta'}">${esc(v)}</span>`).join("")}</td>
           <td class="right num">${(u.events || 0).toLocaleString()}</td>
           <td class="right num">${fmtUsd(u.spend_total)}</td>
           <td class="right">
@@ -558,14 +569,26 @@
       const tr = btn.closest('tr');
       const userKey = tr.dataset.key;
       if (btn.dataset.act === 'save') {
-        const practice = tr.querySelector('[data-field="practice"]').value;
+        // Send ALL editable fields. Backend takes nulls as no-change and
+        // empty-string-on-email as "clear the column". For practice, empty
+        // string ("— unset —") is also "clear" — backend treats blank as
+        // null on UPDATE.
+        const body = {
+          display_name: tr.querySelector('[data-field="display_name"]').value.trim(),
+          practice:     tr.querySelector('[data-field="practice"]').value || null,
+          email:        tr.querySelector('[data-field="email"]').value.trim(),
+        };
         const r = await fetch(`/api/admin/users/${encodeURIComponent(userKey)}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ practice }),
+          body: JSON.stringify(body),
         });
-        if (r.ok) toast('Saved');
-        else toast('Save failed', 'error');
+        if (r.ok) {
+          toast('Saved');
+          loadUsers();  // re-render to show normalised email
+        } else {
+          toast('Save failed', 'error');
+        }
       } else if (btn.dataset.act === 'delete') {
         if (!confirm(`Delete user ${userKey} and all their events?`)) return;
         const r = await fetch(`/api/admin/users/${encodeURIComponent(userKey)}`, { method: 'DELETE' });

@@ -590,3 +590,63 @@ def test_sync_layer_order_dept_mapping_wins_over_chain(conn, mapping):
         "SELECT practice FROM users WHERE LOWER(email) = 'aaron.bell@example.com'"
     ).fetchone()
     assert aaron[0] == "cto"
+
+
+# ── apply_practices_to_users ALSO updates display_name from Entra ───────────
+def test_apply_overwrites_autoderived_display_name_from_entra(conn):
+    """The auto-create flow stamps display_name from the GitHub username (e.g.
+    'alovelace (acme-apac)'). Entra's displayName is the canonical human
+    name. Graph sync should overwrite the auto-derived value."""
+    # Fixture conn has a Copilot user 'copilot:acme-apac:alovelace' whose
+    # display_name is 'alovelace (acme-apac)' and email is 'ada@example.com'.
+    mappings = [PracticeMapping(
+        email="ada@example.com",
+        department="AI Apps & Data",
+        practice="data-and-ai",
+        display_name="Ada Lovelace",  # what Entra returned
+    )]
+    apply_practices_to_users(conn, mappings)
+    # All Copilot rows for that email should now show the Entra name
+    names = conn.execute(
+        "SELECT DISTINCT display_name FROM users "
+        "WHERE LOWER(email) = 'ada@example.com' AND vendor = 'copilot'"
+    ).fetchall()
+    assert names == [("Ada Lovelace",)]
+
+
+def test_apply_does_not_overwrite_display_name_when_entra_returned_empty(conn):
+    """If Entra's displayName is blank/None, don't blank out our existing name."""
+    # Capture the pre-existing display_name for the alovelace row
+    before = conn.execute(
+        "SELECT DISTINCT display_name FROM users "
+        "WHERE user_key = 'copilot:_:alovelace'"
+    ).fetchone()[0]
+    mappings = [PracticeMapping(
+        email="ada@example.com",
+        department=None,
+        practice="data-and-ai",
+        display_name=None,  # Entra had no name
+    )]
+    apply_practices_to_users(conn, mappings)
+    after = conn.execute(
+        "SELECT DISTINCT display_name FROM users "
+        "WHERE user_key = 'copilot:_:alovelace'"
+    ).fetchone()[0]
+    assert before == after, "must not clobber existing name with empty Entra response"
+
+
+def test_apply_does_not_overwrite_set_practice(conn):
+    """The 'cto' practice on the pre-seeded claude-code user must survive a
+    sync that would have matched them to a different practice."""
+    mappings = [PracticeMapping(
+        email="ada@example.com",
+        department="Sales",
+        practice="sales",
+        display_name="Ada",
+    )]
+    apply_practices_to_users(conn, mappings)
+    # The claude-code row's practice was pre-set to 'cto' in the fixture
+    cc_practice = conn.execute(
+        "SELECT practice FROM users WHERE user_key = 'ada' AND vendor = 'claude-code'"
+    ).fetchone()[0]
+    assert cc_practice == "cto", "pre-set practice must be preserved"

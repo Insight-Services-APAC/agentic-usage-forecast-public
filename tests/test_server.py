@@ -644,3 +644,62 @@ def test_danger_reset_never_touches_config_tables(app_with_isolated_db):
         assert conn.execute("SELECT COUNT(*) FROM department_to_practice").fetchone()[0] == 1
     finally:
         conn.close()
+
+
+# ── /api/admin/users — display_name + email now editable ────────────────────
+def _seed_user(app, user_key, display_name, vendor, email=None):
+    from design_app import server as server_mod
+    conn = server_mod._get_rw_conn()
+    try:
+        conn.execute(
+            "INSERT INTO users (user_key, display_name, vendor, actor_id, plan_type, practice, email) "
+            "VALUES (?, ?, ?, ?, 'enterprise', NULL, ?)",
+            [user_key, display_name, vendor, f"{vendor}:_:{user_key}", email],
+        )
+    finally:
+        conn.close()
+
+
+def test_admin_patch_user_can_update_display_name(app_with_isolated_db):
+    _seed_user(app_with_isolated_db, "alice", "alice (acme-apac)", "copilot")
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.patch("/api/admin/users/alice", headers=admin,
+                     json={"display_name": "Alice Andersson"})
+    assert r.status_code == 200
+    r = client.get("/api/admin/users", headers=admin)
+    row = next(u for u in r.json()["users"] if u["user_key"] == "alice")
+    assert row["display_name"] == "Alice Andersson"
+
+
+def test_admin_patch_user_can_update_email(app_with_isolated_db):
+    _seed_user(app_with_isolated_db, "alice", "Alice", "copilot")
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.patch("/api/admin/users/alice", headers=admin,
+                     json={"email": "ALICE@example.com"})
+    assert r.status_code == 200
+    r = client.get("/api/admin/users", headers=admin)
+    row = next(u for u in r.json()["users"] if u["user_key"] == "alice")
+    assert row["email"] == "alice@example.com"  # lowercased
+
+
+def test_admin_patch_user_empty_email_clears_to_null(app_with_isolated_db):
+    _seed_user(app_with_isolated_db, "alice", "Alice", "copilot", email="alice@x.com")
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.patch("/api/admin/users/alice", headers=admin, json={"email": ""})
+    assert r.status_code == 200
+    r = client.get("/api/admin/users", headers=admin)
+    row = next(u for u in r.json()["users"] if u["user_key"] == "alice")
+    assert row["email"] is None
+
+
+def test_admin_list_users_returns_email_field(app_with_isolated_db):
+    _seed_user(app_with_isolated_db, "alice", "Alice", "copilot", email="alice@x.com")
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.get("/api/admin/users", headers=admin)
+    row = next(u for u in r.json()["users"] if u["user_key"] == "alice")
+    assert "email" in row
+    assert row["email"] == "alice@x.com"

@@ -112,13 +112,21 @@
         practice (if known) auto-fill from your Entra login — you can't
         impersonate someone else, and you don't have to retype your details.
       </p>
-      <pre style="background: var(--s-overlay); padding: 12px 16px; border-radius: 8px; font-size: 0.86rem; font-family: 'Cascadia Code', monospace; overflow-x: auto; margin: 0;"><span style="color: var(--t-muted);"># on your laptop (the machine where you use Claude Code)</span>
-npx ccusage claude daily --json &gt; ~/Downloads/<span style="color: var(--harmony);">your-name</span>-ccusage.json</pre>
+      <pre style="background: var(--s-overlay); padding: 12px 16px; border-radius: 8px; font-size: 0.86rem; font-family: 'Cascadia Code', monospace; overflow-x: auto; margin: 0;"><span style="color: var(--t-muted);"># on each machine you use Claude Code on (laptop, desktop, dev container)</span>
+npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">your-name</span>-ccusage-<span style="color: var(--harmony);">laptop</span>.json</pre>
       <p class="text-xs text-muted mt-2">
-        Then drop that JSON file into the Claude Code card. The exact
+        Then drop the JSON file(s) into the Claude Code card below. The exact
         subcommand matters: <code>npx ccusage claude daily --json</code>.
         Without <code>claude</code> ccusage outputs a different shape that
         our adapter rejects.
+      </p>
+      <p class="text-xs text-muted mt-2">
+        <strong>Multiple machines:</strong> run the command on each computer
+        you use Claude Code on (laptop + desktop + dev container — wherever
+        ccusage has data). Upload each file separately; events merge into one
+        canonical user row keyed by your Entra email. Re-uploading the same
+        file (or an overlapping date window) is safe — events de-dup on
+        content hash so you can't double-count.
       </p>
     </section>
 

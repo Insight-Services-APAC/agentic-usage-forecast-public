@@ -73,6 +73,14 @@
 
   function renderNav(activePage) {
     const practice = getPractice();
+    // Style the practice scope chip with a coloured background when filtered
+    // (anything other than "all") so a stuck filter is visually obvious.
+    // Previously a scoped filter looked identical to "all" and led to "why
+    // is the dashboard empty?" confusion.
+    const practiceScoped = practice && practice !== "all";
+    const practiceLabel = practiceScoped
+      ? (window.AEUF.PRACTICES.find(p => p.id === practice)?.name || practice)
+      : "All practices";
     const opts = [`<option value="all">All practices</option>`]
       .concat(window.AEUF.PRACTICES.map(p => `<option value="${p.id}">${p.name}</option>`)).join("");
     // Period picker — populated from AEUF_BOOT.period.options
