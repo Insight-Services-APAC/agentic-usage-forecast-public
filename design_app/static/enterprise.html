@@ -42,6 +42,11 @@
     <!-- Headline metrics -->
     <section class="grid g-4 anim-fade" id="metrics"></section>
 
+    <!-- Bill-model comparison banner (org view only). Populated by render()
+         with the seat-vs-usage delta so the ongoing pre-/post-2026-06-01
+         transition is always visible. -->
+    <div id="compare-banner"></div>
+
     <!-- Vendor + plan split -->
     <section class="grid g-2 mt-6 anim-fade">
       <div class="card">
@@ -255,6 +260,10 @@
             location.reload();
           });
         }
+        // Hide the compare banner in scoped view — comparison only makes
+        // sense at org level where billing numbers are honest.
+        const compareHost = document.getElementById("compare-banner");
+        if (compareHost) compareHost.innerHTML = "";
       } else {
         // Org view — original billing cards
         const avgPerUser = curBill / Math.max(s.users.length, 1);
@@ -269,6 +278,35 @@
         `;
         const banner = document.getElementById("scope-banner");
         if (banner) banner.innerHTML = "";
+
+        // Headline comparison: seat vs usage-based delta. Stays prominent so
+        // the ongoing pre-/post-2026-06-01 transition is always visible —
+        // the user explicitly asked for "important to see the comparison
+        // (and probably ongoing too so we can compare base to current - or
+        // future)". Render in the org view only; per-practice attribution
+        // of bill numbers is dishonest per the pool semantics (PR #20).
+        const compareHost = document.getElementById("compare-banner");
+        if (compareHost) {
+          const delta    = usageBill - curBill;
+          const deltaPct = curBill > 0 ? (delta / curBill * 100) : 0;
+          const dir      = delta > 0 ? "higher" : (delta < 0 ? "lower" : "the same");
+          // Direction-coded colour: more-expensive = warning, cheaper = success.
+          const accent   = delta > 0 ? "var(--warning, #f59e0b)"
+                          : delta < 0 ? "var(--success, #22c55e)"
+                          : "var(--t-muted)";
+          const sign     = delta > 0 ? "+" : (delta < 0 ? "−" : "");
+          const absDelta = A.fmtUsd(Math.abs(delta));
+          const pctText  = curBill > 0 ? ` (${sign}${Math.abs(deltaPct).toFixed(0)}%)` : "";
+          compareHost.innerHTML = `<div style="background:var(--harmony-sheer);border:1px solid var(--harmony);border-radius:8px;padding:12px 18px;margin-top:14px;display:flex;align-items:baseline;gap:16px;flex-wrap:wrap;">
+            <div style="font-size:0.78rem;letter-spacing:0.05em;color:var(--t-muted);text-transform:uppercase;font-weight:600;">Bill model comparison</div>
+            <div style="font-size:0.95rem;color:var(--t-primary);">
+              Usage-based would bill <strong style="color:${accent};">${sign}${absDelta}${pctText}</strong> ${dir} than today's subscription model.
+            </div>
+            <div style="font-size:0.82rem;color:var(--t-muted);margin-left:auto;">
+              Today: <strong>${A.fmtUsd(curBill)}</strong> seat fees · From ${transition}: <strong>${A.fmtUsd(usageBill)}</strong> usage-based
+            </div>
+          </div>`;
+        }
       }
 
       // Vendor donut + rows — split by *billed* spend (subscription model).
