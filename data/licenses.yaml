@@ -44,17 +44,29 @@ vendors:
 
   claude-code:
     plan_label: "Claude Enterprise"
-    # PLACEHOLDER — confirm with Anthropic CSM. All Claude subs in our org
-    # transition to Claude Enterprise.
-    monthly_fee_per_seat_usd: 60.00
-    licence_count: null         # admin: set explicitly once known
+    # The organisation moves to Claude Enterprise on 2026-06-01 with a usage-based-
+    # billing (UBB) model: $0/seat licence fee + per-credit billing for
+    # ALL consumption (no pool, no included allotment). The dashboard's
+    # "Usage-based bill" card therefore matches what Anthropic will invoice
+    # from 1 Jun: sum(aic_quantity) × $0.01.
+    #
+    # Pre-1-Jun-2026 the org is on Anthropic Max subscriptions (~$200/user/
+    # month for Max 20, etc.) — those subscription costs are NOT modelled
+    # here; the "Current bill (subscription)" card sums $0 × licence_count
+    # which under-reports the present-day cost. Until we add per-user
+    # subscription tracking, treat the Current-bill figure for Claude as
+    # informational; the Usage-based figure is the load-bearing one for
+    # post-1-Jun planning.
+    monthly_fee_per_seat_usd: 0.00
+    licence_count: null         # auto-detect from active actors
     usage_model:
-      cost_per_aic_overage_usd: 0.01    # placeholder
+      cost_per_aic_overage_usd: 0.01
       pool_per_seat:
-        promo_through_2026_09_01: 0     # no announced promo yet
-        standard_after_2026_09_01: 0    # admin: set once Anthropic publishes
+        promo_through_2026_09_01: 0   # no allotment — every credit is billable
+        standard_after_2026_09_01: 0
     notes: >
-      Anthropic's published rate for Claude Enterprise + usage-based pricing
-      is not fully fixed as of 2026-05-16. Defaults here are placeholders so
-      the UI renders something sensible; bring them in line with your CSM's
-      quote before relying on the forecasted numbers.
+      Claude Enterprise UBB model from 2026-06-01: $0 per-seat
+      licence + $0.01 per AI credit (sum(aic_quantity) × $0.01) for ALL
+      consumption. ccusage cost for current Max/Max20 subscribers is
+      synthetic API-equivalent and matches what UBB will charge under
+      the post-1-Jun model.

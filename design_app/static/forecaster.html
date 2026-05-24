@@ -144,16 +144,16 @@
         <div class="view-card">
           <div class="card-head">
             <div>
-              <h2 id="proj-header">Projected over 90 days</h2>
-              <div class="desc">Actual enterprise bill projection: current subscription model (until 2026-06-01) and usage-based model (after). Inference cost shown as diagnostic only.</div>
+              <h2 id="proj-header">Projected over 90 days · usage-based billing</h2>
+              <div class="desc">From <span id="transition-date">1 Jun 2026</span>, both vendors bill usage-based. GitHub Copilot = seat fees + token overage above the org-pooled allotment. Claude Enterprise = $0/seat + all token consumption (no included allotment). Subscription-only billing is no longer modelled — that path ends at the transition.</div>
             </div>
           </div>
 
-          <div class="text-xs text-muted fw-700 mb-2" style="letter-spacing:0.08em; text-transform:uppercase; margin-top:6px;">Current bill (subscription)</div>
-          <div class="scen-row" id="scen-current"></div>
-
-          <div class="text-xs text-muted fw-700 mb-2 mt-3" style="letter-spacing:0.08em; text-transform:uppercase;">Usage-based bill (from <span id="transition-date">2026-06-01</span>)</div>
+          <div class="text-xs text-muted fw-700 mb-2 mt-3" style="letter-spacing:0.08em; text-transform:uppercase;">Total bill (seat fees + token overage)</div>
           <div class="scen-row" id="scen-usage"></div>
+
+          <div class="text-xs text-muted fw-700 mb-2 mt-3" style="letter-spacing:0.08em; text-transform:uppercase;">Decomposition</div>
+          <div id="scen-decomp" class="text-sm" style="padding:8px 14px;color:var(--t-muted);"></div>
 
           <div class="text-xs text-muted fw-700 mb-2 mt-3" style="letter-spacing:0.08em; text-transform:uppercase;">Inference cost (diagnostic — what providers were paid)</div>
           <div class="scen-row" id="scen-inference"></div>
@@ -359,10 +359,10 @@
         const sign = d < 0 ? "−" : "+";
         return `<span class="delta ${cls}">${sign} ${A.fmtUsd(Math.abs(d))} · ${sign}${Math.abs(pct).toFixed(1)}%</span>`;
       }
-      document.getElementById("transition-date").textContent = (A.BILLING && A.BILLING.transition_date) || "2026-06-01";
+      // AU-format the transition date (1 Jun 2026 not 2026-06-01).
+      const transISO = (A.BILLING && A.BILLING.transition_date) || "2026-06-01";
+      document.getElementById("transition-date").textContent = A.fmtDateAU(transISO);
 
-      // For user scope, project this user's share scaled to the org level so
-      // the bill delta is meaningful. For aggregate, share = 1.
       const userShare = state.scope === "user" ? 1.0 : 1.0;
       const baselineBill = F.billingForecast({
         inferenceMonthly: (b.cp30 + b.cc30),
@@ -373,7 +373,6 @@
         months: fc.months, billing: A.BILLING, userShare,
       });
 
-      const dCurrent   = scenarioBill.current_total - baselineBill.current_total;
       const dUsage     = scenarioBill.usage_total   - baselineBill.usage_total;
       const dInference = fc.scenarioApi - fc.baselineApi;
 
@@ -389,9 +388,17 @@
             ${deltaPayload(delta, base)}
           </div>`;
       }
-      renderScenRow("scen-current",   baselineBill.current_total,  scenarioBill.current_total,  dCurrent);
       renderScenRow("scen-usage",     baselineBill.usage_total,    scenarioBill.usage_total,    dUsage);
       renderScenRow("scen-inference", fc.baselineApi,              fc.scenarioApi,              dInference);
+
+      // Decomposition line: total = seat fees + token overage. Surfaces the
+      // two halves of the UBB bill so the scenario reasoning is transparent.
+      const seatFees   = scenarioBill.licence_total || (scenarioBill.usage_total - (scenarioBill.overage_total || 0));
+      const overage    = scenarioBill.overage_total || (scenarioBill.usage_total - seatFees);
+      document.getElementById("scen-decomp").innerHTML =
+        `<strong>${A.fmtUsd(seatFees)}</strong> in seat fees ` +
+        `+ <strong>${A.fmtUsd(overage)}</strong> in token usage above the org-pooled allotment ` +
+        `= <strong style="color:var(--t-primary);">${A.fmtUsd(scenarioBill.usage_total)}</strong> total scenario bill.`;
 
       // Vendor diff
       const diffHost = document.getElementById("vendor-diff");

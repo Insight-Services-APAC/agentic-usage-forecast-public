@@ -140,15 +140,37 @@
       pSel.value = AEUFShell.getPeriodFromUrl();
       pSel.addEventListener("change", () => AEUFShell.setPeriod(pSel.value));
 
-      // BU dropdown — mirrors the nav practice scope. Defaults to "All".
+      // BU dropdown — mirrors the nav practice scope, but actually reloads
+      // the page with ?practice=X so the SERVER re-aggregates Cumulative
+      // AIC, Per-org, and Spend Insights for that BU. Without the reload
+      // those server-aggregated sections would stay org-wide (the bug
+      // reported in the previous round).
       const buSel = document.getElementById("hero-bu-scope");
       buSel.innerHTML = [`<option value="all">All business units</option>`].concat(
         (A.PRACTICES || []).map(p => `<option value="${p.id}">${p.name}</option>`)
       ).join("");
-      buSel.value = AEUFShell.getPractice();
+      // Prefer the server-echoed scope; fall back to localStorage. The
+      // server returns the DB slug (e.g. "cto") but the dropdown options
+      // are keyed by the UI id (e.g. "pr_cto"), so map slug → id first.
+      const serverScope = (window.AEUF_BOOT && window.AEUF_BOOT.practice_scope) || null;
+      const slugToId = Object.fromEntries((A.PRACTICES || []).map(p => [p.slug, p.id]));
+      const initialBu = serverScope ? (slugToId[serverScope] || serverScope) : AEUFShell.getPractice();
+      buSel.value = initialBu;
+      // Persist back to localStorage so cross-page practice scope stays in sync.
+      if (serverScope && AEUFShell.getPractice() !== initialBu) {
+        // Set via localStorage directly (not setPractice) to avoid firing
+        // the change event that would re-render before initial render runs.
+        try { localStorage.setItem("aeuf.practice", initialBu); } catch (_) {}
+      }
       buSel.addEventListener("change", () => {
-        AEUFShell.setPractice(buSel.value);
-        // Practice changes are dispatched via custom event; we re-render below.
+        AEUFShell.setPractice(buSel.value);  // keep localStorage in sync
+        const url = new URL(location.href);
+        if (buSel.value && buSel.value !== "all") {
+          url.searchParams.set("practice", buSel.value);
+        } else {
+          url.searchParams.delete("practice");
+        }
+        location.href = url.toString();
       });
 
       // User dropdown — narrows the user-level tables only. Drawn from
@@ -196,18 +218,24 @@
         ? `Scoped to ${scopeParts.join(" · ")}. Use the filters to widen or narrow.`
         : `Drill into cost concentration, per-organization spend, and the cumulative AIC pool consumption.`;
 
-      // 1. Cumulative AIC — server-aggregated; not user-filterable today
-      //    (it's a Copilot org-wide chart). BU filter would require a server
-      //    change too; today the chart shows the full org.
+      // 1. Cumulative AIC — server-aggregated. When practice_scope is set
+      // server-side, the chart shows that BU's contribution to the org pool
+      // (pool threshold itself stays org-wide because credits pool at the
+      // billing entity, not per-BU).
       C.cumulativeAIC(
         document.getElementById("cumulative-aic"),
         A.CUMULATIVE_AIC,
         A.POOL_THRESHOLD,
       );
       const cumSub = document.getElementById("cumulative-aic-sub");
-      if (cumSub && A.CUMULATIVE_AIC.length) {
-        const last = A.CUMULATIVE_AIC[A.CUMULATIVE_AIC.length - 1];
-        cumSub.textContent = `Copilot · cumulative ${A.fmtUsd(last.cumulative_usd)} of ${A.fmtUsd(A.POOL_THRESHOLD, 0)} included pool · whole org`;
+      if (cumSub) {
+        const last = A.CUMULATIVE_AIC.length
+          ? A.CUMULATIVE_AIC[A.CUMULATIVE_AIC.length - 1]
+          : { cumulative_usd: 0 };
+        const scopeNote = (window.AEUF_BOOT && window.AEUF_BOOT.practice_scope)
+          ? `${A.practiceById(pid)?.name || window.AEUF_BOOT.practice_scope}'s contribution`
+          : `whole org`;
+        cumSub.textContent = `Copilot · cumulative ${A.fmtUsd(last.cumulative_usd)} of ${A.fmtUsd(A.POOL_THRESHOLD, 0)} included pool · ${scopeNote}`;
       }
 
       // 2. Per-org table — same caveat (server-aggregated, org-wide).

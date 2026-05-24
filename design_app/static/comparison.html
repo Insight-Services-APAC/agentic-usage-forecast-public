@@ -47,8 +47,8 @@
       <div class="card">
         <div class="card-head">
           <div>
-            <h2>Billed spend by vendor</h2>
-            <div class="text-xs text-muted mt-2">Subscription fees + AIC overage, period-to-date.</div>
+            <h2>Billed spend by vendor (UBB)</h2>
+            <div class="text-xs text-muted mt-2">Seat fees + token overage = total usage-based bill, period-to-date.</div>
           </div>
           <div class="flex gap-2">
             <span class="pill indigo"><span class="vsw vsw-copilot"></span>Copilot</span>
@@ -139,14 +139,17 @@
     const C = window.AEUFCharts;
 
     // ── Vendor + plan donuts (moved from Overview per IA restructure) ────
+    // Donut shows USAGE-BASED total (= seat fee + overage) — both vendors
+    // move to UBB on 1 Jun 2026 so subscription-only would understate Claude
+    // ($0 seat + all-token = a Claude row of $0 under subscription only).
     function renderDonuts() {
       const billing = A.BILLING || {};
       const vendorsBill = billing.vendors || {};
       const vData = Object.values(vendorsBill).map(v => ({
         vendor: v.vendor,
-        spend:  v.current_total_usd,
+        spend:  v.usage_total_usd,
         users:  v.licence_count,
-        sub:    `${A.fmtInt(v.licence_count)} seats · ${A.fmtUsd(v.licence_fee_usd)} licence + ${A.fmtUsd(v.overage_cost_usd)} overage (usage-based)`,
+        sub:    `${A.fmtInt(v.licence_count)} seats · ${A.fmtUsd(v.licence_fee_usd)} licence + ${A.fmtUsd(v.overage_cost_usd)} overage (UBB)`,
       }));
       C.donut(document.getElementById("vendor-donut"), vData, { height: 240 });
       document.getElementById("vendor-rows").innerHTML = vData.map(d => `

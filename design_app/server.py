@@ -111,6 +111,7 @@ def _get_rw_conn() -> duckdb.DuckDBPyConnection:
 def build_bootstrap_data(
     period: str | None = None,
     today: date | None = None,
+    practice: str | None = None,
 ) -> dict[str, Any]:
     """Produce the shape that window.AEUF_BOOT needs to satisfy the bundle's JS.
 
@@ -118,6 +119,11 @@ def build_bootstrap_data(
     to a single billing month, or None / "all" for the full data window.
     `today` overrides the reference date for the `last_complete` period
     anchor — tests use it; production callers pass None and get date.today().
+    `practice` is an optional BU slug (e.g. "cto") that narrows the
+    GitHub-tool parity aggregates (cumulative_aic, organizations,
+    spend_insights) — when set, only events whose user belongs to that
+    practice contribute. Other aggregates (billing, users) stay org-wide
+    and are filtered client-side by the existing practice-scope mechanism.
     """
     conn = _get_conn()
     try:
@@ -126,6 +132,10 @@ def build_bootstrap_data(
         p_start, p_end = period_bounds(period) if period and period != "all" else (None, None)
         period_clause   = "(? IS NULL OR event_date >= ?) AND (? IS NULL OR event_date <= ?)"
         period_params   = [p_start, p_start, p_end, p_end]
+        # Resolve practice once. None / "all" / "" all mean org-wide.
+        practice_slug = (practice or "").strip() or None
+        if practice_slug == "all":
+            practice_slug = None
         all_periods     = list_periods(conn)
         # Practices (with colours + design pill classes)
         practices = []
@@ -142,6 +152,15 @@ def build_bootstrap_data(
                 "pillClass":  f"pill-{PRACTICE_PILL.get(slug, slug)}",
             })
         slug_to_id = {p["slug"]: p["id"] for p in practices}
+        id_to_slug = {p["id"]: p["slug"] for p in practices}
+        # Practice arg may arrive as either the DB slug (e.g. "ai-business-
+        # transformation") or the UI id (e.g. "aibu" or "aibt"). Normalise
+        # to the DB slug for the WHERE clauses below; ignore unknown values.
+        practice_db_slug = None
+        if practice_slug:
+            practice_db_slug = id_to_slug.get(practice_slug, practice_slug)
+            if practice_db_slug not in slug_to_id:
+                practice_db_slug = None
 
         # Top totals — scoped to the selected period if one is set.
         totals_row = conn.execute(
@@ -475,23 +494,38 @@ def build_bootstrap_data(
         # 1. Cumulative AIC chart data — per-day cumulative AICs (Copilot only;
         # this is the Copilot pool view that GitHub shows). Each day carries
         # the running total in $; the UI then splits the line at the org-pool
-        # threshold (green within, red above).
+        # threshold (green within, red above). When `practice` is set, only
+        # events whose user belongs to that BU contribute (joined via
+        # unified_user_costs); the pool threshold itself stays org-wide
+        # because the credit allotment is pooled at the billing entity, not
+        # per-BU. The chart then visualises "this BU's contribution to the
+        # org pool" — useful for "is CTO eating most of the allotment?".
         cumulative_aic = []
         pool_threshold_usd = sum(
             (v.get("pool_total_org_usd") or 0.0)
             for v in billing.get("vendors", {}).values()
             if v.get("vendor") == "copilot"
         )
+        if practice_db_slug:
+            cum_query = f"""
+                SELECT event_date::DATE AS d,
+                       COALESCE(SUM(native_cost_usd), 0) AS daily_usd
+                FROM unified_user_costs
+                WHERE vendor = 'copilot' AND practice = ? AND {period_clause}
+                GROUP BY 1 ORDER BY 1
+            """
+            cum_params = [practice_db_slug, *period_params]
+        else:
+            cum_query = f"""
+                SELECT event_date::DATE AS d,
+                       COALESCE(SUM(native_cost_usd), 0) AS daily_usd
+                FROM events
+                WHERE vendor = 'copilot' AND {period_clause}
+                GROUP BY 1 ORDER BY 1
+            """
+            cum_params = period_params
         running = 0.0
-        for row in conn.execute(
-            f"""
-            SELECT event_date::DATE AS d,
-                   COALESCE(SUM(native_cost_usd), 0) AS daily_usd
-            FROM events
-            WHERE vendor = 'copilot' AND {period_clause}
-            GROUP BY 1 ORDER BY 1
-            """, period_params,
-        ).fetchall():
+        for row in conn.execute(cum_query, cum_params).fetchall():
             d, daily_usd = row
             running += float(daily_usd or 0)
             cumulative_aic.append({
@@ -503,19 +537,21 @@ def build_bootstrap_data(
 
         # 2. Spend Insights — concentration metrics + percentile segments. The
         # GitHub tool shows "top 10% drive 59% of cost" as a one-liner and a
-        # segments table (Power/Heavy/Typical/Light/Near-zero). Compute the
-        # same shape here so the UI can render directly.
+        # segments table (Power/Heavy/Typical/Light/Near-zero). When practice
+        # is scoped, narrow to that BU's users.
+        si_practice_clause = "AND practice = ?" if practice_db_slug else ""
+        si_params = [practice_db_slug, *period_params] if practice_db_slug else period_params
         user_aic_rows = conn.execute(
             f"""
             SELECT canonical_user_key,
                    display_name,
                    COALESCE(SUM(native_cost_usd), 0) AS aic_gross_usd
             FROM unified_user_costs
-            WHERE vendor = 'copilot' AND {period_clause}
+            WHERE vendor = 'copilot' {si_practice_clause} AND {period_clause}
             GROUP BY 1, 2
             HAVING aic_gross_usd > 0
             ORDER BY aic_gross_usd DESC
-            """, period_params,
+            """, si_params,
         ).fetchall()
         spend_insights: dict[str, Any] = {
             "concentration":   [],
@@ -596,20 +632,36 @@ def build_bootstrap_data(
 
         # 3. Per-organization breakdown — multi-org Copilot deployments need
         # to see each org's PRU + AIC numbers independently (the demo data
-        # has 3 orgs; each is billed separately by GitHub).
+        # has 3 orgs; each is billed separately by GitHub). When practice
+        # is scoped, narrow to events whose user belongs to that BU; an org
+        # with no users in the scope drops out of the list.
         organizations = []
-        for r in conn.execute(
-            f"""
-            SELECT COALESCE(NULLIF(org, ''), '(no org)') AS org_name,
-                   COUNT(DISTINCT actor_id)              AS users,
-                   COALESCE(SUM(quantity_requests), 0)   AS prus,
-                   COALESCE(SUM(native_cost_usd), 0)     AS aic_gross_usd
-            FROM events
-            WHERE vendor = 'copilot' AND {period_clause}
-            GROUP BY 1
-            ORDER BY 4 DESC
-            """, period_params,
-        ).fetchall():
+        if practice_db_slug:
+            org_query = f"""
+                SELECT COALESCE(NULLIF(e.org, ''), '(no org)') AS org_name,
+                       COUNT(DISTINCT e.actor_id)              AS users,
+                       COALESCE(SUM(e.quantity_requests), 0)   AS prus,
+                       COALESCE(SUM(e.native_cost_usd), 0)     AS aic_gross_usd
+                FROM events e
+                JOIN users u ON e.actor_id = u.actor_id AND e.vendor = u.vendor
+                WHERE e.vendor = 'copilot' AND u.practice = ? AND {period_clause.replace('event_date', 'e.event_date')}
+                GROUP BY 1
+                ORDER BY 4 DESC
+            """
+            org_params = [practice_db_slug, *period_params]
+        else:
+            org_query = f"""
+                SELECT COALESCE(NULLIF(org, ''), '(no org)') AS org_name,
+                       COUNT(DISTINCT actor_id)              AS users,
+                       COALESCE(SUM(quantity_requests), 0)   AS prus,
+                       COALESCE(SUM(native_cost_usd), 0)     AS aic_gross_usd
+                FROM events
+                WHERE vendor = 'copilot' AND {period_clause}
+                GROUP BY 1
+                ORDER BY 4 DESC
+            """
+            org_params = period_params
+        for r in conn.execute(org_query, org_params).fetchall():
             organizations.append({
                 "org":           r[0],
                 "users":         int(r[1] or 0),
@@ -668,11 +720,13 @@ def build_bootstrap_data(
             },
             "data_freshness":   freshness,
             # GitHub-tool parity fields (see screenshots in PR #24).
+            # `practice_scope` echoes the active filter (None = org-wide).
             "cumulative_aic":   cumulative_aic,
             "pool_threshold_usd": round(pool_threshold_usd, 2),
             "spend_insights":   spend_insights,
             "organizations":    organizations,
             "products":         products,
+            "practice_scope":   practice_db_slug,
             "optimisations":    [
                 {"code": o.code, "label": o.label, "short": o.short,
                  "default": o.default_savings, "applies": o.applies_to}
@@ -702,15 +756,17 @@ def _asset_version() -> str:
         return str(int(time.time()))
 
 
-def _render_page(filename: str, period: str | None = None) -> str:
+def _render_page(filename: str, period: str | None = None,
+                 practice: str | None = None) -> str:
     """Read a bundle HTML page, inject a bootstrap <script> block before data.js,
     and append a cache-busting `?v=<asset-mtime>` to every local script tag.
-    `period` (YYYY-MM) scopes every bootstrap aggregate to a single month."""
+    `period` (YYYY-MM) scopes every bootstrap aggregate to a single month.
+    `practice` (BU slug or id) narrows the GitHub-parity aggregates to one BU."""
     html_path = STATIC_DIR / filename
     if not html_path.exists():
         raise HTTPException(404, f"page {filename} not found")
     html = html_path.read_text(encoding="utf-8")
-    boot = build_bootstrap_data(period=period)
+    boot = build_bootstrap_data(period=period, practice=practice)
     version = _asset_version()
     # XSS defence: json.dumps does not escape `/`, so a DB-stored string
     # containing `</script>` would break out of this inline script tag.
@@ -855,13 +911,14 @@ def _ensure_schema_on_startup() -> None:
 
 
 @app.get("/", response_class=HTMLResponse)
-def root(period: str | None = None) -> str:
-    return _render_page("enterprise.html", period=period)
+def root(period: str | None = None, practice: str | None = None) -> str:
+    return _render_page("enterprise.html", period=period, practice=practice)
 
 
 @app.get("/{page_name}.html", response_class=HTMLResponse)
-def page(page_name: str, period: str | None = None) -> str:
-    return _render_page(f"{page_name}.html", period=period)
+def page(page_name: str, period: str | None = None,
+         practice: str | None = None) -> str:
+    return _render_page(f"{page_name}.html", period=period, practice=practice)
 
 
 # ── Ingest endpoints (real backend) ─────────────────────────────────────────
@@ -1052,9 +1109,10 @@ async def ingest_ccusage(
 
 
 @app.get("/api/bootstrap")
-def api_bootstrap(period: str | None = None) -> JSONResponse:
+def api_bootstrap(period: str | None = None,
+                  practice: str | None = None) -> JSONResponse:
     """JSON-only data feed (alternative to the in-HTML inline)."""
-    return JSONResponse(build_bootstrap_data(period=period))
+    return JSONResponse(build_bootstrap_data(period=period, practice=practice))
 
 
 @app.get("/api/periods")

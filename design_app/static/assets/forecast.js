@@ -84,7 +84,14 @@
      impact into the org math — the *delta* from baseline shows the bill impact
      of their behaviour change. */
   function billingForecast({ inferenceMonthly, months, billing, userShare = 1.0 }) {
-    const out = { current_total: 0, usage_total: 0, per_vendor: {} };
+    // licence_total + overage_total = usage_total (the UBB headline). Surfaced
+    // separately so the Forecaster can render the "$X seat fees + $Y overage"
+    // decomposition without re-doing the per-vendor math client-side.
+    const out = {
+      current_total: 0, usage_total: 0,
+      licence_total: 0, overage_total: 0,
+      per_vendor: {},
+    };
     if (!billing || !billing.vendors) return out;
 
     // Org-wide scaling factor: this scenario's inference vs the period the
@@ -118,6 +125,8 @@
       };
       out.current_total += current;
       out.usage_total   += usage;
+      out.licence_total += monthlyLicence * months;
+      out.overage_total += monthlyOverageCost * months;
     }
     return out;
   }
