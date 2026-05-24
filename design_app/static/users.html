@@ -68,6 +68,20 @@
 
     .diag-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
     @media (max-width: 1080px) { .diag-grid { grid-template-columns: 1fr; } }
+
+    /* Practice-scope chip row — mirrors the Forecaster + Business Units pattern. */
+    .prac-scope-tabs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+      padding: 6px; border-radius: var(--r-pill); background: var(--s-overlay);
+      border: 1px solid var(--b-light); max-width: max-content; }
+    .prac-scope-tabs button { display: inline-flex; align-items: center; gap: 8px;
+      background: transparent; border: 0; padding: 6px 14px; border-radius: var(--r-pill);
+      color: var(--t-muted); font-weight: 600; font-size: 0.85rem; cursor: pointer;
+      transition: background .15s, color .15s, box-shadow .15s; }
+    .prac-scope-tabs button:hover { color: var(--t-primary); }
+    .prac-scope-tabs button .swatch { width: 10px; height: 10px; border-radius: 3px; }
+    .prac-scope-tabs button.active { background: var(--s-card-solid); color: var(--t-primary);
+      box-shadow: 0 1px 3px rgba(0,0,0,0.06); }
+    .prac-scope-tabs button .scope-amt { color: var(--t-muted); font-weight: 500; font-size: 0.8rem; }
   </style>
 </head>
 <body data-screen-label="02 User Detail">
@@ -84,6 +98,17 @@
           The recommendations carry through to the Forecaster as pre-checked R-codes.
         </p>
       </div>
+    </section>
+
+    <!-- Practice scope chips + period selector. Without these, the user
+         picker silently scopes to whatever sticky practice + period was last
+         set elsewhere, with no on-page indication. -->
+    <section class="mb-6 flex items-center gap-3" style="flex-wrap: wrap; justify-content: space-between;">
+      <div class="prac-scope-tabs" id="prac-scope-tabs"></div>
+      <label class="scope-select" title="Billing period (drives the user list aggregation)" style="background: var(--harmony-sheer); border-color: var(--harmony);">
+        <span class="dot" style="background: var(--harmony);"></span>
+        <select id="hero-period-scope"></select>
+      </label>
     </section>
 
     <!-- Searchable user picker. position:relative + high z-index on the
@@ -302,10 +327,36 @@
       const orgInf = A.BILLING.inference_total_usd || A.totals.native_usd || 1;
       const shareOfBill = (u.spend_total / orgInf) * (A.BILLING.current_total_usd || 0);
       const shareLabel  = `≈ ${A.fmtUsd(shareOfBill, 0)} attributable share of org bill`;
+      // Third metric card is vendor-aware: Copilot-only users get an "Above
+      // allotment" view (their Copilot spend vs the per-seat pooled allotment),
+      // since the cache_hit fields aren't populated for Copilot rows.
+      const hasClaude = u.vendors.includes("claude-code");
+      let thirdCard;
+      if (hasClaude) {
+        thirdCard = metric("Cache hit", (cacheHit*100).toFixed(0) + "%",
+          cacheHit > 0.6 ? "excellent" : cacheHit > 0.4 ? "healthy" : "low",
+          "zap", cacheHit > 0.6 ? "ok" : cacheHit > 0.4 ? "warn" : "alert");
+      } else {
+        const cpv = (A.BILLING.vendors && A.BILLING.vendors.copilot) || {};
+        const months = cpv.months || A.BILLING.months || 1;
+        const seats  = cpv.licence_count || 1;
+        const allotPerSeatMonth = (cpv.pool_total_org_usd || 0) / seats / months;
+        const userMonthlyCp     = (u.spend_copilot || 0) / months;
+        const overMonthly       = userMonthlyCp - allotPerSeatMonth;
+        const sub = `vs ${A.fmtUsd(allotPerSeatMonth, 0)}/mo per-seat allotment ($70 promo · $39 from Sep 2026)`;
+        if (overMonthly > 0) {
+          thirdCard = metric("Above allotment",
+            "+" + A.fmtUsd(overMonthly, 0) + "/mo", sub, "zap",
+            overMonthly > allotPerSeatMonth ? "alert" : "warn");
+        } else {
+          thirdCard = metric("Above allotment",
+            A.fmtUsd(overMonthly, 0) + "/mo", sub, "zap", "ok");
+        }
+      }
       document.getElementById("metrics").innerHTML = `
         ${metric("Inference cost", A.fmtUsd(u.spend_total), shareLabel, "dollar", "brand")}
         ${metric("Vendors", String(u.vendors.length), u.vendors.map(v => A.VENDORS[v].short).join(" + "), "layers")}
-        ${metric("Cache hit", (cacheHit*100).toFixed(0) + "%", cacheHit > 0.6 ? "excellent" : cacheHit > 0.4 ? "healthy" : "low", "zap", cacheHit > 0.6 ? "ok" : cacheHit > 0.4 ? "warn" : "alert")}
+        ${thirdCard}
         ${metric("Opus share", (opus*100).toFixed(0) + "%", opus > 0.45 ? "Opus-heavy" : opus > 0.25 ? "moderate" : "lean", "brain", opus > 0.45 ? "alert" : opus > 0.25 ? "warn" : "ok")}
       `;
 
@@ -436,17 +487,66 @@
       if (!activeUser) activeUser = us[0];
       input.value = activeUser ? activeUser.display_name : "";
       renderPickerResults("");
+      renderScopeChips();
+      wirePeriodDropdown();
       render();
     })();
 
+    // Period dropdown — drives server-side aggregation, so changing it reloads
+    // the page via AEUFShell.setPeriod(). Mirrors the Cost Analysis hero.
+    function wirePeriodDropdown() {
+      const pSel = document.getElementById("hero-period-scope");
+      const meta = (window.AEUF_BOOT && window.AEUF_BOOT.period) || { options: [], current: "all" };
+      const monthFmt = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" });
+      pSel.innerHTML = [`<option value="all">All periods</option>`].concat(
+        (meta.options || []).map(p => {
+          const [y, m] = (p.period || "").split("-");
+          const label = y && m ? monthFmt.format(new Date(Number(y), Number(m) - 1, 1)) : p.period;
+          return `<option value="${p.period}">${label}</option>`;
+        })
+      ).join("");
+      pSel.value = AEUFShell.getPeriodFromUrl();
+      pSel.addEventListener("change", () => AEUFShell.setPeriod(pSel.value));
+    }
+
+    // Practice-scope chip row (mirror of Forecaster + Business Units). Without
+    // it the user picker was silently narrowing to whichever scope was last
+    // sticky from another page, with no on-page indication.
+    function renderScopeChips() {
+      const host = document.getElementById("prac-scope-tabs");
+      const active = AEUFShell.getPractice();
+      const totalUsers = A.USERS.length;
+      const chips = [
+        `<button data-id="all" class="${active === 'all' ? 'active' : ''}">
+          <span class="swatch" style="background: var(--grad-brand-135);"></span>All practices
+          <span class="scope-amt">${A.fmtInt(totalUsers)}</span>
+        </button>`
+      ];
+      for (const p of A.PRACTICES) {
+        const cnt = A.USERS.filter(u => u.practice_id === p.id).length;
+        chips.push(`<button data-id="${p.id}" class="${active === p.id ? 'active' : ''}">
+          <span class="swatch" style="background:${p.color}"></span>${p.short || p.name}
+          <span class="scope-amt">${A.fmtInt(cnt)}</span>
+        </button>`);
+      }
+      host.innerHTML = chips.join("");
+      host.querySelectorAll("button").forEach(b => {
+        b.addEventListener("click", () => {
+          if (AEUFShell.getPractice() === b.dataset.id) return;
+          AEUFShell.setPractice(b.dataset.id);
+        });
+      });
+    }
+
     window.addEventListener("aeuf:practice", () => {
       const us = scopedUsers();
-      if (!us.find(x => x.user_key === activeUser.user_key)) {
-        activeUser = us[0];
+      if (!us.find(x => x.user_key === (activeUser && activeUser.user_key))) {
+        activeUser = us[0] || null;
         input.value = activeUser ? activeUser.display_name : "";
       }
+      renderScopeChips();
       renderPickerResults("");
-      render();
+      if (activeUser) render();
     });
     window.addEventListener("aeuf:theme", render);
     window.addEventListener("aeuf:tweaks", render);

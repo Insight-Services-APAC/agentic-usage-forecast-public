@@ -45,11 +45,16 @@ def _token_class_share(t: dict, rates: dict[str, float]) -> dict[str, float] | N
 
 
 def _model_share(by_model: pd.DataFrame) -> dict[str, float]:
-    """Per family ('opus'/'sonnet'/'haiku'/'other') share of CC spend."""
-    cc = by_model[by_model["vendor"] == "claude-code"].copy() if "vendor" in by_model.columns else by_model.copy()
-    if cc.empty:
+    """Per family ('opus'/'sonnet'/'haiku'/'other') share of TOTAL spend.
+
+    Spans all vendors — GitHub Copilot routes to Claude Opus/Sonnet, so a
+    Copilot-only user can still be Opus-heavy and we want the recommendation
+    engine to surface that.
+    """
+    df = by_model.copy()
+    if df.empty:
         return {}
-    total = cc["native_usd"].sum()
+    total = df["native_usd"].sum()
     if total <= 0:
         return {}
 
@@ -63,8 +68,8 @@ def _model_share(by_model: pd.DataFrame) -> dict[str, float]:
             return "haiku"
         return "other"
 
-    cc["family"] = cc["model"].map(family)
-    return cc.groupby("family")["native_usd"].sum().div(total).to_dict()
+    df["family"] = df["model"].map(family)
+    return df.groupby("family")["native_usd"].sum().div(total).to_dict()
 
 
 def _daily_cv(daily_df: pd.DataFrame) -> float | None:

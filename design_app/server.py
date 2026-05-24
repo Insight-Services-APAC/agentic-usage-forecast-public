@@ -96,6 +96,21 @@ PRACTICE_PILL = {
     "sales":                      "pr_sales",
 }
 
+# Explicit short labels per the internal practice nomenclature. The
+# auto-truncated `slug[:4]` previously produced collisions (AIBU appeared
+# twice — for AI & Business Transformation AND AI Business Solutions) and
+# names nobody recognises (MODE for Modern Platforms & Ops).
+PRACTICE_SHORT = {
+    "engineering": "ABT",
+    "data-and-ai":           "Data & AI",
+    "product":      "BizApps",
+    "cto":                        "CTO",
+    "platform":   "MPO",
+    "operations":                 "OPS",
+    "pmo":                        "PMO",
+    "sales":                      "SALES",
+}
+
 
 def _get_conn() -> duckdb.DuckDBPyConnection:
     """Read-only DuckDB connection for serving."""
@@ -147,7 +162,7 @@ def build_bootstrap_data(
                 "id":         PRACTICE_PILL.get(slug, slug),
                 "slug":       slug,
                 "name":       display,
-                "short":      slug.upper().replace("-", "")[:4],
+                "short":      PRACTICE_SHORT.get(slug, slug.upper().replace("-", "")[:4]),
                 "color":      colour,
                 "pillClass":  f"pill-{PRACTICE_PILL.get(slug, slug)}",
             })
@@ -380,17 +395,24 @@ def build_bootstrap_data(
             (uk, dn, pr_slug, vendors_s, plan_cc, st_total, st_cp, st_cc, evs,
              inp, outp, cr, cc) = r
             vendor_list = [v for v in (vendors_s or "").split(",") if v]
-            # opus_share: per-user fraction of CC spend on opus models
+            # opus_share: per-user fraction of TOTAL inference spend on Opus
+            # models. Spans all vendors — GitHub Copilot now routes to Claude
+            # Opus/Sonnet, so a Copilot-only user can still be Opus-heavy and
+            # we want the dashboard + recommendations to surface that.
+            # MUST share the outer query's period filter, otherwise the
+            # numerator sums all-time Opus against a period-scoped denominator
+            # and ratios can exceed 100% for long-tenured users.
             opus_share = 0.0
-            if st_cc and st_cc > 0:
+            if st_total and st_total > 0:
                 op_row = conn.execute(
-                    """
-                    SELECT COALESCE(SUM(e.native_cost_usd),0)
-                    FROM unified_user_costs e
-                    WHERE e.canonical_user_key = ? AND e.vendor='claude-code' AND lower(e.model) LIKE '%opus%'
-                    """, [uk]
+                    f"""
+                    SELECT COALESCE(SUM(native_cost_usd),0)
+                    FROM unified_user_costs
+                    WHERE canonical_user_key = ? AND lower(model) LIKE '%opus%'
+                      AND {period_clause}
+                    """, [uk, *period_params],
                 ).fetchone()
-                opus_share = float(op_row[0] or 0) / float(st_cc)
+                opus_share = float(op_row[0] or 0) / float(st_total)
             users.append({
                 "user_key":      uk,
                 "display_name":  dn,

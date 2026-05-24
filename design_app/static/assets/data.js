@@ -185,21 +185,23 @@
           verdict: "Cache_creation / cache_read = " + cacheRWRatio.toFixed(3),
           advice: cacheRWRatio >= 0.2 ? "Tighten session cadence to keep cache warm." : "Sessions are amortising writes nicely." });
       }
+      // opus_share is now cross-vendor (Copilot routes to Claude Opus too),
+      // so the trigger is against total spend, not just CC spend.
       const opusShare = u.opus_share || 0;
-      if (opusShare > 0.70 && u.spend_cc > 500) {
+      if (opusShare > 0.70 && u.spend_total > 500) {
         out.push({ level: "alert", code: "R1", name: "Model mix",
           metric: fmtPct(opusShare, 0), headline: "Heavy Opus skew",
-          verdict: `Opus ${fmtPct(opusShare,0)} of CC spend with negligible Sonnet/Haiku.`,
+          verdict: `Opus is ${fmtPct(opusShare,0)} of total spend with negligible Sonnet/Haiku.`,
           advice: "Route 40–60% of routine work to Sonnet — biggest single lever." });
       } else if (opusShare > 0.5) {
         out.push({ level: "warn", code: "R1", name: "Model mix",
           metric: fmtPct(opusShare, 0), headline: "Opus-leaning",
-          verdict: `Opus is ${fmtPct(opusShare, 0)} of CC spend.`,
+          verdict: `Opus is ${fmtPct(opusShare, 0)} of total spend.`,
           advice: "Default to Sonnet for non-architectural work." });
       } else {
         out.push({ level: "ok", code: "R1", name: "Model mix",
           metric: fmtPct(opusShare, 0), headline: "Balanced",
-          verdict: `Opus is ${fmtPct(opusShare, 0)} of CC spend.`,
+          verdict: `Opus is ${fmtPct(opusShare, 0)} of total spend.`,
           advice: "Mix looks healthy." });
       }
       if (u.variance_cv > 1.0) {
