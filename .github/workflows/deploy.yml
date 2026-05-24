@@ -29,7 +29,9 @@ permissions:
   contents: read
 
 env:
-  AZURE_RESOURCE_GROUP: aeuf-prod
+  # Currently only the dev env exists. When a separate prod env lands, either
+  # parameterise via workflow_dispatch input or matrix the deploy job.
+  AZURE_RESOURCE_GROUP: arg-aeuf-github-dev
   CONTAINER_APP_NAME:   aeuf-app
   IMAGE_NAME:           aeuf
 
