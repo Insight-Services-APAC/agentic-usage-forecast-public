@@ -890,6 +890,23 @@ class DiscountPatch(BaseModel):
 
 @app.get("/api/admin/users", dependencies=[Depends(require_admin)])
 def admin_list_users(q: str = "", practice: str = "", limit: int = 1000) -> JSONResponse:
+    """Canonical-user list — one row per actual person, NOT per user_key.
+
+    Why: the Copilot CSV's actor_id is `copilot:<org>:<username>`, so the
+    same human reporting under multiple orgs (or one with a blank org →
+    `_` placeholder) produces multiple user_key rows pointing at the same
+    person. The dashboard's unified_user_costs view already collapses them
+    by email; this endpoint mirrors that grouping so the Admin → Users tab
+    and the dashboard cards always show the same person count and spend.
+
+    Grouping key: COALESCE(LOWER(email), user_key) — same canonical_user_key
+    expression used by unified_user_costs. Users without an email collapse
+    on their own user_key (no false-positive merges).
+
+    Each canonical row carries an `underlying_keys` array listing every
+    user_key that rolled up into it, so admin save/delete actions can
+    propagate cleanly and the UI can show "appears under N rows" detail.
+    """
     conn = _get_conn()
     try:
         where = []
@@ -903,30 +920,41 @@ def admin_list_users(q: str = "", practice: str = "", limit: int = 1000) -> JSON
         clause = ("WHERE " + " AND ".join(where)) if where else ""
         rows = conn.execute(
             f"""
-            SELECT u.user_key, MAX(u.display_name) AS display_name,
-                   STRING_AGG(DISTINCT u.vendor, ',') AS vendors,
-                   STRING_AGG(DISTINCT u.plan_type || ' (' || u.vendor || ')', ', ') AS plans_full,
-                   MAX(u.practice) AS practice,
-                   MAX(u.email) AS email,
-                   COALESCE(SUM(e.native_cost_usd), 0) AS spend_total,
-                   COUNT(e.source_row_hash) AS events,
-                   MIN(e.event_date) AS first_seen, MAX(e.event_date) AS last_seen
+            SELECT
+                -- canonical key: lowercased email if set, else user_key
+                COALESCE(LOWER(u.email), u.user_key)             AS canonical_key,
+                MAX(u.display_name)                              AS display_name,
+                STRING_AGG(DISTINCT u.user_key, ',')             AS underlying_keys,
+                STRING_AGG(DISTINCT u.vendor, ',')               AS vendors,
+                STRING_AGG(DISTINCT u.plan_type || ' (' || u.vendor || ')', ', ') AS plans_full,
+                MAX(u.practice)                                  AS practice,
+                MAX(u.email)                                     AS email,
+                COALESCE(SUM(e.native_cost_usd), 0)              AS spend_total,
+                COUNT(e.source_row_hash)                         AS events,
+                MIN(e.event_date)                                AS first_seen,
+                MAX(e.event_date)                                AS last_seen
             FROM users u
             LEFT JOIN events e ON e.actor_id = u.actor_id AND e.vendor = u.vendor
             {clause}
-            GROUP BY u.user_key
+            GROUP BY canonical_key
             ORDER BY spend_total DESC
             LIMIT {int(limit)}
             """,
             params,
         ).fetchall()
         out = [{
-            "user_key": r[0], "display_name": r[1],
-            "vendors": (r[2] or "").split(",") if r[2] else [],
-            "plans": r[3], "practice": r[4], "email": r[5],
-            "spend_total": float(r[6] or 0), "events": int(r[7] or 0),
-            "first_seen": str(r[8]) if r[8] else None,
-            "last_seen": str(r[9]) if r[9] else None,
+            "canonical_key":   r[0],
+            "display_name":    r[1],
+            "underlying_keys": (r[2] or "").split(",") if r[2] else [],
+            "user_key":        (r[2] or "").split(",")[0] if r[2] else r[0],  # one key for legacy refs
+            "vendors":         (r[3] or "").split(",") if r[3] else [],
+            "plans":           r[4],
+            "practice":        r[5],
+            "email":           r[6],
+            "spend_total":     float(r[7] or 0),
+            "events":          int(r[8] or 0),
+            "first_seen":      str(r[9]) if r[9] else None,
+            "last_seen":       str(r[10]) if r[10] else None,
         } for r in rows]
         return JSONResponse({"users": out})
     finally:
@@ -977,6 +1005,93 @@ def admin_delete_user(user_key: str, drop_events: bool = True) -> JSONResponse:
             )
         conn.execute("DELETE FROM users WHERE user_key = ?", [user_key])
         return JSONResponse({"deleted": user_key, "events_dropped": bool(drop_events)})
+    finally:
+        conn.close()
+
+
+# ── Canonical-user endpoints (PATCH + DELETE propagate to every underlying
+#    user_key sharing the same email). Used by the grouped Admin → Users UI.
+@app.patch("/api/admin/users/by-email/{email}", dependencies=[Depends(require_admin)])
+def admin_patch_user_by_email(email: str, patch: UserPatch) -> JSONResponse:
+    """Apply the patch to every users row whose email matches (case-insensitive).
+    For grouped UI rows: when the admin edits the canonical Noah row, the
+    patch propagates to all N underlying user_keys (one per Copilot org).
+    """
+    norm_email = (email or "").strip().lower()
+    if not norm_email:
+        raise HTTPException(400, "email path param is required")
+    conn = _get_rw_conn()
+    try:
+        updates, params = [], []
+        if patch.display_name is not None:
+            updates.append("display_name = ?")
+            params.append(patch.display_name)
+        if patch.plan_type is not None:
+            updates.append("plan_type = ?")
+            params.append(patch.plan_type)
+        if patch.practice is not None:
+            updates.append("practice = ?")
+            params.append(patch.practice)
+        if patch.email is not None:
+            normalised = patch.email.strip().lower() or None
+            updates.append("email = ?")
+            params.append(normalised)
+        if not updates:
+            return JSONResponse({"updated_rows": 0})
+        params.append(norm_email)
+        # Count affected rows BEFORE the update so we can return a meaningful number.
+        n_before = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE LOWER(email) = ?", [norm_email],
+        ).fetchone()[0]
+        if n_before == 0:
+            raise HTTPException(404, f"no users with email {norm_email!r}")
+        conn.execute(
+            f"UPDATE users SET {', '.join(updates)} WHERE LOWER(email) = ?",
+            params,
+        )
+        return JSONResponse({"updated_rows": int(n_before)})
+    finally:
+        conn.close()
+
+
+@app.delete("/api/admin/users/by-email/{email}", dependencies=[Depends(require_admin)])
+def admin_delete_user_by_email(email: str, drop_events: bool = True) -> JSONResponse:
+    """Delete every user row + its events for the given email. Propagates
+    across all underlying user_keys, mirroring the grouped UI's intent that
+    'delete Noah' wipes all his rows, not just one of N."""
+    norm_email = (email or "").strip().lower()
+    if not norm_email:
+        raise HTTPException(400, "email path param is required")
+    conn = _get_rw_conn()
+    try:
+        # Snapshot affected rows for the response + events drop
+        user_rows = conn.execute(
+            "SELECT user_key, actor_id FROM users WHERE LOWER(email) = ?",
+            [norm_email],
+        ).fetchall()
+        if not user_rows:
+            raise HTTPException(404, f"no users with email {norm_email!r}")
+        events_dropped = 0
+        if drop_events:
+            actor_ids = [r[1] for r in user_rows]
+            placeholders = ",".join(["?"] * len(actor_ids))
+            n = conn.execute(
+                f"SELECT COUNT(*) FROM events WHERE actor_id IN ({placeholders})",
+                actor_ids,
+            ).fetchone()[0]
+            conn.execute(
+                f"DELETE FROM events WHERE actor_id IN ({placeholders})",
+                actor_ids,
+            )
+            events_dropped = int(n)
+        conn.execute(
+            "DELETE FROM users WHERE LOWER(email) = ?", [norm_email],
+        )
+        return JSONResponse({
+            "deleted_users":   len(user_rows),
+            "deleted_keys":    [r[0] for r in user_rows],
+            "events_dropped":  events_dropped,
+        })
     finally:
         conn.close()
 

@@ -703,3 +703,172 @@ def test_admin_list_users_returns_email_field(app_with_isolated_db):
     row = next(u for u in r.json()["users"] if u["user_key"] == "alice")
     assert "email" in row
     assert row["email"] == "alice@x.com"
+
+
+# ── PR #19: canonical user grouping by email + propagating PATCH/DELETE ─────
+def _seed_user_with_email(app, user_key, display_name, vendor, email, actor_id=None):
+    from design_app import server as server_mod
+    conn = server_mod._get_rw_conn()
+    try:
+        conn.execute(
+            "INSERT INTO users (user_key, display_name, vendor, actor_id, plan_type, practice, email) "
+            "VALUES (?, ?, ?, ?, 'enterprise', NULL, ?)",
+            [user_key, display_name, vendor, actor_id or f"{vendor}:_:{user_key}", email],
+        )
+    finally:
+        conn.close()
+
+
+def _seed_event(app, actor_id, vendor, cost=1.0, source_row_hash=None):
+    import hashlib
+
+    from design_app import server as server_mod
+    if source_row_hash is None:
+        source_row_hash = hashlib.blake2s(
+            f"{actor_id}|{cost}".encode(), digest_size=16
+        ).hexdigest()
+    conn = server_mod._get_rw_conn()
+    try:
+        conn.execute(
+            "INSERT INTO events (event_date, vendor, product, agent_kind, model, sku, "
+            "actor_id, source, native_cost_usd, source_row_hash) "
+            "VALUES ('2026-01-01', ?, 'p', 'k', 'm', 's', ?, 'test', ?, ?)",
+            [vendor, actor_id, cost, source_row_hash],
+        )
+    finally:
+        conn.close()
+
+
+def test_admin_list_users_groups_by_email(app_with_isolated_db):
+    """Two user_keys sharing an email collapse to ONE canonical row."""
+    # Noah under blank org AND under acme-apac → 2 user_keys, same email
+    _seed_user_with_email(app_with_isolated_db, "copilot:_:noah",
+                          "Noah Patel", "copilot",
+                          "noah@example.com", "copilot:_:noah")
+    _seed_user_with_email(app_with_isolated_db, "copilot:acme-apac:noah",
+                          "Noah Patel", "copilot",
+                          "noah@example.com", "copilot:acme-apac:noah")
+    _seed_event(app_with_isolated_db, "copilot:_:noah", "copilot", cost=45.0)
+    _seed_event(app_with_isolated_db, "copilot:acme-apac:noah", "copilot", cost=40.0)
+
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.get("/api/admin/users", headers=admin)
+    noah_rows = [u for u in r.json()["users"] if u.get("email") == "noah@example.com"]
+    assert len(noah_rows) == 1, "two user_keys with same email must collapse to one canonical row"
+    row = noah_rows[0]
+    # Spend is the SUM across both underlying rows
+    assert row["spend_total"] == 85.0
+    assert row["events"] == 2
+    # underlying_keys lists both user_keys
+    assert sorted(row["underlying_keys"]) == [
+        "copilot:_:noah",
+        "copilot:acme-apac:noah",
+    ]
+
+
+def test_admin_list_users_no_email_keeps_separate_rows(app_with_isolated_db):
+    """Users without an email fall back to user_key grouping — no false-positive merge."""
+    _seed_user_with_email(app_with_isolated_db, "ghost-a", "Ghost A", "copilot", None)
+    _seed_user_with_email(app_with_isolated_db, "ghost-b", "Ghost B", "copilot", None)
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.get("/api/admin/users", headers=admin)
+    ghosts = [u for u in r.json()["users"] if (u.get("display_name") or "").startswith("Ghost")]
+    assert len(ghosts) == 2, "two emailless users must NOT collapse to one row"
+
+
+def test_patch_by_email_propagates_to_all_underlying_rows(app_with_isolated_db):
+    """A canonical PATCH updates every user row sharing the email."""
+    _seed_user_with_email(app_with_isolated_db, "copilot:_:noah",
+                          "Noah (old name)", "copilot",
+                          "noah@example.com", "copilot:_:noah")
+    _seed_user_with_email(app_with_isolated_db, "copilot:acme-apac:noah",
+                          "Noah (old name)", "copilot",
+                          "noah@example.com", "copilot:acme-apac:noah")
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.patch(
+        "/api/admin/users/by-email/noah@example.com",
+        headers=admin,
+        json={"display_name": "Noah Patel", "practice": "ops"},
+    )
+    assert r.status_code == 200
+    assert r.json()["updated_rows"] == 2
+
+    from design_app import server as server_mod
+    conn = server_mod._get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT display_name, practice FROM users WHERE LOWER(email) = ?"
+            " ORDER BY user_key",
+            ["noah@example.com"],
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [
+        ("Noah Patel", "ops"),
+        ("Noah Patel", "ops"),
+    ]
+
+
+def test_patch_by_email_404_when_no_match(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.patch(
+        "/api/admin/users/by-email/nobody@x.com", headers=admin,
+        json={"display_name": "Ghost"},
+    )
+    assert r.status_code == 404
+
+
+def test_delete_by_email_drops_all_users_and_their_events(app_with_isolated_db):
+    """Delete-by-email wipes EVERY underlying row + all their events."""
+    _seed_user_with_email(app_with_isolated_db, "copilot:_:noah",
+                          "Noah", "copilot",
+                          "noah@example.com", "copilot:_:noah")
+    _seed_user_with_email(app_with_isolated_db, "copilot:acme-apac:noah",
+                          "Noah", "copilot",
+                          "noah@example.com", "copilot:acme-apac:noah")
+    _seed_event(app_with_isolated_db, "copilot:_:noah", "copilot",
+                cost=10.0, source_row_hash="evt-a")
+    _seed_event(app_with_isolated_db, "copilot:acme-apac:noah", "copilot",
+                cost=20.0, source_row_hash="evt-b")
+    _seed_event(app_with_isolated_db, "copilot:acme-apac:noah", "copilot",
+                cost=30.0, source_row_hash="evt-c")
+
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.delete("/api/admin/users/by-email/noah@example.com", headers=admin)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["deleted_users"] == 2
+    assert sorted(body["deleted_keys"]) == [
+        "copilot:_:noah",
+        "copilot:acme-apac:noah",
+    ]
+    assert body["events_dropped"] == 3
+
+    from design_app import server as server_mod
+    conn = server_mod._get_conn()
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM users WHERE LOWER(email) = 'noah@example.com'"
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM events WHERE actor_id LIKE 'copilot:%:noah'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_canonical_endpoints_require_admin(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    viewer = _principal_header("viewer@x.com", [ROLE_VIEWER])
+    assert client.patch(
+        "/api/admin/users/by-email/x@x.com", headers=viewer,
+        json={"display_name": "X"},
+    ).status_code == 403
+    assert client.delete(
+        "/api/admin/users/by-email/x@x.com", headers=viewer,
+    ).status_code == 403

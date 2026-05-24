@@ -528,14 +528,36 @@
       const data = await fetch(url).then(r => r.json());
       _userCache = data.users;
       const tbody = document.querySelector('#users-table tbody');
-      tbody.innerHTML = data.users.map(u => `
-        <tr data-key="${esc(u.user_key)}">
+      tbody.innerHTML = data.users.map(u => {
+        // u is a CANONICAL row. underlying_keys lists every raw user_key
+        // that rolled up into it (e.g., copilot:_:alovelace AND
+        // copilot:acme-apac:alovelace for the same Noah).
+        const nUnderlying = (u.underlying_keys || []).length;
+        const isGrouped = nUnderlying > 1;
+        const groupedBadge = isGrouped
+          ? `<span class="pill" style="background:var(--harmony-sheer);color:var(--harmony);font-size:0.66rem;margin-left:6px;" title="Rolled up from ${nUnderlying} underlying user_keys with the same email">× ${nUnderlying} rows</span>`
+          : '';
+        const underlyingDetail = isGrouped
+          ? `<details style="margin-top:6px;">
+              <summary style="cursor:pointer;font-size:0.7rem;color:var(--t-muted);">underlying user_keys</summary>
+              <ul style="margin:4px 0 0 0;padding-left:18px;font-size:0.7rem;font-family:'Cascadia Code',monospace;">
+                ${u.underlying_keys.map(k => `<li>${esc(k)}</li>`).join('')}
+              </ul>
+             </details>`
+          : '';
+        // data-canonical: the email (if present) for the propagating PATCH;
+        // data-key: first underlying user_key as fallback (no email case).
+        return `
+        <tr data-canonical="${esc(u.email || '')}" data-key="${esc(u.user_key)}">
           <td>
             <input class="input" data-field="display_name"
               style="font-size:0.86rem;padding:4px 8px;min-width:180px;"
               value="${esc(u.display_name || '')}" placeholder="${esc(u.user_key)}">
           </td>
-          <td><code style="font-size:0.78rem;color:var(--t-muted);">${esc(u.user_key)}</code></td>
+          <td>
+            <code style="font-size:0.78rem;color:var(--t-muted);">${esc(u.user_key)}</code>${groupedBadge}
+            ${underlyingDetail}
+          </td>
           <td>
             <select class="input" data-field="practice" style="font-size:0.78rem;padding:4px 8px;">
               <option value="">— unset —</option>
@@ -555,8 +577,8 @@
             <button class="action-btn" data-act="save">Save</button>
             <button class="action-btn danger" data-act="delete">Delete</button>
           </td>
-        </tr>
-      `).join("");
+        </tr>`;
+      }).join("");
       document.getElementById('users-count').textContent = data.users.length.toLocaleString() + ' users';
     }
 
@@ -567,32 +589,41 @@
       const btn = e.target.closest('button.action-btn');
       if (!btn) return;
       const tr = btn.closest('tr');
-      const userKey = tr.dataset.key;
+      const canonical = tr.dataset.canonical;  // email (or empty if user has none)
+      const userKey   = tr.dataset.key;
+      // If the row HAS a canonical email, hit the by-email endpoint so the
+      // patch/delete propagates to all underlying user_keys. Otherwise fall
+      // back to the per-user_key endpoint (no email, no group to propagate to).
+      const url = canonical
+        ? `/api/admin/users/by-email/${encodeURIComponent(canonical)}`
+        : `/api/admin/users/${encodeURIComponent(userKey)}`;
       if (btn.dataset.act === 'save') {
-        // Send ALL editable fields. Backend takes nulls as no-change and
-        // empty-string-on-email as "clear the column". For practice, empty
-        // string ("— unset —") is also "clear" — backend treats blank as
-        // null on UPDATE.
         const body = {
           display_name: tr.querySelector('[data-field="display_name"]').value.trim(),
           practice:     tr.querySelector('[data-field="practice"]').value || null,
           email:        tr.querySelector('[data-field="email"]').value.trim(),
         };
-        const r = await fetch(`/api/admin/users/${encodeURIComponent(userKey)}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+        const r = await fetch(url, {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         });
         if (r.ok) {
-          toast('Saved');
-          loadUsers();  // re-render to show normalised email
+          const j = await r.json().catch(() => ({}));
+          const n = j.updated_rows || 1;
+          toast(`Saved (${n} row${n !== 1 ? 's' : ''})`);
+          loadUsers();
         } else {
           toast('Save failed', 'error');
         }
       } else if (btn.dataset.act === 'delete') {
-        if (!confirm(`Delete user ${userKey} and all their events?`)) return;
-        const r = await fetch(`/api/admin/users/${encodeURIComponent(userKey)}`, { method: 'DELETE' });
-        if (r.ok) { toast('Deleted'); loadUsers(); }
+        const label = canonical || userKey;
+        if (!confirm(`Delete user ${label} and all their events?`)) return;
+        const r = await fetch(url, { method: 'DELETE' });
+        if (r.ok) {
+          const j = await r.json().catch(() => ({}));
+          toast(`Deleted (${j.deleted_users || 1} row${(j.deleted_users || 1) !== 1 ? 's' : ''}, ${j.events_dropped || 0} events)`);
+          loadUsers();
+        }
         else toast('Delete failed', 'error');
       }
     });
