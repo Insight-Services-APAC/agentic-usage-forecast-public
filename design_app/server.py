@@ -466,6 +466,180 @@ def build_bootstrap_data(
             last_complete_period = p["period"]
             break
 
+        # ───────────────────────────────────────────────────────────────────
+        # GitHub-tool parity aggregates. Match the views in GitHub's premium-
+        # request billing preview so admins can see the same numbers without
+        # bouncing tabs. See research note + the screenshots in the PR body.
+        # ───────────────────────────────────────────────────────────────────
+
+        # 1. Cumulative AIC chart data — per-day cumulative AICs (Copilot only;
+        # this is the Copilot pool view that GitHub shows). Each day carries
+        # the running total in $; the UI then splits the line at the org-pool
+        # threshold (green within, red above).
+        cumulative_aic = []
+        pool_threshold_usd = sum(
+            (v.get("pool_total_org_usd") or 0.0)
+            for v in billing.get("vendors", {}).values()
+            if v.get("vendor") == "copilot"
+        )
+        running = 0.0
+        for row in conn.execute(
+            f"""
+            SELECT event_date::DATE AS d,
+                   COALESCE(SUM(native_cost_usd), 0) AS daily_usd
+            FROM events
+            WHERE vendor = 'copilot' AND {period_clause}
+            GROUP BY 1 ORDER BY 1
+            """, period_params,
+        ).fetchall():
+            d, daily_usd = row
+            running += float(daily_usd or 0)
+            cumulative_aic.append({
+                "date":           d.isoformat() if hasattr(d, "isoformat") else str(d),
+                "daily_usd":      float(daily_usd or 0),
+                "cumulative_usd": round(running, 2),
+                "within_pool":    running <= pool_threshold_usd,
+            })
+
+        # 2. Spend Insights — concentration metrics + percentile segments. The
+        # GitHub tool shows "top 10% drive 59% of cost" as a one-liner and a
+        # segments table (Power/Heavy/Typical/Light/Near-zero). Compute the
+        # same shape here so the UI can render directly.
+        user_aic_rows = conn.execute(
+            f"""
+            SELECT canonical_user_key,
+                   display_name,
+                   COALESCE(SUM(native_cost_usd), 0) AS aic_gross_usd
+            FROM unified_user_costs
+            WHERE vendor = 'copilot' AND {period_clause}
+            GROUP BY 1, 2
+            HAVING aic_gross_usd > 0
+            ORDER BY aic_gross_usd DESC
+            """, period_params,
+        ).fetchall()
+        spend_insights: dict[str, Any] = {
+            "concentration":   [],
+            "top_drivers":     [],
+            "segments":        [],
+            "total_aic_gross": 0.0,
+            "active_users":    0,
+        }
+        if user_aic_rows:
+            total_gross = sum(float(r[2]) for r in user_aic_rows)
+            n_users     = len(user_aic_rows)
+            spend_insights["total_aic_gross"] = round(total_gross, 2)
+            spend_insights["active_users"]    = n_users
+
+            # Concentration: top-1, top-5, top-10%.
+            def _share(rows):
+                s = sum(float(r[2]) for r in rows)
+                return {"users": len(rows), "aic_gross": round(s, 2),
+                        "share_pct": round(100 * s / total_gross, 1) if total_gross else 0}
+            top1  = user_aic_rows[:1]
+            top5  = user_aic_rows[:5]
+            top10pct_n = max(1, int(round(n_users * 0.10)))
+            top10 = user_aic_rows[:top10pct_n]
+            spend_insights["concentration"] = [
+                {"label": "Top user",            **_share(top1)},
+                {"label": "Top 5 users",         **_share(top5)},
+                {"label": f"Top 10% ({top10pct_n} users)", **_share(top10)},
+            ]
+
+            # Top spend drivers (table).
+            spend_insights["top_drivers"] = [
+                {
+                    "rank":      i + 1,
+                    "user_key":  r[0],
+                    "display":   r[1] or r[0],
+                    "aic_gross": round(float(r[2]), 2),
+                    "share_pct": round(100 * float(r[2]) / total_gross, 1) if total_gross else 0,
+                }
+                for i, r in enumerate(user_aic_rows[:10])
+            ]
+
+            # Percentile segments — same boundaries as GitHub's tool (top 5%,
+            # next 15%, middle 55%, lowest 25%, zero).
+            def _segment(rows, label, desc):
+                if not rows:
+                    return {"label": label, "desc": desc, "users": 0, "aic_gross": 0,
+                            "share_pct": 0, "avg": 0, "median": 0}
+                vals  = [float(r[2]) for r in rows]
+                total = sum(vals)
+                vals_sorted = sorted(vals)
+                med = vals_sorted[len(vals_sorted) // 2] if vals_sorted else 0
+                return {
+                    "label":     label,
+                    "desc":      desc,
+                    "users":     len(rows),
+                    "aic_gross": round(total, 2),
+                    "share_pct": round(100 * total / total_gross, 1) if total_gross else 0,
+                    "avg":       round(total / len(rows), 2),
+                    "median":    round(med, 2),
+                }
+            n_power   = max(1, int(round(n_users * 0.05)))
+            n_heavy   = max(1, int(round(n_users * 0.15)))
+            n_light   = max(1, int(round(n_users * 0.25)))
+            # Top 5% (power), next 15% (heavy), middle 55% (typical),
+            # bottom 25% (light). Indices walk from the top of the
+            # sorted-DESC user_aic_rows list.
+            power_seg   = user_aic_rows[:n_power]
+            heavy_seg   = user_aic_rows[n_power:n_power + n_heavy]
+            typical_end = n_users - n_light
+            typical_seg = user_aic_rows[n_power + n_heavy:typical_end]
+            light_seg   = user_aic_rows[typical_end:]
+            spend_insights["segments"] = [
+                _segment(power_seg,   "Power users",   "Top 5% of active users by AIC gross cost."),
+                _segment(heavy_seg,   "Heavy users",   "Next 15% of active users by AIC gross cost."),
+                _segment(typical_seg, "Typical users", "Middle 55% of active users by AIC gross cost."),
+                _segment(light_seg,   "Light users",   "Lowest 25% of active users with AIC gross cost."),
+            ]
+
+        # 3. Per-organization breakdown — multi-org Copilot deployments need
+        # to see each org's PRU + AIC numbers independently (the demo data
+        # has 3 orgs; each is billed separately by GitHub).
+        organizations = []
+        for r in conn.execute(
+            f"""
+            SELECT COALESCE(NULLIF(org, ''), '(no org)') AS org_name,
+                   COUNT(DISTINCT actor_id)              AS users,
+                   COALESCE(SUM(quantity_requests), 0)   AS prus,
+                   COALESCE(SUM(native_cost_usd), 0)     AS aic_gross_usd
+            FROM events
+            WHERE vendor = 'copilot' AND {period_clause}
+            GROUP BY 1
+            ORDER BY 4 DESC
+            """, period_params,
+        ).fetchall():
+            organizations.append({
+                "org":           r[0],
+                "users":         int(r[1] or 0),
+                "prus":          float(r[2] or 0),
+                "aic_gross_usd": round(float(r[3] or 0), 2),
+            })
+
+        # 4. Per-product split (Copilot vs Copilot Cloud Agent vs others).
+        # GitHub's tool shows this — useful for catching service-account
+        # spend (Cloud Agent uses AICs but isn't a billed seat).
+        products = []
+        for r in conn.execute(
+            f"""
+            SELECT COALESCE(NULLIF(product, ''), '(unknown)') AS p,
+                   COUNT(*)                                   AS rows,
+                   COALESCE(SUM(quantity_requests), 0)        AS prus,
+                   COALESCE(SUM(native_cost_usd), 0)          AS aic_gross_usd
+            FROM events
+            WHERE vendor = 'copilot' AND {period_clause}
+            GROUP BY 1
+            ORDER BY 4 DESC
+            """, period_params,
+        ).fetchall():
+            products.append({
+                "product":       r[0],
+                "rows":          int(r[1] or 0),
+                "prus":          float(r[2] or 0),
+                "aic_gross_usd": round(float(r[3] or 0), 2),
+            })
+
         return {
             "practices": practices,
             "totals": {
@@ -493,6 +667,12 @@ def build_bootstrap_data(
                 "last_complete":   last_complete_period,
             },
             "data_freshness":   freshness,
+            # GitHub-tool parity fields (see screenshots in PR #24).
+            "cumulative_aic":   cumulative_aic,
+            "pool_threshold_usd": round(pool_threshold_usd, 2),
+            "spend_insights":   spend_insights,
+            "organizations":    organizations,
+            "products":         products,
             "optimisations":    [
                 {"code": o.code, "label": o.label, "short": o.short,
                  "default": o.default_savings, "applies": o.applies_to}

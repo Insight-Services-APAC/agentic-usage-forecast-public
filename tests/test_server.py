@@ -999,6 +999,106 @@ def test_bootstrap_weekly_trend_null_for_vendor_without_data(app_with_isolated_d
         f"expected a week with copilot=None, claude-code numeric; got {boot['weeks']}"
 
 
+def test_bootstrap_cumulative_aic_and_pool_threshold(app_with_isolated_db):
+    """Cumulative AIC payload must have one entry per day with a running total,
+    a within_pool flag, and the threshold itself surfaced at top-level. GitHub-
+    tool parity feature; the chart depends on this exact shape."""
+    from design_app import server as server_mod
+    conn = server_mod._get_rw_conn()
+    try:
+        # Three Copilot events on different days. native_cost_usd is the AIC
+        # gross dollar; cumulative crosses are easy to verify by hand.
+        for ymd, cost in [("2026-04-01", 100.0), ("2026-04-02", 200.0), ("2026-04-03", 50.0)]:
+            conn.execute(
+                "INSERT OR IGNORE INTO users (user_key, display_name, vendor, actor_id, "
+                "plan_type, practice, email) VALUES ('cu', 'CU', 'copilot', 'copilot:_:cu', "
+                "'enterprise', 'cto', NULL)"
+            )
+            conn.execute(
+                "INSERT INTO events (event_date, vendor, product, agent_kind, model, sku, "
+                "actor_id, source, native_cost_usd, source_row_hash) "
+                "VALUES (?, 'copilot', 'p', 'k', 'm', 's', 'copilot:_:cu', 'test', ?, ?)",
+                [ymd, cost, f"cum-{ymd}"],
+            )
+    finally:
+        conn.close()
+
+    boot = server_mod.build_bootstrap_data(period="2026-04")
+    cum = boot["cumulative_aic"]
+    assert len(cum) == 3, f"expected one row per active day, got {len(cum)}"
+    assert cum[0]["cumulative_usd"] == 100.0
+    assert cum[1]["cumulative_usd"] == 300.0
+    assert cum[2]["cumulative_usd"] == 350.0
+    # pool_threshold_usd surfaces — derived from billing engine's pool_total_org_usd.
+    assert "pool_threshold_usd" in boot
+    assert isinstance(boot["pool_threshold_usd"], (int, float))
+
+
+def test_bootstrap_spend_insights_segments_partition_users(app_with_isolated_db):
+    """Spend Insights segments (Power/Heavy/Typical/Light) must together
+    account for every active user without overlap. The percentile boundaries
+    mirror GitHub's tool, so they should remain stable."""
+    from design_app import server as server_mod
+    conn = server_mod._get_rw_conn()
+    try:
+        # 20 users with descending Copilot AIC spend.
+        for i in range(20):
+            conn.execute(
+                "INSERT OR IGNORE INTO users (user_key, display_name, vendor, actor_id, "
+                "plan_type, practice, email) VALUES (?, ?, 'copilot', ?, 'enterprise', 'cto', ?)",
+                [f"u{i}", f"U{i}", f"copilot:_:u{i}", f"u{i}@x.com"],
+            )
+            conn.execute(
+                "INSERT INTO events (event_date, vendor, product, agent_kind, model, sku, "
+                "actor_id, source, native_cost_usd, source_row_hash) "
+                "VALUES ('2026-04-15', 'copilot', 'p', 'k', 'm', 's', ?, 'test', ?, ?)",
+                [f"copilot:_:u{i}", 100.0 * (20 - i), f"si-{i}"],
+            )
+    finally:
+        conn.close()
+
+    boot = server_mod.build_bootstrap_data(period="2026-04")
+    si = boot["spend_insights"]
+    assert si["active_users"] == 20
+    total_seg_users = sum(s["users"] for s in si["segments"])
+    assert total_seg_users == 20, f"segments must partition every user: {si['segments']}"
+    # Concentration metrics produced
+    labels = [c["label"] for c in si["concentration"]]
+    assert any(l == "Top user" for l in labels)
+    assert any(l == "Top 5 users" for l in labels)
+    assert any(l.startswith("Top 10%") for l in labels)
+
+
+def test_bootstrap_organizations_groups_by_org_column(app_with_isolated_db):
+    """Per-organization rollup groups events by their `org` column, with
+    empty/null org bucketed as '(no org)'. Multi-org enterprises rely on
+    this for the per-org breakdown view."""
+    from design_app import server as server_mod
+    conn = server_mod._get_rw_conn()
+    try:
+        for org, cost in [("orgA", 100.0), ("orgB", 50.0), (None, 25.0)]:
+            actor = f"copilot:_:u_{org or 'none'}"
+            conn.execute(
+                "INSERT OR IGNORE INTO users (user_key, display_name, vendor, actor_id, "
+                "plan_type, practice, email) VALUES (?, ?, 'copilot', ?, 'enterprise', 'cto', NULL)",
+                [f"u_{org or 'none'}", "U", actor],
+            )
+            conn.execute(
+                "INSERT INTO events (event_date, vendor, product, agent_kind, model, sku, "
+                "actor_id, source, native_cost_usd, source_row_hash, org) "
+                "VALUES ('2026-04-15', 'copilot', 'p', 'k', 'm', 's', ?, 'test', ?, ?, ?)",
+                [actor, cost, f"org-{org}", org],
+            )
+    finally:
+        conn.close()
+    boot = server_mod.build_bootstrap_data(period="2026-04")
+    orgs = boot["organizations"]
+    # Sorted DESC by AIC gross
+    assert orgs[0]["org"] == "orgA" and orgs[0]["aic_gross_usd"] == 100.0
+    assert any(o["org"] == "(no org)" for o in orgs), \
+        "NULL/empty org must bucket under '(no org)'"
+
+
 def test_bootstrap_last_complete_skips_future_dated_periods(
     app_with_isolated_db,
 ):

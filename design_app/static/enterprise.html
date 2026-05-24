@@ -95,6 +95,57 @@
       <div id="weekly-trend" style="height: 280px;"></div>
     </section>
 
+    <!-- Cumulative AIC chart (GitHub-tool parity). Splits the cumulative
+         Copilot spend into "within pool" (green) and "additional" (red)
+         with a dashed horizontal line at the pool threshold. -->
+    <section class="card mt-6 anim-fade" id="cumulative-aic-section">
+      <div class="card-head">
+        <div>
+          <h2>Cumulative AIC gross cost: included vs additional</h2>
+          <div class="text-xs text-muted mt-2" id="cumulative-aic-sub">Copilot only · post-June 2026 model</div>
+        </div>
+      </div>
+      <div id="cumulative-aic" style="height: 300px;"></div>
+    </section>
+
+    <!-- Per-organization breakdown (GitHub-tool parity). Each org's Copilot
+         consumption shown as a row — useful for multi-org enterprises. -->
+    <section class="card mt-6 anim-fade" id="orgs-section">
+      <div class="card-head">
+        <div>
+          <h2>By organization</h2>
+          <div class="text-xs text-muted mt-2">Per-org Copilot consumption (PRUs and AIC gross). Org-pool overage isn't attributed per-org — credits pool at the billing-entity level.</div>
+        </div>
+      </div>
+      <table class="tbl" id="orgs-tbl"></table>
+    </section>
+
+    <!-- Spend Insights (GitHub-tool parity). Concentration metrics + per-
+         segment Power/Heavy/Typical/Light user breakdown. -->
+    <section class="card mt-6 anim-fade" id="spend-insights-section">
+      <div class="card-head">
+        <div>
+          <h2>Spend insights</h2>
+          <div class="text-xs text-muted mt-2" id="spend-insights-sub">How concentrated is your Copilot spend?</div>
+        </div>
+      </div>
+      <div id="spend-insights-headline" class="text-sm mt-2" style="margin-bottom:12px;color:var(--t-primary);"></div>
+      <div class="grid g-2" style="gap:20px;">
+        <div>
+          <div class="text-xs text-muted" style="text-transform:uppercase;letter-spacing:0.05em;font-weight:600;margin-bottom:8px;">Concentration</div>
+          <table class="tbl" id="concentration-tbl"></table>
+        </div>
+        <div>
+          <div class="text-xs text-muted" style="text-transform:uppercase;letter-spacing:0.05em;font-weight:600;margin-bottom:8px;">Top spend drivers</div>
+          <table class="tbl" id="top-drivers-tbl"></table>
+        </div>
+      </div>
+      <div class="mt-6">
+        <div class="text-xs text-muted" style="text-transform:uppercase;letter-spacing:0.05em;font-weight:600;margin-bottom:8px;">Spending by group</div>
+        <table class="tbl" id="segments-tbl"></table>
+      </div>
+    </section>
+
     <!-- Top models + top users -->
     <section class="grid mt-6 anim-fade" style="grid-template-columns: 1.4fr 1fr; gap: 20px;">
       <div class="card">
@@ -373,6 +424,108 @@
           : `Native cost · rolling ${s.weeks.length}-week window`;
       }
       C.weeklyTrend(document.getElementById("weekly-trend"), s.weeks);
+
+      // ─── GitHub-tool parity sections ─────────────────────────────────
+      // These render only at org level (not scoped) — per-org/per-practice
+      // attribution of credit consumption requires careful attribution
+      // that the engine doesn't do today. Hide in scoped view; the cards
+      // above already explain why.
+      const ghParityShow = !pid;
+      ["cumulative-aic-section", "spend-insights-section", "orgs-section"].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.style.display = ghParityShow ? "" : "none";
+      });
+
+      if (ghParityShow) {
+        // 1. Cumulative AIC chart — Copilot only (mirrors GitHub's tool).
+        C.cumulativeAIC(
+          document.getElementById("cumulative-aic"),
+          A.CUMULATIVE_AIC,
+          A.POOL_THRESHOLD,
+        );
+        const cumSub = document.getElementById("cumulative-aic-sub");
+        if (cumSub && A.CUMULATIVE_AIC.length) {
+          const last = A.CUMULATIVE_AIC[A.CUMULATIVE_AIC.length - 1];
+          cumSub.textContent = `Copilot · cumulative ${A.fmtUsd(last.cumulative_usd)} of $${Math.round(A.POOL_THRESHOLD).toLocaleString()} included pool`;
+        }
+
+        // 2. Per-organization table — shows each org's PRU + AIC totals.
+        const orgs = A.ORGANIZATIONS || [];
+        document.getElementById("orgs-tbl").innerHTML = `
+          <thead><tr>
+            <th>Organization</th>
+            <th class="right">Users</th>
+            <th class="right">PRUs</th>
+            <th class="right">AIC gross (USD)</th>
+            <th class="right">Share</th>
+          </tr></thead>
+          <tbody>
+            ${orgs.map(o => {
+              const totalAic = orgs.reduce((s,x) => s + x.aic_gross_usd, 0);
+              const share = totalAic ? (o.aic_gross_usd / totalAic * 100) : 0;
+              return `<tr>
+                <td><strong>${o.org}</strong></td>
+                <td class="right">${A.fmtInt(o.users)}</td>
+                <td class="right">${A.fmtInt(Math.round(o.prus))}</td>
+                <td class="right">${A.fmtUsd(o.aic_gross_usd)}</td>
+                <td class="right">${share.toFixed(1)}%</td>
+              </tr>`;
+            }).join("")}
+          </tbody>
+        `;
+
+        // 3. Spend insights — concentration + segments.
+        const si = A.SPEND_INSIGHTS;
+        const headline = document.getElementById("spend-insights-headline");
+        if (headline && si.segments.length) {
+          const powerSeg = si.segments.find(s => s.label === "Power users") || {};
+          const typicalSeg = si.segments.find(s => s.label === "Typical users") || {};
+          const top10 = si.concentration.find(c => c.label.startsWith("Top 10%")) || {};
+          headline.innerHTML = `The top <strong>${top10.users || 0} users (${top10.share_pct || 0}%)</strong> account for <strong>${top10.share_pct || 0}%</strong> of AIC gross cost. Power users average <strong>${A.fmtUsd(powerSeg.avg || 0)}</strong> in AIC gross cost per user, compared with <strong>${A.fmtUsd(typicalSeg.avg || 0)}</strong> for typical users.`;
+        }
+        document.getElementById("concentration-tbl").innerHTML = `
+          <thead><tr><th>Metric</th><th class="right">Users</th><th class="right">Share</th><th class="right">AIC gross</th></tr></thead>
+          <tbody>
+            ${si.concentration.map(c => `<tr>
+              <td>${c.label}</td>
+              <td class="right">${A.fmtInt(c.users)}</td>
+              <td class="right">${c.share_pct}%</td>
+              <td class="right">${A.fmtUsd(c.aic_gross)}</td>
+            </tr>`).join("")}
+          </tbody>
+        `;
+        document.getElementById("top-drivers-tbl").innerHTML = `
+          <thead><tr><th>Rank</th><th>User</th><th class="right">AIC gross</th><th class="right">Share</th></tr></thead>
+          <tbody>
+            ${si.top_drivers.map(t => `<tr>
+              <td>${t.rank}</td>
+              <td>${t.display}</td>
+              <td class="right">${A.fmtUsd(t.aic_gross)}</td>
+              <td class="right">${t.share_pct}%</td>
+            </tr>`).join("")}
+          </tbody>
+        `;
+        document.getElementById("segments-tbl").innerHTML = `
+          <thead><tr>
+            <th>Group</th>
+            <th class="right">Users</th>
+            <th class="right">AIC gross</th>
+            <th class="right">Share</th>
+            <th class="right">Avg/user</th>
+            <th class="right">Median/user</th>
+          </tr></thead>
+          <tbody>
+            ${si.segments.map(s => `<tr>
+              <td><strong>${s.label}</strong><br><span class="text-xs text-muted">${s.desc}</span></td>
+              <td class="right">${A.fmtInt(s.users)}</td>
+              <td class="right">${A.fmtUsd(s.aic_gross)}</td>
+              <td class="right">${s.share_pct}%</td>
+              <td class="right">${A.fmtUsd(s.avg)}</td>
+              <td class="right">${A.fmtUsd(s.median)}</td>
+            </tr>`).join("")}
+          </tbody>
+        `;
+      }
 
       // Top models by spend (scaled by practice)
       const factor = totalSpend / Math.max(A.totals.native_usd, 1);

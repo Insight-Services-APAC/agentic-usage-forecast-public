@@ -283,9 +283,84 @@
     return `rgba(${r},${g},${b},${a})`;
   }
 
+  // ─── Cumulative AIC chart (GitHub-tool parity) ───
+  // Splits the cumulative-spend line into a green segment (within the
+  // included pool) and a red segment (additional spend above the pool),
+  // with a dashed blue horizontal line at the pool threshold. Mirrors
+  // GitHub's premium-request billing preview "Cumulative AIC gross
+  // cost: included vs additional" chart.
+  function cumulativeAIC(host, daily, poolUsd, opts = {}) {
+    if (!daily || !daily.length) {
+      Plotly.purge(host);
+      host.innerHTML = `<div class="text-xs text-muted" style="padding:24px;text-align:center;">No AIC data for this period.</div>`;
+      return;
+    }
+    const x = daily.map(d => d.date);
+    // Build two y-series: one ends at the pool threshold, one starts there.
+    // For each day, if cumulative ≤ pool → green carries the value, red = null.
+    // If cumulative > pool → green stops at pool (last in-pool value), red carries actual.
+    const green = [];
+    const red   = [];
+    let crossedAt = null;
+    for (let i = 0; i < daily.length; i++) {
+      const c = Number(daily[i].cumulative_usd || 0);
+      if (c <= poolUsd) {
+        green.push(c);
+        red.push(null);
+      } else {
+        // First crossing — anchor both lines at the pool threshold so they
+        // visually meet without a gap. Subsequent rows: green = null, red = c.
+        if (crossedAt === null) {
+          crossedAt = i;
+          // Backfill: replace last green point with the threshold so the
+          // green line ends cleanly at the pool boundary.
+          if (i > 0) green[i - 1] = poolUsd;
+          green.push(null);
+          red.push(poolUsd);  // anchor red at the threshold
+          red[red.length - 2] = poolUsd; // (and the previous slot for line continuity)
+        }
+        green.push(null);
+        red.push(c);
+      }
+    }
+    const traces = [
+      { type: "scatter", mode: "lines+markers", x, y: green, name: "Within included",
+        line: { color: V().success || "#22c55e", width: 2.5 },
+        marker: { size: 5, color: V().success || "#22c55e" },
+        hovertemplate: "<b>Within pool</b><br>%{x|%b %e}<br>$%{y:,.2f}<extra></extra>" },
+      { type: "scatter", mode: "lines+markers", x, y: red, name: "Additional spend",
+        line: { color: V().danger || "#cf222e", width: 2.5 },
+        marker: { size: 5, color: V().danger || "#cf222e" },
+        hovertemplate: "<b>Additional</b><br>%{x|%b %e}<br>$%{y:,.2f}<extra></extra>" },
+    ];
+    const layout = baseLayout({
+      height: opts.height || 280,
+      margin: { t: 24, b: 36, l: 60, r: 16 },
+      showlegend: true,
+      legend: { orientation: "h", y: 1.12, x: 0, xanchor: "left", font: { size: 11 } },
+      xaxis: { showgrid: false, color: V().muted, tickformat: "%b %d" },
+      yaxis: { showgrid: true, gridcolor: V().grid, tickprefix: "$", tickformat: ",.0f", color: V().muted },
+      shapes: poolUsd > 0 ? [{
+        type: "line", xref: "paper", yref: "y",
+        x0: 0, x1: 1, y0: poolUsd, y1: poolUsd,
+        line: { color: V().harmony || "#3b82f6", dash: "dot", width: 1.5 },
+      }] : [],
+      annotations: poolUsd > 0 ? [{
+        xref: "paper", yref: "y", x: 0.01, y: poolUsd,
+        showarrow: false,
+        text: `Included pool: $${Math.round(poolUsd).toLocaleString()}`,
+        font: { color: V().harmony || "#3b82f6", size: 10 },
+        xanchor: "left", yanchor: "bottom",
+        bgcolor: "rgba(255,255,255,0.7)",
+      }] : [],
+    });
+    Plotly.newPlot(host, traces, layout, CFG);
+  }
+
   window.AEUFCharts = {
     donut, hbar, modelBar, weeklyTrend, dailyArea, projection,
     waterfall, vendorDiff, vendorDiffUpdate, sparkline,
+    cumulativeAIC,
     V, VCOLORS, hexA,
   };
 })();

@@ -22,6 +22,13 @@
   const BILLING   = boot.billing || {};
   const FRESHNESS = boot.data_freshness || {};
   const PERIOD    = boot.period || {};
+  // GitHub-tool parity fields. Each set is computed server-side and ready
+  // to render — the UI just maps them to the appropriate chart/table.
+  const CUMULATIVE_AIC    = boot.cumulative_aic || [];
+  const POOL_THRESHOLD    = Number(boot.pool_threshold_usd || 0);
+  const SPEND_INSIGHTS    = boot.spend_insights || { concentration: [], top_drivers: [], segments: [] };
+  const ORGANIZATIONS     = boot.organizations || [];
+  const PRODUCTS          = boot.products || [];
 
   const VENDORS = {
     "copilot":     { label: "GitHub Copilot",  short: "Copilot",     color: "#5990f0" },
@@ -195,6 +202,7 @@
   window.AEUF = {
     PRACTICES, VENDORS, PLANS, MODELS, USERS, WEEKS, PRACTICE_ROLLUP, PLAN_MIX,
     OPTIMISATIONS, UPLOADS, VENDOR_SPLIT, BILLING,
+    CUMULATIVE_AIC, POOL_THRESHOLD, SPEND_INSIGHTS, ORGANIZATIONS, PRODUCTS,
     BOOT: { data_freshness: FRESHNESS, period: PERIOD },
     totals,
     fmtUsd, fmtInt, fmtPct, fmtTokens,
