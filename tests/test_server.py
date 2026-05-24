@@ -401,3 +401,60 @@ def test_dept_mappings_accepts_known_practice(app_with_isolated_db):
     r = client.post("/api/admin/department-mappings", headers=admin,
                     json={"department": "AI Apps", "practice_slug": "data-and-ai"})
     assert r.status_code == 200, r.text
+
+
+# ── /api/admin/practices CRUD ──────────────────────────────────────────────
+def test_practices_list_returns_seeded_practices(app_with_isolated_db):
+    """The endpoint returns the practices the schema-ensure auto-seeded
+    (but NOT in this fixture — we point AEUF_PRACTICES_SEED_CSV at no-such-file
+    in the fixture, so the table starts empty)."""
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.get("/api/admin/practices", headers=admin)
+    assert r.status_code == 200
+    assert r.json() == {"practices": []}
+
+
+def test_practices_patch_sets_manager_email(app_with_isolated_db):
+    """Seed one practice, PATCH its manager_email, GET shows the new value."""
+    _seed_practice(app_with_isolated_db, "ops")
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+
+    r = client.patch("/api/admin/practices/ops", headers=admin,
+                     json={"manager_email": "ALICE@x.com"})
+    assert r.status_code == 200
+    assert r.json() == {"slug": "ops", "manager_email": "alice@x.com"}  # lowercased
+
+    r = client.get("/api/admin/practices", headers=admin)
+    row = next(p for p in r.json()["practices"] if p["slug"] == "ops")
+    assert row["manager_email"] == "alice@x.com"
+
+
+def test_practices_patch_can_clear_manager_email(app_with_isolated_db):
+    """null/empty in the patch body clears the column."""
+    _seed_practice(app_with_isolated_db, "ops")
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    client.patch("/api/admin/practices/ops", headers=admin,
+                 json={"manager_email": "alice@x.com"})
+    r = client.patch("/api/admin/practices/ops", headers=admin,
+                     json={"manager_email": ""})
+    assert r.status_code == 200
+    assert r.json()["manager_email"] is None
+
+
+def test_practices_patch_404_unknown_slug(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.patch("/api/admin/practices/does-not-exist", headers=admin,
+                     json={"manager_email": "x@x.com"})
+    assert r.status_code == 404
+
+
+def test_practices_endpoints_require_admin(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    viewer = _principal_header("viewer@x.com", [ROLE_VIEWER])
+    assert client.get("/api/admin/practices", headers=viewer).status_code == 403
+    assert client.patch("/api/admin/practices/ops", headers=viewer,
+                        json={"manager_email": "x@x.com"}).status_code == 403

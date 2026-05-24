@@ -189,3 +189,65 @@ def test_upsert_user_email_enables_cross_vendor_collapse(conn):
         "FROM unified_user_costs GROUP BY 1"
     ).fetchall()
     assert rows == [("ada@example.com", 2, 100.0)]
+
+
+# ── practices.manager_email schema + migration ──────────────────────────────
+def test_practices_table_has_manager_email_column(conn):
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(practices)").fetchall()}
+    assert "manager_email" in cols
+
+
+def test_ensure_practices_manager_email_migration_is_idempotent(tmp_path, monkeypatch):
+    """Re-running schema-ensure on an old DB that lacks the column adds it,
+    and a second run is a clean no-op."""
+    monkeypatch.setenv("AEUF_BU_ROLE_MAPPING_SEED_CSV", str(tmp_path / "no-bu.csv"))
+    monkeypatch.setenv("AEUF_DEPT_PRACTICE_SEED_CSV",   str(tmp_path / "no-dept.csv"))
+    monkeypatch.setenv("AEUF_PRACTICES_SEED_CSV",       str(tmp_path / "no-pr.csv"))
+    c = duckdb.connect(":memory:")
+    # Create an OLD-schema practices table (no manager_email)
+    c.execute(
+        "CREATE TABLE practices ("
+        "name VARCHAR PRIMARY KEY, display_name VARCHAR, "
+        "colour VARCHAR, owner_name VARCHAR"
+        ")"
+    )
+    ensure_events_schema(c)
+    ensure_identity_schema(c)  # should ALTER ADD the column
+    cols = {r[1] for r in c.execute("PRAGMA table_info(practices)").fetchall()}
+    assert "manager_email" in cols
+    # Second run: no exception, column still present
+    ensure_identity_schema(c)
+    cols2 = {r[1] for r in c.execute("PRAGMA table_info(practices)").fetchall()}
+    assert "manager_email" in cols2
+
+
+def test_load_practices_csv_accepts_manager_email_column(tmp_path):
+    """A CSV that includes manager_email loads it into the table."""
+    from aeuf.core.identity import load_practices_csv
+    csv_path = tmp_path / "practices.csv"
+    csv_path.write_text(
+        "name,display_name,colour,owner_name,manager_email\n"
+        "cto,CTO,#FF0000,,john.babbage@example.com\n"
+        "pmo,PMO,,,\n"
+    )
+    c = duckdb.connect(":memory:")
+    ensure_events_schema(c)
+    ensure_identity_schema(c)
+    n = load_practices_csv(c, csv_path)
+    assert n == 2
+    rows = c.execute("SELECT name, manager_email FROM practices ORDER BY name").fetchall()
+    assert ("cto", "john.babbage@example.com") in rows
+    assert ("pmo", None) in rows, "missing manager_email becomes NULL"
+
+
+def test_load_practices_csv_back_compat_without_manager_email(tmp_path):
+    """An old-shape CSV (no manager_email column) still loads cleanly."""
+    from aeuf.core.identity import load_practices_csv
+    csv_path = tmp_path / "practices.csv"
+    csv_path.write_text("name,display_name,colour,owner_name\ncto,CTO,,Alice\n")
+    c = duckdb.connect(":memory:")
+    ensure_events_schema(c)
+    ensure_identity_schema(c)
+    n = load_practices_csv(c, csv_path)
+    assert n == 1
+    assert c.execute("SELECT manager_email FROM practices").fetchone() == (None,)

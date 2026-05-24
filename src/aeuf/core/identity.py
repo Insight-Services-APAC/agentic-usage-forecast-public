@@ -80,9 +80,20 @@ def practices_ddl(table: str = "practices") -> str:
         "    name           VARCHAR NOT NULL PRIMARY KEY,\n"
         "    display_name   VARCHAR NOT NULL,\n"
         "    colour         VARCHAR,\n"
-        "    owner_name     VARCHAR\n"
+        "    owner_name     VARCHAR,\n"
+        # SSO email of the practice manager — drives the Graph practices
+        # sync's manager-chain walk. Optional; when NULL, the sync will only
+        # match users via direct department_to_practice mappings.
+        "    manager_email  VARCHAR\n"
         ");"
     )
+
+
+def ensure_practices_manager_email_column(conn: duckdb.DuckDBPyConnection) -> None:
+    """Idempotent migration: add manager_email to an existing practices table."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(practices)").fetchall()}
+    if "manager_email" not in cols:
+        conn.execute("ALTER TABLE practices ADD COLUMN manager_email VARCHAR")
 
 
 def ingest_runs_ddl(table: str = "ingest_runs") -> str:
@@ -144,6 +155,7 @@ def ensure_identity_schema(conn: duckdb.DuckDBPyConnection) -> None:
     conn.execute(users_ddl())
     ensure_users_email_column(conn)
     conn.execute(practices_ddl())
+    ensure_practices_manager_email_column(conn)
     conn.execute(ingest_runs_ddl())
     conn.execute(identity_sync_log_ddl())
     conn.execute(UNIFIED_VIEW_SQL)
@@ -285,7 +297,10 @@ def record_ingest_run(
 def load_practices_csv(conn: duckdb.DuckDBPyConnection, path: Path | str) -> int:
     """Load practices.csv into the practices table (truncate-and-replace).
 
-    Supports an optional `colour` column (hex string) used for charts and headers.
+    Optional columns: `colour` (hex string for charts), `owner_name`, and
+    `manager_email` (SSO email of the practice manager — used by the Graph
+    practices sync's manager-chain walk). All columns beyond name +
+    display_name are optional and default to NULL.
     """
     conn.execute("DELETE FROM practices")
     with open(path, encoding="utf-8") as f:
@@ -294,13 +309,15 @@ def load_practices_csv(conn: duckdb.DuckDBPyConnection, path: Path | str) -> int
     if not rows:
         return 0
     conn.executemany(
-        "INSERT INTO practices (name, display_name, colour, owner_name) VALUES (?, ?, ?, ?)",
+        "INSERT INTO practices (name, display_name, colour, owner_name, manager_email) "
+        "VALUES (?, ?, ?, ?, ?)",
         [
             (
                 r["name"],
                 r["display_name"],
                 (r.get("colour") or "").strip() or None,
                 r.get("owner_name") or None,
+                (r.get("manager_email") or "").strip().lower() or None,
             )
             for r in rows
         ],

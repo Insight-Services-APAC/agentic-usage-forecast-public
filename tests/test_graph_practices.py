@@ -373,3 +373,220 @@ def test_sync_practices_with_no_eligible_users(mapping):
     assert result["status"] == "success"
     assert result["fetched"] == 0
     assert result["matched_users"] == 0
+
+
+# ── fetch_user_manager + resolve_practice_via_manager_chain ─────────────────
+def test_fetch_user_manager_returns_lowercased_email():
+    from aeuf.core.graph_practices import fetch_user_manager
+    tx = make_transport([{"mail": "BOSS@x.com", "userPrincipalName": "boss@x.com"}])
+    assert fetch_user_manager("alice@x.com", "tok", transport=tx) == "boss@x.com"
+
+
+def test_fetch_user_manager_404_returns_none():
+    from aeuf.core.graph_practices import fetch_user_manager
+    tx = make_transport([GraphAPIError(404, "{}")])
+    assert fetch_user_manager("ceo@x.com", "tok", transport=tx) is None
+
+
+def test_fetch_user_manager_other_error_propagates():
+    from aeuf.core.graph_practices import fetch_user_manager
+    tx = make_transport([GraphAPIError(403, "Forbidden")])
+    with pytest.raises(GraphAPIError) as exc:
+        fetch_user_manager("x@x.com", "tok", transport=tx)
+    assert exc.value.code == 403
+
+
+def test_resolve_chain_direct_match_uses_zero_graph_calls():
+    """If the user themselves IS a known practice leader, no /manager call."""
+    from aeuf.core.graph_practices import resolve_practice_via_manager_chain
+    tx = make_transport([])  # no responses queued — any call would IndexError
+    leaders = {"alice@x.com": "data-and-ai"}
+    assert resolve_practice_via_manager_chain(
+        "ALICE@X.COM", "tok", leaders, transport=tx,
+    ) == "data-and-ai"
+    assert len(tx.calls) == 0
+
+
+def test_resolve_chain_one_hop_match():
+    from aeuf.core.graph_practices import resolve_practice_via_manager_chain
+    # bob's manager is alice (the leader). 1 /manager call.
+    tx = make_transport([{"mail": "alice@x.com"}])
+    leaders = {"alice@x.com": "data-and-ai"}
+    assert resolve_practice_via_manager_chain(
+        "bob@x.com", "tok", leaders, transport=tx,
+    ) == "data-and-ai"
+    assert len(tx.calls) == 1
+
+
+def test_resolve_chain_three_hops():
+    from aeuf.core.graph_practices import resolve_practice_via_manager_chain
+    # ahmed -> graham -> sarah -> babbage (leader). 3 /manager calls.
+    tx = make_transport([
+        {"mail": "graham@x.com"},
+        {"mail": "sarah@x.com"},
+        {"mail": "babbage@x.com"},
+    ])
+    leaders = {"babbage@x.com": "data-and-ai"}
+    assert resolve_practice_via_manager_chain(
+        "ahmed@x.com", "tok", leaders, transport=tx,
+    ) == "data-and-ai"
+    assert len(tx.calls) == 3
+
+
+def test_resolve_chain_returns_none_when_no_manager():
+    """Top of org chart — None manager terminates the walk cleanly."""
+    from aeuf.core.graph_practices import resolve_practice_via_manager_chain
+    tx = make_transport([GraphAPIError(404, "{}")])
+    leaders = {"babbage@x.com": "data-and-ai"}
+    assert resolve_practice_via_manager_chain(
+        "ceo@x.com", "tok", leaders, transport=tx,
+    ) is None
+
+
+def test_resolve_chain_max_hops_caps_walk():
+    """Default max_hops=5; chain longer than 5 returns None."""
+    from aeuf.core.graph_practices import resolve_practice_via_manager_chain
+    # 6-deep chain with leader at step 6 — should NOT be reached at max_hops=5
+    tx = make_transport([
+        {"mail": "m1@x.com"},
+        {"mail": "m2@x.com"},
+        {"mail": "m3@x.com"},
+        {"mail": "m4@x.com"},
+        {"mail": "m5@x.com"},
+        {"mail": "leader@x.com"},
+    ])
+    leaders = {"leader@x.com": "data-and-ai"}
+    assert resolve_practice_via_manager_chain(
+        "user@x.com", "tok", leaders, transport=tx, max_hops=5,
+    ) is None
+    # With max_hops=6 the same chain matches
+    tx2 = make_transport([
+        {"mail": "m1@x.com"}, {"mail": "m2@x.com"}, {"mail": "m3@x.com"},
+        {"mail": "m4@x.com"}, {"mail": "m5@x.com"}, {"mail": "leader@x.com"},
+    ])
+    assert resolve_practice_via_manager_chain(
+        "user@x.com", "tok", leaders, transport=tx2, max_hops=6,
+    ) == "data-and-ai"
+
+
+def test_resolve_chain_cycle_terminates():
+    """If A's manager is B and B's manager is A (corrupt data), walk terminates."""
+    from aeuf.core.graph_practices import resolve_practice_via_manager_chain
+    tx = make_transport([
+        {"mail": "b@x.com"},        # a -> b
+        {"mail": "a@x.com"},        # b -> a (cycle)
+    ])
+    leaders = {"leader@x.com": "p"}
+    assert resolve_practice_via_manager_chain(
+        "a@x.com", "tok", leaders, transport=tx, max_hops=10,
+    ) is None
+
+
+def test_resolve_chain_practice_cache_short_circuits_second_walk():
+    """Two users sharing a manager chain — second walk hits the cache."""
+    from aeuf.core.graph_practices import resolve_practice_via_manager_chain
+    leaders = {"leader@x.com": "data-and-ai"}
+    manager_cache, practice_cache = {}, {}
+    # User A: alice -> bob -> leader. 2 /manager calls.
+    txA = make_transport([{"mail": "bob@x.com"}, {"mail": "leader@x.com"}])
+    assert resolve_practice_via_manager_chain(
+        "alice@x.com", "tok", leaders, transport=txA,
+        manager_cache=manager_cache, practice_cache=practice_cache,
+    ) == "data-and-ai"
+    assert len(txA.calls) == 2
+    assert "alice@x.com" in practice_cache and practice_cache["alice@x.com"] == "data-and-ai"
+
+    # User B: charlie -> bob (already cached). ONE manager call.
+    txB = make_transport([{"mail": "bob@x.com"}])
+    assert resolve_practice_via_manager_chain(
+        "charlie@x.com", "tok", leaders, transport=txB,
+        manager_cache=manager_cache, practice_cache=practice_cache,
+    ) == "data-and-ai"
+    assert len(txB.calls) == 1, "second walk should hit practice cache on bob"
+
+
+def test_sync_uses_manager_chain_when_dept_lookup_misses(conn, mapping):
+    """End-to-end: dept='Services' (not in mapping) → falls through to manager chain."""
+    # Seed a practice with manager_email
+    conn.execute(
+        "UPDATE practices SET manager_email = ? WHERE name = ?",
+        ["babbage@x.com", "data-and-ai"],
+    )
+    # Fixture has 2 distinct emails needing practice:
+    #   ada@example.com (across 2 Copilot orgs, 2 rows)
+    #   aaron.bell@example.com (1 row)
+    # Each user: dept lookup returns "Services" (NOT in dept mapping), then
+    # the chain walk fires until it hits babbage (the practice leader).
+    # Order matters: _emails_needing_practice returns sorted DISTINCT emails,
+    # so aaron.p@... is processed BEFORE ada@... Queue responses accordingly.
+    tx = make_transport([
+        # Token
+        {"access_token": "tok"},
+        # AARON first: dept = 'Services' (not in mapping → fall through to chain)
+        {"mail": "aaron.bell@example.com", "displayName": "Aaron", "department": "Services"},
+        # walk: aaron -> babbage directly (LEADER, match)
+        {"mail": "babbage@x.com"},
+        # ADA second: dept = 'Services'
+        {"mail": "ada@example.com", "displayName": "Ada", "department": "Services"},
+        # walk: ada -> graham
+        {"mail": "graham@x.com"},
+        # walk: graham -> babbage (LEADER, match)
+        {"mail": "babbage@x.com"},
+    ])
+    result = sync_practices_from_graph(
+        conn,
+        tenant_id="t", client_id="c", client_secret="s",
+        mapping=mapping, transport=tx, apply=True,
+    )
+    assert result["status"] == "success"
+    # Both ada (across 2 Copilot orgs) AND aaron should be matched.
+    # matched_users counts DISTINCT emails: 2.
+    assert result["matched_users"] == 2
+    # updated_rows = 3 (2 copilot rows for ada + 1 copilot row for aaron).
+    assert result["updated_rows"] == 3
+    # Confirm the DB state
+    rows = conn.execute(
+        "SELECT user_key, practice FROM users WHERE practice = 'data-and-ai' ORDER BY user_key"
+    ).fetchall()
+    # 3 rows now have data-and-ai: the 2 copilot alovelace rows + 1 copilot aaron row.
+    # The claude-code 'ada' row is excluded (it was pre-assigned cto).
+    assert len(rows) == 3
+
+
+def test_sync_layer_order_dept_mapping_wins_over_chain(conn, mapping):
+    """If user's dept IS in the mapping, manager-chain is NOT walked (efficiency)."""
+    conn.execute(
+        "UPDATE practices SET manager_email = ? WHERE name = ?",
+        ["babbage@x.com", "data-and-ai"],
+    )
+    # Distinct emails in fixture: ada@example.com, aaron.bell@example.com
+    # Both have direct dept match — no /manager calls should fire.
+    # Order matters: _emails_needing_practice returns DISTINCT emails sorted,
+    # so aaron.p@... is processed BEFORE ada@... Queue responses to match.
+    tx = make_transport([
+        {"access_token": "tok"},
+        # aaron first: dept = 'CTO' (in mapping)
+        {"mail": "aaron.bell@example.com", "displayName": "S", "department": "CTO"},
+        # ada second: dept = 'PMO' (in mapping)
+        {"mail": "ada@example.com", "displayName": "V", "department": "PMO"},
+        # NO manager calls — if any happen, IndexError.
+    ])
+    result = sync_practices_from_graph(
+        conn,
+        tenant_id="t", client_id="c", client_secret="s",
+        mapping=mapping, transport=tx, apply=True,
+    )
+    assert result["status"] == "success"
+    assert result["matched_users"] == 2
+    # The 2 Copilot rows for ada (across 2 orgs) — newly stamped 'pmo' from dept lookup.
+    # We scope to vendor=copilot to avoid the pre-seeded claude-code row that had practice='cto'.
+    copilot_ada = conn.execute(
+        "SELECT DISTINCT practice FROM users "
+        "WHERE LOWER(email) = 'ada@example.com' AND vendor = 'copilot'"
+    ).fetchall()
+    assert copilot_ada == [("pmo",)]
+    # Aaron's Copilot row stamped 'cto' from dept lookup.
+    aaron = conn.execute(
+        "SELECT practice FROM users WHERE LOWER(email) = 'aaron.bell@example.com'"
+    ).fetchone()
+    assert aaron[0] == "cto"

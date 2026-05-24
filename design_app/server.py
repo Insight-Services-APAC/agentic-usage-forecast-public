@@ -1420,3 +1420,57 @@ def admin_dept_mappings_delete(department: str) -> JSONResponse:
         return JSONResponse({"deleted": department.strip().lower()})
     finally:
         conn.close()
+
+
+# ── Practices CRUD (currently: list + edit manager_email) ───────────────────
+class PracticeManagerPatch(BaseModel):
+    manager_email: str | None = None  # null clears the field
+
+
+@app.get("/api/admin/practices", dependencies=[Depends(require_admin)])
+def admin_practices_list() -> JSONResponse:
+    """List every practice with its current manager_email + other admin-
+    relevant fields. Drives the Practices admin tab. Practices themselves
+    are seeded from data/practices.csv via ensure_identity_schema's one-
+    time migration; this endpoint is read + edit only (no create/delete
+    yet — practice slugs are referenced from too many places to safely
+    delete from the UI).
+    """
+    conn = _get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT name, display_name, colour, owner_name, manager_email "
+            "FROM practices ORDER BY display_name"
+        ).fetchall()
+        return JSONResponse({"practices": [
+            {
+                "slug": r[0], "display_name": r[1], "colour": r[2],
+                "owner_name": r[3], "manager_email": r[4],
+            }
+            for r in rows
+        ]})
+    finally:
+        conn.close()
+
+
+@app.patch("/api/admin/practices/{slug}", dependencies=[Depends(require_admin)])
+def admin_practices_update_manager(slug: str, patch: PracticeManagerPatch) -> JSONResponse:
+    """Set or clear `manager_email` on one practice. The Graph practices
+    sync's manager-chain walk consumes this; without it the practice has
+    no membership tree to attribute against.
+    """
+    email = (patch.manager_email or "").strip().lower() or None
+    conn = _get_rw_conn()
+    try:
+        existing = conn.execute(
+            "SELECT 1 FROM practices WHERE name = ?", [slug],
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, f"no practice with slug {slug!r}")
+        conn.execute(
+            "UPDATE practices SET manager_email = ? WHERE name = ?",
+            [email, slug],
+        )
+        return JSONResponse({"slug": slug, "manager_email": email})
+    finally:
+        conn.close()

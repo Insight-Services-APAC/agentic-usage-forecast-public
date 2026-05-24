@@ -111,6 +111,7 @@
       <button data-pane="pricing">Cost table</button>
       <button data-pane="licences">Licences</button>
       <button data-pane="identity">Identity sync</button>
+      <button data-pane="practices">Practices</button>
       <button data-pane="bu-roles">BU role mapping</button>
       <button data-pane="dept-mappings">Department mapping</button>
     </div>
@@ -345,6 +346,34 @@
       </div>
     </section>
 
+    <!-- ────────────────────────── Practices tab ──────────────────────── -->
+    <section class="pane" id="pane-practices">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Practices</h2>
+            <div class="text-xs text-muted mt-2">
+              The practice catalogue. Set <code>manager_email</code> on each
+              practice — the Graph practices sync walks each user's manager
+              chain and matches against these leader emails to attribute
+              users to their practice automatically. Practices themselves
+              are seeded from <code>data/practices.csv</code>; this tab
+              edits the manager link only.
+            </div>
+          </div>
+        </div>
+        <div class="table-scroll" style="overflow-x: auto; margin-top: 12px;">
+          <table class="tbl" id="practices-table">
+            <thead><tr>
+              <th>Slug</th><th>Display name</th><th>Manager email</th><th></th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div id="practices-result" class="text-xs text-muted" style="margin-top: 10px;"></div>
+      </div>
+    </section>
+
     <!-- ────────────────────── BU role mapping tab ────────────────────── -->
     <section class="pane" id="pane-bu-roles">
       <div class="card">
@@ -426,6 +455,7 @@
         if (btn.dataset.pane === 'pricing')       loadPricing();
         if (btn.dataset.pane === 'licences')      loadLicences();
         if (btn.dataset.pane === 'identity')      loadSyncLog();
+        if (btn.dataset.pane === 'practices')     loadPractices();
         if (btn.dataset.pane === 'bu-roles')      loadBuRoles();
         if (btn.dataset.pane === 'dept-mappings') loadDeptMappings();
       });
@@ -1039,6 +1069,38 @@
         out.innerHTML = `<span style="color:var(--error);">✗ ${esc(j.detail || 'save failed')}</span>`;
       }
     });
+
+    // ── Practices CRUD (manager_email edit) ─────────────────────────────
+    async function loadPractices() {
+      const data = await fetch('/api/admin/practices').then(r => r.json());
+      const tbody = document.querySelector('#practices-table tbody');
+      tbody.innerHTML = (data.practices || []).map(p => `
+        <tr data-slug="${esc(p.slug)}">
+          <td><code style="font-size:0.82rem;">${esc(p.slug)}</code></td>
+          <td>${esc(p.display_name)}</td>
+          <td><input class="input" type="email" data-prac-mgr style="font-size:0.84rem;padding:5px 8px;min-width:240px;" value="${esc(p.manager_email || '')}" placeholder="manager@example.com"></td>
+          <td><button class="btn btn-ghost btn-sm" data-prac-save>Save</button></td>
+        </tr>`).join('') || `<tr><td colspan="4" class="text-muted text-sm" style="padding:18px;text-align:center;">No practices yet — seed via bulk_setup or first-run auto-seed.</td></tr>`;
+      tbody.querySelectorAll('[data-prac-save]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const tr = btn.closest('tr');
+          const slug = tr.dataset.slug;
+          const email = tr.querySelector('[data-prac-mgr]').value.trim();
+          const out = document.getElementById('practices-result');
+          const r = await fetch('/api/admin/practices/' + encodeURIComponent(slug), {
+            method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ manager_email: email || null }),
+          });
+          const j = await r.json();
+          if (r.ok) {
+            out.innerHTML = `<span style="color:var(--success);">✓ ${esc(slug)} manager: ${esc(j.manager_email || '(cleared)')}</span>`;
+            toast('Saved');
+          } else {
+            out.innerHTML = `<span style="color:var(--error);">✗ ${esc(j.detail || 'save failed')}</span>`;
+          }
+        });
+      });
+    }
 
     // Populate practice filter dropdown from bootstrap data
     function populatePracticeFilter() {

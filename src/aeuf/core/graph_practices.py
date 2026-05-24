@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -156,6 +157,103 @@ def fetch_user_department(
     }
 
 
+def fetch_user_manager(
+    email: str, token: str, *, transport: HttpTransport | None = None
+) -> str | None:
+    """GET /users/{email}/manager. Returns the manager's lowercased email or
+    None when the user has no manager (top of org chart) or doesn't exist.
+
+    404s are common at the root of the org chart and at user-not-found; both
+    collapse to None so the caller can terminate the walk cleanly. Other HTTP
+    errors propagate so they're caught by the sync wrapper's logging.
+    """
+    tx = transport or _default_transport
+    encoded = urllib.parse.quote(email)
+    url = f"{GRAPH_BASE_URL}/users/{encoded}/manager?$select=mail,userPrincipalName"
+    try:
+        resp = tx(url, None, {}, "GET", token)
+    except GraphAPIError as e:
+        if e.code == 404:
+            return None
+        raise
+    raw = resp.get("mail") or resp.get("userPrincipalName")
+    return raw.strip().lower() if raw else None
+
+
+def resolve_practice_via_manager_chain(
+    email: str,
+    token: str,
+    leader_email_to_practice: dict[str, str],
+    *,
+    transport: HttpTransport | None = None,
+    manager_cache: dict[str, str | None] | None = None,
+    practice_cache: dict[str, str | None] | None = None,
+    max_hops: int = 5,
+) -> str | None:
+    """Walk `email` upward via /manager until we hit a known practice manager.
+
+    The user themselves IS allowed to be a practice manager (a practice
+    manager's own practice is themselves). Otherwise we hop up the chain at
+    most `max_hops` times. Two caches are threaded through:
+
+    - ``manager_cache``: ``email → manager_email or None``. Avoids re-fetching
+      the same person's manager across multiple users sharing the same chain.
+    - ``practice_cache``: ``email → practice_slug or None``. Memoises the
+      final answer per visited node.
+
+    Both caches are mutated in-place. Pass them in from the sync loop so
+    they persist across all users in one run.
+
+    Cycle defence: a node already on the current walk's path terminates with
+    None rather than recursing forever.
+    """
+    if manager_cache is None:
+        manager_cache = {}
+    if practice_cache is None:
+        practice_cache = {}
+    # Ordered list (not set) so we can propagate the result back through every
+    # ancestor when the walk terminates — both for success (cache the practice
+    # slug on each intermediary so sibling reports short-circuit) and for
+    # failure (cache None to avoid re-walking dead-end chains).
+    path: list[str] = []
+    current = (email or "").strip().lower()
+    hops = 0
+    result: str | None = None
+    while current and hops <= max_hops:
+        # Memoised result from a previous walk
+        if current in practice_cache:
+            result = practice_cache[current]
+            break
+        # Direct match: is THIS person a known practice leader?
+        if current in leader_email_to_practice:
+            result = leader_email_to_practice[current]
+            practice_cache[current] = result
+            break
+        # Cycle defence
+        if current in path:
+            result = None
+            break
+        path.append(current)
+        # Climb one step
+        if current not in manager_cache:
+            manager_cache[current] = fetch_user_manager(
+                current, token, transport=transport,
+            )
+        manager = manager_cache[current]
+        if manager is None:
+            # Top of chart, no match
+            result = None
+            break
+        current = manager
+        hops += 1
+    # Hit hop cap without a match → result stays None
+    # Propagate result back through every visited intermediary so subsequent
+    # walks sharing this chain short-circuit on the first cache hit.
+    for p in path:
+        practice_cache[p] = result
+    return result
+
+
 def map_department_to_practice(
     department: str | None, mapping: dict[str, str]
 ) -> str | None:
@@ -228,6 +326,18 @@ def _emails_needing_practice(conn: duckdb.DuckDBPyConnection) -> list[str]:
     return [r[0] for r in rows if r[0]]
 
 
+def _load_practice_leader_map(conn: duckdb.DuckDBPyConnection) -> dict[str, str]:
+    """Return ``leader_email → practice_slug`` for every practice with a
+    `manager_email` set. Lower-cased on the way out so matches are case-
+    insensitive end-to-end.
+    """
+    rows = conn.execute(
+        "SELECT LOWER(manager_email), name FROM practices "
+        "WHERE manager_email IS NOT NULL AND TRIM(manager_email) <> ''"
+    ).fetchall()
+    return {r[0]: r[1] for r in rows if r[0]}
+
+
 def sync_practices_from_graph(
     conn: duckdb.DuckDBPyConnection,
     *,
@@ -237,12 +347,36 @@ def sync_practices_from_graph(
     mapping: dict[str, str],
     transport: HttpTransport | None = None,
     apply: bool = True,
+    max_hops: int | None = None,
 ) -> dict:
-    """Fetch department for every emailed-but-practiceless user → map → apply
-    → record sync log. Always writes an identity_sync_log row, success or
-    fail. `apply=False` is dry-run mode: fetch + map but skip the UPDATE and
-    skip the audit row (the run was a preview, not a real sync).
+    """Resolve each emailed-but-practiceless user to a practice via a layered
+    strategy and stamp `users.practice`. Always writes an identity_sync_log
+    row in `apply` mode.
+
+    Resolution order, first-match-wins:
+
+      1. Direct department lookup via the supplied ``mapping`` (typically the
+         ``department_to_practice`` table). Catches users whose Entra
+         ``department`` field already names a known practice — primarily the
+         practice managers themselves and anyone whose team has a literal
+         department row.
+      2. Manager-chain walk via :func:`resolve_practice_via_manager_chain`.
+         The practices table's ``manager_email`` column declares each
+         practice's leader; the walk hops the user's manager chain upward
+         (at most ``max_hops``, default from ``AEUF_GRAPH_MAX_MANAGER_HOPS``
+         env var or 5) until it hits a known leader. Per-run caches for both
+         the ``email → manager_email`` lookups and the ``email → practice``
+         resolutions are threaded across all users in one run.
+      3. Unmapped — surfaced in the result for admin follow-up.
+
+    ``apply=False`` is dry-run mode: resolve + report but skip the UPDATE
+    and skip the audit log row.
     """
+    if max_hops is None:
+        try:
+            max_hops = int(os.environ.get("AEUF_GRAPH_MAX_MANAGER_HOPS", "5"))
+        except (TypeError, ValueError):
+            max_hops = 5
     sync_id = f"graph-{int(datetime.now().timestamp())}-{uuid.uuid4().hex[:6]}"
     started = datetime.now()
     try:
@@ -250,16 +384,32 @@ def sync_practices_from_graph(
             tenant_id, client_id, client_secret, transport=transport
         )
         emails = _emails_needing_practice(conn)
+        leader_map = _load_practice_leader_map(conn)
+        manager_cache: dict[str, str | None] = {}
+        practice_cache: dict[str, str | None] = {}
         mappings: list[PracticeMapping] = []
         for email in emails:
             user = fetch_user_department(email, token, transport=transport)
             if user is None:
                 continue
+            # Layer 1: direct department mapping
+            dept = user.get("department")
+            practice = map_department_to_practice(dept, mapping)
+            # Layer 2: manager-chain walk (only when layer 1 missed AND
+            # there's at least one practice with a manager_email set)
+            if practice is None and leader_map:
+                practice = resolve_practice_via_manager_chain(
+                    email, token, leader_map,
+                    transport=transport,
+                    manager_cache=manager_cache,
+                    practice_cache=practice_cache,
+                    max_hops=max_hops,
+                )
             mappings.append(
                 PracticeMapping(
                     email=email,
-                    department=user.get("department"),
-                    practice=map_department_to_practice(user.get("department"), mapping),
+                    department=dept,
+                    practice=practice,
                     display_name=user.get("displayName"),
                 )
             )
