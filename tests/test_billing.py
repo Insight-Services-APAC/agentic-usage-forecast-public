@@ -143,6 +143,43 @@ def test_compute_bill_no_overage_when_under_pool(fake_config):
     assert cp.current_total_usd == cp.usage_total_usd == pytest.approx(3042.0)
 
 
+def test_to_dict_surfaces_org_pool_total_usd(fake_config):
+    """The serialised vendor payload must include pool_total_org_usd so the
+    UI can show "$X pooled across N seats" without re-computing the cents
+    conversion (1 AIC = $0.01). Locks in the post-research convenience
+    field — drift here breaks the dashboard's framing of the org pool."""
+    conn = duckdb.connect(":memory:")
+    _seed(conn, "copilot", date(2026, 4, 15), count=10, inference_per_row=1.0)
+    b = compute_bill(conn, period_start=date(2026, 4, 1),
+                     period_end=date(2026, 4, 30), config=fake_config)
+    payload = to_dict(b)
+    cp = payload["vendors"]["copilot"]
+    # April fully in promo window: 78 seats × 7000 credits × $0.01 = $3,900.
+    assert cp["pool_total_org_usd"] == pytest.approx(78 * 7000 * 0.01)
+    # And the bare AIC count is still there — UI may show either.
+    assert cp["aics_included"] == pytest.approx(78 * 7000)
+
+
+def test_included_aics_standard_only_post_september(fake_config):
+    """A period entirely after 2026-09-01 uses standard rate only — no promo
+    leakage. This locks in the tier-cutoff date so a future refactor that
+    accidentally extends the promo window breaks loudly."""
+    pool = included_aics_for_period(
+        licence_count=78,
+        period_start=date(2026, 10, 1),
+        period_end=date(2026, 10, 31),
+        pool_promo=7000, pool_standard=3900,
+    )
+    # 78 × 3900 × ~1 month, no promo days
+    assert pool == pytest.approx(78 * 3900 * 31/30)
+
+
+def test_pool_tier_cutoff_is_documented_constant():
+    """Lock the cutoff date — research note pins this to 2026-09-01 (end of
+    the June-Aug 2026 promo). A change here without a docs update is a bug."""
+    assert POOL_TIER_CUTOFF == date(2026, 9, 1)
+
+
 def test_compute_bill_auto_detects_licence_count_when_unset(fake_config):
     """licence_count: null → fallback to distinct actor count."""
     fake_config["vendors"]["copilot"]["licence_count"] = None

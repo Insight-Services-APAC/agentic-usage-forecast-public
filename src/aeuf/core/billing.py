@@ -3,25 +3,45 @@
 Computes the *actual bill* the enterprise pays — not the inference cost.
 This is the headline number the dashboard shows.
 
-Two billing models, both relevant:
+Two billing models, both relevant. See
+docs/research/copilot-enterprise-post-june-2026-billing.md for the
+authoritative source on the post-June model.
 
   current  — subscription / seat licences. The bill today. Valid until
              2026-06-01 (see billing_transition_date in data/licenses.yaml).
              Total = licence_count × monthly_fee × months_in_period.
 
-  usage    — usage-based. The bill from June 1, 2026 onwards.
-             Total = licence_count × monthly_fee + AIC overage × $0.01,
-             where overage = max(0, AICs_consumed - pooled_entitlement).
-             The pooled_entitlement is licence_count × per-seat-pool, with
-             two pool tiers (promo through 2026-09-01, standard after).
+  usage    — usage-based. The bill from 2026-06-01 onwards. Copilot moves
+             from per-user 1000-PRU quotas to token-metered "GitHub AI
+             Credits" (1 credit = $0.01). The seat fee of $39/user/month is
+             unchanged but it now INCLUDES a credit allotment that is
+             POOLED at the org level:
+
+                 total_org_pool_usd = num_users × monthly_allotment_usd
+                 # = num_users × $70 during the June-Aug 2026 promo
+                 # = num_users × $39 from 2026-09-01 onwards
+                 overage_usd = max(0, sum(aic_quantity)×$0.01 - total_org_pool_usd)
+                 bill = licence_count × $39 × months + overage_usd
+
+             Per-user allotment is a NOMINAL slice of the org pool, NOT an
+             individual cap — a single heavy user doesn't trigger anything
+             until the WHOLE org pool empties. The "pool_per_seat" config
+             keys are sized as USD-per-user × 100 (credits-per-USD), so
+             pool_promo: 7000 = $70/user, pool_standard: 3900 = $39/user.
+             Multiplying by licence_count gives the correct org pool size.
+
+             Per-model multipliers (e.g. Sonnet 4.6 ≈ 26×, GPT-4.1 ≈ 6×)
+             are NOT applied separately — they are already baked into the
+             `aic_quantity` column emitted by GitHub. The engine consumes
+             `aic_quantity` directly as the credit count.
 
 For periods that straddle the transition date or pool tier change, we
 compute the per-day prorated bill (small change for clean months, accurate
 for arbitrary ranges).
 
-The per-row inference cost in `events.native_cost_usd` (= AIC value × $0.01
-for Copilot, or recomputed ccusage value for Claude Code) stays available
-as a diagnostic / tooltip — it's what Microsoft or Anthropic pays the model
+The per-row inference cost in `events.native_cost_usd` (= aic_gross_amount
+for Copilot, or computed ccusage value for Claude Code) stays available as
+a diagnostic / tooltip — it's what Microsoft or Anthropic pays the model
 providers, not what we pay them.
 """
 from __future__ import annotations
@@ -381,6 +401,11 @@ def to_dict(b: BillingBreakdown) -> dict:
                 "aics_consumed_raw": vb.aics_consumed_raw,
                 "aics_override_active": vb.aics_override_active,
                 "aics_included":     vb.aics_included,
+                # Convenience for UI: org-pool allotment in USD (= aics_included × $0.01).
+                # Makes the "$X/user × N users = $Y pooled" framing one read instead
+                # of one multiplication. Computed here so every consumer sees the same
+                # rounding.
+                "pool_total_org_usd": round(vb.aics_included * 0.01, 2),
                 "overage_aics":      vb.overage_aics,
                 "overage_cost_usd":  vb.overage_cost_usd,
                 "current_total_usd": vb.current_total_usd,
