@@ -593,14 +593,19 @@
         const sl = card.querySelector('input[type="range"]');
         if (sl) {
           sl.addEventListener("click", e => e.stopPropagation());
+          // Same input-vs-change split as the mix slider: track + saved value
+          // update live; the heavy chart/card rebuild waits for mouseup so
+          // dragging stays smooth on slower machines.
           sl.addEventListener("input", e => {
             e.stopPropagation();
             const code = card.dataset.code;
             state.opts[code] = parseInt(sl.value, 10) / 100;
             sl.style.setProperty("--p", sl.value + "%");
-            // light update — re-render to keep waterfall/scenario in sync
-            render();
+            // Update just the "Savings: N%" readout inline (cheap DOM only).
+            const sav = card.querySelector(".saver .row b");
+            if (sav) sav.textContent = sl.value + "%";
           });
+          sl.addEventListener("change", e => { e.stopPropagation(); render(); });
           sl.style.setProperty("--p", sl.value + "%");
         }
       });
@@ -646,13 +651,22 @@
       });
     });
 
-    // Mix slider
+    // Mix slider — split into lightweight live update (during drag) and the
+    // expensive render (on release). Render does 3 Plotly redraws + a full
+    // opt-card innerHTML rebuild, so firing it on every `input` event (60+/sec
+    // during a drag) backlogs the event loop for a minute on slower machines.
     const mix = document.getElementById("mix-slider");
-    mix.addEventListener("input", () => {
-      state.copilotShare = parseInt(mix.value, 10) / 100;
-      mix.style.setProperty("--p", mix.value + "%");
-      render();
-    });
+    function liveMixDisplay() {
+      const cpPct = parseInt(mix.value, 10);
+      state.copilotShare = cpPct / 100;
+      mix.style.setProperty("--p", cpPct + "%");
+      document.getElementById("mix-cp").textContent = cpPct;
+      document.getElementById("mix-cc").textContent = 100 - cpPct;
+      document.getElementById("mix-bar-cc").style.width = (100 - cpPct) + "%";
+    }
+    mix.addEventListener("input", liveMixDisplay);
+    mix.addEventListener("change", render);
+    // Keyboard users (arrow keys) get `change` but not `input` lag — covered.
 
     // Reset
     document.getElementById("reset-btn").addEventListener("click", () => {
