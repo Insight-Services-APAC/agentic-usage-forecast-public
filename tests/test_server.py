@@ -872,3 +872,92 @@ def test_canonical_endpoints_require_admin(app_with_isolated_db):
     assert client.delete(
         "/api/admin/users/by-email/x@x.com", headers=viewer,
     ).status_code == 403
+
+
+# ── bootstrap freshness + last_complete period anchor ───────────────────────
+def _insert_event(conn, ymd, vendor):
+    """Minimal event row helper for bootstrap shape tests."""
+    conn.execute(
+        "INSERT INTO events (event_date, vendor, product, agent_kind, model, sku, "
+        "actor_id, source, native_cost_usd, source_row_hash) "
+        "VALUES (?, ?, 'p', 'k', 'm', 's', ?, 'test', 1.0, ?)",
+        [ymd, vendor, f"{vendor}:_:u", f"{vendor}-{ymd}"],
+    )
+
+
+def test_bootstrap_exposes_data_freshness_per_vendor(app_with_isolated_db):
+    """Bootstrap.data_freshness must return the max event_date per vendor as
+    an ISO string. Without this the UI cannot render the freshness row."""
+    from design_app import server as server_mod
+    conn = server_mod._get_rw_conn()
+    try:
+        _insert_event(conn, "2026-03-15", "copilot")
+        _insert_event(conn, "2026-04-30", "copilot")  # max copilot
+        _insert_event(conn, "2026-05-20", "claude-code")  # max claude
+    finally:
+        conn.close()
+    boot = server_mod.build_bootstrap_data()
+    assert boot["data_freshness"] == {
+        "copilot":     "2026-04-30",
+        "claude-code": "2026-05-20",
+    }
+
+
+def test_bootstrap_last_complete_period_excludes_current_calendar_month(
+    app_with_isolated_db,
+):
+    """`last_complete` must be the most-recent period that is NOT the current
+    calendar month. Copilot exports omit the in-flight month, so anchoring the
+    dashboard to it would always show partial numbers."""
+    from datetime import date
+    from design_app import server as server_mod
+    conn = server_mod._get_rw_conn()
+    try:
+        _insert_event(conn, "2026-03-15", "copilot")
+        _insert_event(conn, "2026-04-30", "copilot")
+        _insert_event(conn, "2026-05-10", "copilot")  # current month
+    finally:
+        conn.close()
+    boot = server_mod.build_bootstrap_data(today=date(2026, 5, 24))
+    # 2026-05 is the current month → must be skipped; April is the answer.
+    assert boot["period"]["last_complete"] == "2026-04"
+    # The options list still includes every period (including current) so the
+    # user can opt in to mid-month flux when they want it.
+    periods = [p["period"] for p in boot["period"]["options"]]
+    assert "2026-05" in periods and "2026-04" in periods
+
+
+def test_bootstrap_last_complete_none_when_only_current_month(
+    app_with_isolated_db,
+):
+    """If the DB only has the current calendar month, last_complete is None —
+    the client falls back to 'all periods' rather than redirecting to nothing."""
+    from datetime import date
+    from design_app import server as server_mod
+    conn = server_mod._get_rw_conn()
+    try:
+        _insert_event(conn, "2026-05-10", "copilot")
+    finally:
+        conn.close()
+    boot = server_mod.build_bootstrap_data(today=date(2026, 5, 24))
+    assert boot["period"]["last_complete"] is None
+
+
+def test_bootstrap_last_complete_skips_future_dated_periods(
+    app_with_isolated_db,
+):
+    """Future-dated events (test fixtures, clock skew, malformed imports) must
+    NOT become the anchor — anchoring the dashboard to a fabricated future
+    month is worse than the bug we fixed. Guards against a regression of the
+    `>=` comparison flipping back to `!=` or `>`."""
+    from datetime import date
+    from design_app import server as server_mod
+    conn = server_mod._get_rw_conn()
+    try:
+        _insert_event(conn, "2026-04-30", "copilot")       # legit past month
+        _insert_event(conn, "2027-01-15", "copilot")       # stray future event
+    finally:
+        conn.close()
+    boot = server_mod.build_bootstrap_data(today=date(2026, 5, 24))
+    assert boot["period"]["last_complete"] == "2026-04", \
+        "future-dated 2027-01 must be skipped, not picked as the anchor"

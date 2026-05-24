@@ -35,6 +35,10 @@
       </div>
     </section>
 
+    <!-- Scope-aware banner (populated when a practice is scoped). Data
+         freshness is painted globally by shell.js under the nav. -->
+    <div id="scope-banner"></div>
+
     <!-- Headline metrics -->
     <section class="grid g-4 anim-fade" id="metrics"></section>
 
@@ -181,25 +185,30 @@
         ? `Cost view scoped to <b style="color: ${A.practiceById(pid).color}">${practiceLabel}</b> — ${s.users.length} users across GitHub Copilot and Claude Code.`
         : `Cross-vendor usage across <b>GitHub Copilot</b> and <b>Claude Code</b>, with a single canonical pricebook and one user identity per person.`;
 
-      document.getElementById("period-text").textContent = "Feb 9 → May 12, 2026 · 13 weeks";
+      // Period pill — driven by the real data window from /api/bootstrap.totals.
+      // Previously hardcoded; the new freshness row added by shell.js made the
+      // drift visible (R1 F1).
+      document.getElementById("period-text").textContent = A.totals.period || "—";
 
-      // Metrics — headline shows actual BILLED cost (current subscription model
-      // + projected usage-based model). Inference cost is detail, surfaced as
-      // a tooltip on the relevant cards.
-      const totalSpend = s.cpSpend + s.ccSpend;                    // inference total
+      // Metrics — two layouts based on practice scope:
+      // - Org view (pid == null): BILLED cost cards (subscription + usage-based)
+      //   from the billing engine, which only attributes at org level because
+      //   the AIC pool is org-wide.
+      // - Scoped view (pid set): INFERENCE-cost cards for the practice (sum of
+      //   what providers were paid for this practice's users) + a banner
+      //   explaining that billed cost can't be honestly attributed per-practice
+      //   because the pool is shared. Avg cost per user becomes
+      //   practice-inference / practice-users (a real number).
+      const totalSpend = s.cpSpend + s.ccSpend;                    // practice inference total
       const billing    = A.BILLING || {};
       const curBill    = billing.current_total_usd  ?? 0;
       const usageBill  = billing.usage_total_usd    ?? 0;
       const infBill    = billing.inference_total_usd ?? totalSpend;
       const transition = billing.transition_date || "2026-06-01";
       const periodMo   = billing.months ?? 1;
-      const avgPerUser = curBill / Math.max(s.users.length, 1);
       const seatTotal  = Object.values(billing.vendors || {}).reduce((n, v) => n + (v.licence_count || 0), 0);
-      const seatLine   = seatTotal
-        ? `${A.fmtInt(seatTotal)} licensed seats across ${Object.keys(billing.vendors || {}).length} vendors`
-        : `${A.fmtInt(s.users.length)} active users`;
 
-      // Inference-tooltip vendor breakdown
+      // Inference-tooltip vendor breakdown (org-only)
       const infBreakdown = Object.values(billing.vendors || {})
         .map(v => `${v.plan_label}: ${A.fmtUsd(v.inference_cost_usd)}`)
         .join(" · ") || "—";
@@ -208,12 +217,56 @@
       const tooltipInf   = `Inference cost (what the model providers were paid):\n${A.fmtUsd(infBill)}\n${infBreakdown}`;
 
       const metricsHost = document.getElementById("metrics");
-      metricsHost.innerHTML = `
-        ${metricCard("Active users / seats", `${A.fmtInt(s.users.length)} / ${A.fmtInt(seatTotal)}`, seatLine, "users")}
-        ${metricCard("Current bill (subscription)", A.fmtUsd(curBill), subCurrent, "dollar", "brand", null, tooltipInf)}
-        ${metricCard(`Usage-based bill (from ${transition})`, A.fmtUsd(usageBill), subUsage, "scale", null, null, tooltipInf)}
-        ${metricCard("Avg cost per active user", A.fmtUsd(avgPerUser, 0), "current bill ÷ active users", "trend")}
-      `;
+      if (pid) {
+        // Scoped to a practice — show practice inference + per-user numbers.
+        // Hide the org-level bill cards (would mislead via pool semantics).
+        const avgPracticeUser = totalSpend / Math.max(s.users.length, 1);
+        // Show "X% of org" only when org inference > 0; otherwise the share is
+        // 0/0 and the literal "0.0% of org" misreads as "this practice is
+        // negligible" when in fact the denominator is the problem (R1 F9).
+        const orgShareSuffix = infBill > 0
+          ? ` (${(totalSpend / infBill * 100).toFixed(1)}% of org)`
+          : "";
+        metricsHost.innerHTML = `
+          ${metricCard("Practice users", A.fmtInt(s.users.length),
+            `${A.fmtInt(s.cpUsers)} Copilot · ${A.fmtInt(s.ccUsers)} Claude Code`, "users")}
+          ${metricCard("Practice inference cost", A.fmtUsd(totalSpend),
+            `what providers charged for this practice's usage${orgShareSuffix}`,
+            "dollar", "brand")}
+          ${metricCard("Avg inference per user", A.fmtUsd(avgPracticeUser, 0),
+            "practice inference ÷ practice users", "trend")}
+          ${metricCard("Org billed cost", A.fmtUsd(curBill),
+            "pool-shared — see All practices for billed view", "scale", null, null,
+            "Copilot's AIC pool is shared across the whole org; per-practice billed cost can't be honestly attributed without modelling who tipped the pool into overage. The headline number you see here is the ORG bill. Switch to All practices to see the bill view.")}
+        `;
+        // Banner explaining scope semantics for the bill
+        const banner = document.getElementById("scope-banner");
+        if (banner) {
+          banner.innerHTML = `<div style="background:var(--harmony-sheer);border:1px solid var(--harmony);border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:0.84rem;color:var(--t-primary);">
+            <strong>Pool-shared billing:</strong> Copilot bills the whole org against one AIC pool — per-practice billed cost isn't attributed honestly without modelling who pushed it into overage. The card values here are <em>inference cost</em> (what providers charged for this practice's usage), not the practice's share of the bill. Switch to <a href="#" id="banner-clear" style="text-decoration:underline;font-weight:600;">All practices</a> for the bill view.
+          </div>`;
+          const clear = document.getElementById('banner-clear');
+          if (clear) clear.addEventListener('click', (e) => {
+            e.preventDefault();
+            AEUFShell.setPractice('all');
+            location.reload();
+          });
+        }
+      } else {
+        // Org view — original billing cards
+        const avgPerUser = curBill / Math.max(s.users.length, 1);
+        const seatLine = seatTotal
+          ? `${A.fmtInt(seatTotal)} licensed seats across ${Object.keys(billing.vendors || {}).length} vendors`
+          : `${A.fmtInt(s.users.length)} active users`;
+        metricsHost.innerHTML = `
+          ${metricCard("Active users / seats", `${A.fmtInt(s.users.length)} / ${A.fmtInt(seatTotal)}`, seatLine, "users")}
+          ${metricCard("Current bill (subscription)", A.fmtUsd(curBill), subCurrent, "dollar", "brand", null, tooltipInf)}
+          ${metricCard(`Usage-based bill (from ${transition})`, A.fmtUsd(usageBill), subUsage, "scale", null, null, tooltipInf)}
+          ${metricCard("Avg cost per active user", A.fmtUsd(avgPerUser, 0), "current bill ÷ active users", "trend")}
+        `;
+        const banner = document.getElementById("scope-banner");
+        if (banner) banner.innerHTML = "";
+      }
 
       // Vendor donut + rows — split by *billed* spend (subscription model).
       // For all-practice scope we use billing.vendors directly; when scoped

@@ -20,7 +20,37 @@
     if (v && v !== "all") url.searchParams.set("period", v);
     else url.searchParams.delete("period");
     // Period drives server-side aggregation, so a full reload is the right move.
+    // Mark that the user made an explicit period choice so the default-anchor
+    // redirect (below) doesn't fire again and override their pick.
+    try { sessionStorage.setItem("aeuf.period.picked", "1"); } catch (_) {}
     location.href = url.toString();
+  }
+
+  // First-load anchor: when the bootstrap exposes a `last_complete` period
+  // (most recent month for which the Copilot CSV is complete — Copilot
+  // exports exclude the current calendar month), default the dashboard to
+  // that month rather than "all periods". A one-shot sessionStorage flag
+  // prevents repeated redirects once the user has interacted with the
+  // period dropdown — picking "All periods" must remain sticky for the tab.
+  function anchorPeriodIfDefault() {
+    try {
+      const hasParam = new URLSearchParams(location.search).has("period");
+      if (hasParam) {
+        // User (or a prior redirect) chose a period explicitly. Mark the tab
+        // so the anchor doesn't fire on subsequent in-tab navigation to
+        // pages without the param — silently overriding their pick was a
+        // cross-page UX surprise (R1 F2).
+        try { sessionStorage.setItem("aeuf.period.picked", "1"); } catch (_) {}
+        return;
+      }
+      if (sessionStorage.getItem("aeuf.period.picked") === "1") return;
+      const last = window.AEUF_BOOT && window.AEUF_BOOT.period && window.AEUF_BOOT.period.last_complete;
+      if (!last) return;
+      sessionStorage.setItem("aeuf.period.picked", "1");
+      const url = new URL(location.href);
+      url.searchParams.set("period", last);
+      location.replace(url.toString());
+    } catch (_) { /* sessionStorage can throw in private mode — fail open */ }
   }
 
   const LS_PRACTICE = "aeuf.practice";
@@ -276,6 +306,9 @@
 
   function mount(opts) {
     const { page } = opts;
+    // Period anchor must run before nav-paint — it can `location.replace()`,
+    // and there's no point rendering nav state we're about to discard.
+    anchorPeriodIfDefault();
     // Set theme on root before paint
     document.documentElement.setAttribute("data-theme", getTheme());
     injectDensityCSS();
@@ -304,6 +337,24 @@
         if (!panel) panel = renderTweaksPanel();
         panel.classList.toggle("open");
       });
+      // Data freshness — paint a global provenance line under the nav so every
+      // page inherits it (Copilot CSV lags ~a week, Claude is user-driven, so
+      // operators always want to know which vendor is behind regardless of
+      // which page they landed on). Boot field is `data_freshness: {vendor: ISO}`.
+      const fresh = (window.AEUF_BOOT && window.AEUF_BOOT.data_freshness) || {};
+      const freshParts = [];
+      if (fresh.copilot)        freshParts.push(`Copilot data through <strong>${fresh.copilot}</strong>`);
+      if (fresh["claude-code"]) freshParts.push(`Claude Code through <strong>${fresh["claude-code"]}</strong>`);
+      // Guard against duplicate insertion if mount() runs more than once
+      // (defensive re-mount on theme change, hot-reload, future SPA wrapper).
+      if (freshParts.length && !document.getElementById("data-freshness-bar")) {
+        const bar = document.createElement("div");
+        bar.id = "data-freshness-bar";
+        bar.className = "text-xs text-muted";
+        bar.style.cssText = "padding:4px 24px 0;letter-spacing:0.02em;";
+        bar.innerHTML = `Data freshness: ${freshParts.join(" · ")}`;
+        nav.insertAdjacentElement("afterend", bar);
+      }
     }
   }
 

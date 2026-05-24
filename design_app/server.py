@@ -15,7 +15,7 @@ import re
 import statistics
 import time
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -108,11 +108,16 @@ def _get_rw_conn() -> duckdb.DuckDBPyConnection:
 
 
 # ── Bootstrap data builder ──────────────────────────────────────────────────
-def build_bootstrap_data(period: str | None = None) -> dict[str, Any]:
+def build_bootstrap_data(
+    period: str | None = None,
+    today: date | None = None,
+) -> dict[str, Any]:
     """Produce the shape that window.AEUF_BOOT needs to satisfy the bundle's JS.
 
     `period` is a YYYY-MM string (e.g. "2026-04") to scope every aggregate
     to a single billing month, or None / "all" for the full data window.
+    `today` overrides the reference date for the `last_complete` period
+    anchor — tests use it; production callers pass None and get date.today().
     """
     conn = _get_conn()
     try:
@@ -421,6 +426,36 @@ def build_bootstrap_data(period: str | None = None) -> dict[str, Any]:
         # (e.g. consumed_aics_override) apply.
         billing = billing_to_dict(compute_bill(conn, period_start=p_start, period_end=p_end))
 
+        # Per-vendor data freshness — max event_date per vendor. Surfaces in
+        # the UI as a "Copilot @ date · Claude @ date" provenance row so the
+        # admin can see which vendor is behind. Copilot CSV typically lags
+        # by ~a week post-month-close; Claude (ccusage) is whatever the user
+        # last uploaded — often same-day.
+        freshness = {}
+        for row in conn.execute(
+            "SELECT vendor, MAX(event_date) FROM events GROUP BY vendor"
+        ).fetchall():
+            freshness[row[0]] = str(row[1]) if row[1] else None
+
+        # Last fully-completed calendar month with data — used as the default
+        # period anchor. "Completed" = NOT the current calendar month (today's
+        # month is by definition still accumulating). The period selector
+        # defaults to this so the headline numbers reflect a closed billing
+        # window instead of mid-month flux. Falls back to None when only the
+        # current month has data.
+        ref_today = today if today is not None else date.today()
+        current_yyyymm = ref_today.strftime("%Y-%m")
+        last_complete_period = None
+        for p in all_periods:  # all_periods is sorted; latest first
+            # Skip the in-flight current month AND any future-dated months
+            # (test fixtures, clock skew, malformed imports — anchoring the
+            # dashboard to a fabricated future month would be worse than the
+            # bug we're fixing). ISO YYYY-MM strings sort lexicographically.
+            if p["period"] >= current_yyyymm:
+                continue
+            last_complete_period = p["period"]
+            break
+
         return {
             "practices": practices,
             "totals": {
@@ -443,9 +478,11 @@ def build_bootstrap_data(period: str | None = None) -> dict[str, Any]:
             "users":            users,
             "uploads":          uploads,
             "period":           {
-                "current":  period or "all",
-                "options":  all_periods,
+                "current":         period or "all",
+                "options":         all_periods,
+                "last_complete":   last_complete_period,
             },
+            "data_freshness":   freshness,
             "optimisations":    [
                 {"code": o.code, "label": o.label, "short": o.short,
                  "default": o.default_savings, "applies": o.applies_to}

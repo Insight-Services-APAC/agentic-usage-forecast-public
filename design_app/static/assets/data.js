@@ -14,6 +14,8 @@
   const totals    = boot.totals || {};
   const VENDOR_SPLIT = boot.vendor_split || [];
   const BILLING   = boot.billing || {};
+  const FRESHNESS = boot.data_freshness || {};
+  const PERIOD    = boot.period || {};
 
   const VENDORS = {
     "copilot":     { label: "GitHub Copilot",  short: "Copilot",     color: "#5990f0" },
@@ -187,6 +189,7 @@
   window.AEUF = {
     PRACTICES, VENDORS, PLANS, MODELS, USERS, WEEKS, PRACTICE_ROLLUP, PLAN_MIX,
     OPTIMISATIONS, UPLOADS, VENDOR_SPLIT, BILLING,
+    BOOT: { data_freshness: FRESHNESS, period: PERIOD },
     totals,
     fmtUsd, fmtInt, fmtPct, fmtTokens,
     practiceById, userById, userModelSplit, userAgentSplit, userVendorSplit, userDaily,
