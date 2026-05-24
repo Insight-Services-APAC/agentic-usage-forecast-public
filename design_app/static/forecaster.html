@@ -278,11 +278,15 @@
         const ccUsers = u.vendors.includes("claude-code") ? 1 : 0;
         return { cp30, cc30, plans, cpUsers, ccUsers, total30: cp30 + cc30, user: u };
       } else {
+        // SUM the scoped users' actual spend — NOT org_totals × (us/all).
+        // The old proportional scaling assumed every user was average; for
+        // a scope with one heavy user (e.g. CTO = {Ada at $4,118/mo}) it
+        // produced 1/92 × org_totals ≈ $143, which made aggregate-CTO
+        // disagree with single-user-Ada by 30× on the same data.
         const pid = AEUFShell.getPractice();
         const us = pid === "all" ? A.USERS : A.USERS.filter(u => u.practice_id === pid);
-        const factor = us.length / Math.max(A.USERS.length, 1);
-        const cp30 = (A.totals.spend_copilot * factor) / dataMonths;
-        const cc30 = (A.totals.spend_cc      * factor) / dataMonths;
+        const cp30 = us.reduce((s, u) => s + (u.spend_copilot || 0), 0) / dataMonths;
+        const cc30 = us.reduce((s, u) => s + (u.spend_cc || 0), 0) / dataMonths;
         const plans = {};
         us.forEach(u => { if (u.plan_cc) plans[u.plan_cc] = (plans[u.plan_cc] || 0) + 1; });
         const cpUsers = us.filter(u => u.vendors.includes("copilot")).length;
@@ -505,7 +509,7 @@
       const scenarioWeekly = (fc.scenarioCopilot30d + fc.scenarioCc30d) * 7 / 30;
       C.projection(document.getElementById("projection"), history, scenarioWeekly, state.horizon);
 
-      // Assumptions
+      // Assumptions (UBB-only, no subscription billing modelled).
       const billingV = A.BILLING.vendors || {};
       const cpV = billingV.copilot;
       const ccV = billingV["claude-code"];
@@ -513,9 +517,11 @@
         <b>Run-rate basis</b>: 30 days of observed data scaled to ${state.horizon} day${state.horizon !== 1 ? 's' : ''} (${(state.horizon/30).toFixed(1)} months).
         <b>Tool-mix slider</b> re-allocates the combined total at dollar parity — same work, different tool.
         <b>Optimisations compound multiplicatively</b>: combined savings = 1 − Π(1 − sᵢ). R1–R6 apply to Claude Code only; Copilot's premium-request rate hides per-token economics.
-        <b>Current bill</b>: subscription model. ${cpV ? `${cpV.plan_label}: ${cpV.licence_count} seats × $${F.PLAN_PRICE.enterprise}/mo.` : ''} ${ccV ? `${ccV.plan_label}: ${ccV.licence_count} seats × subscription fee.` : ''} Valid until 2026-06-01.
-        <b>Usage-based bill</b>: licence fees + max(0, projected AICs − pooled allowance) × $0.01. Promo pool through 2026-09-01, then standard pool.
-        <b>Not yet modelled</b>: Anthropic 200k context tier, Claude Enterprise official rates (placeholder), time-varying usage.`;
+        <b>UBB total</b> = seat fees + max(0, projected AICs − pooled allotment) × $0.01.
+        ${cpV ? `<b>GitHub Copilot</b>: ${cpV.plan_label}, ${cpV.licence_count} seats × $${F.PLAN_PRICE.enterprise}/mo + org-pooled allotment of $${(cpV.pool_total_org_usd || 0).toLocaleString()}.` : ''}
+        ${ccV ? `<b>Claude Enterprise</b>: $0/seat + $0.01 per AI credit on ALL consumption (no included allotment).` : ''}
+        <b>Pool tiers</b>: promo $70/user (Jun–Aug 2026) → standard $39/user (from 1 Sep 2026).
+        <b>Not yet modelled</b>: time-varying usage curves, Anthropic 200k context tier surcharge, growth in user count over the forecast horizon.`;
 
       // R-card values
       renderOpts(b, fc);
