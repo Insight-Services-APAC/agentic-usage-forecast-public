@@ -327,12 +327,16 @@ def _emails_needing_practice(conn: duckdb.DuckDBPyConnection) -> list[str]:
 
 
 def _load_practice_leader_map(conn: duckdb.DuckDBPyConnection) -> dict[str, str]:
-    """Return ``leader_email → practice_slug`` for every practice with a
-    `manager_email` set. Lower-cased on the way out so matches are case-
-    insensitive end-to-end.
+    """Return ``leader_email → practice_slug`` from the practice_managers
+    join table. N managers per practice produce N entries that all point at
+    the same slug — the chain walker stops at the first match either way.
+
+    Lower-cased + trimmed defensively in case any old rows pre-date the
+    write-side normalisation (which already lowercases on insert).
     """
     rows = conn.execute(
-        "SELECT LOWER(manager_email), name FROM practices "
+        "SELECT LOWER(TRIM(manager_email)), practice_slug "
+        "FROM practice_managers "
         "WHERE manager_email IS NOT NULL AND TRIM(manager_email) <> ''"
     ).fetchall()
     return {r[0]: r[1] for r in rows if r[0]}

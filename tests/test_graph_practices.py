@@ -509,8 +509,8 @@ def test_sync_uses_manager_chain_when_dept_lookup_misses(conn, mapping):
     """End-to-end: dept='Services' (not in mapping) → falls through to manager chain."""
     # Seed a practice with manager_email
     conn.execute(
-        "UPDATE practices SET manager_email = ? WHERE name = ?",
-        ["babbage@x.com", "data-and-ai"],
+        "INSERT INTO practice_managers (practice_slug, manager_email) VALUES (?, ?)",
+        ["data-and-ai", "babbage@x.com"],
     )
     # Fixture has 2 distinct emails needing practice:
     #   ada@example.com (across 2 Copilot orgs, 2 rows)
@@ -556,8 +556,8 @@ def test_sync_uses_manager_chain_when_dept_lookup_misses(conn, mapping):
 def test_sync_layer_order_dept_mapping_wins_over_chain(conn, mapping):
     """If user's dept IS in the mapping, manager-chain is NOT walked (efficiency)."""
     conn.execute(
-        "UPDATE practices SET manager_email = ? WHERE name = ?",
-        ["babbage@x.com", "data-and-ai"],
+        "INSERT INTO practice_managers (practice_slug, manager_email) VALUES (?, ?)",
+        ["data-and-ai", "babbage@x.com"],
     )
     # Distinct emails in fixture: ada@example.com, aaron.bell@example.com
     # Both have direct dept match — no /manager calls should fire.

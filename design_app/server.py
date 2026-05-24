@@ -63,7 +63,11 @@ from aeuf.core.normalise import normalise
 from aeuf.core.pricing import refresh as pricing_refresh
 from aeuf.core.store import connect, ensure_events_schema, insert_events
 from aeuf.dashboard.lib.forecast import OPTIMISATIONS
-from design_app.auth import auth_middleware, require_admin  # noqa: E402
+from design_app.auth import (  # noqa: E402
+    auth_middleware,
+    get_user,
+    require_admin,
+)
 
 STATIC_DIR = Path(__file__).parent / "static"
 # AEUF_DB is set to /data/events.duckdb by the bicep — the Azure Files mount.
@@ -708,18 +712,61 @@ async def ingest_copilot(request: Request, file: UploadFile = File(...)) -> dict
             "cost": cost, "new_users": new_users}
 
 
-@app.post("/api/ingest/ccusage", dependencies=[Depends(require_admin)])
+@app.post("/api/ingest/ccusage")
 @limiter.limit("10/minute")
 async def ingest_ccusage(
     request: Request,
     file: UploadFile = File(...),
-    user_key: str = Form(...),
-    display_name: str = Form(...),
+    user_key: str | None = Form(None),
+    display_name: str | None = Form(None),
     plan_type: str = Form("max"),
-    practice: str = Form(...),
-    email: str = Form(""),
+    practice: str | None = Form(None),
+    email: str | None = Form(None),
 ) -> dict:
-    """Ingest a ccusage JSON via the existing adapter."""
+    """Ingest a ccusage JSON. Two paths based on the caller's role:
+
+    - **Admin**: full form-field override. user_key / display_name / practice
+      / email all come from the form. Used for bulk-uploading colleagues'
+      JSON files from one admin session.
+    - **Non-admin (any authenticated user)**: attribution is FORCED from the
+      caller's Entra principal regardless of what the form fields say.
+      user_key + display_name + email all come from the auth identity. The
+      practice field is honoured if supplied (the user may know their own
+      practice slug); admin override remains for cases where a user joins a
+      new practice and the admin reassigns.
+
+    Non-admin path is the self-service flow surfaced in the upload page's
+    "Upload your own Claude Code usage" card; admin path is "Bulk upload
+    on behalf of a teammate".
+
+    Plan tier defaults to `max` either way; admin or user can pick another
+    via the form (api / pro / max20 / max).
+    """
+    auth_user = get_user(request)
+    is_admin = auth_user.is_admin
+
+    if is_admin:
+        # Admin path requires the form fields (used to ingest a colleague's
+        # file with explicit attribution).
+        if not user_key or not display_name or not practice:
+            raise HTTPException(
+                400,
+                "admin upload requires user_key, display_name, and practice form fields",
+            )
+        # Normalise email — admin can clear by sending blank.
+        norm_email = (email or "").strip().lower() or None
+    else:
+        # Non-admin path: ignore form fields that would let a user impersonate.
+        # user_key comes from email (lowered local-part-only is too lossy; use
+        # the email itself so it's stable across renames and unambiguous).
+        if not auth_user.email:
+            raise HTTPException(401, "authenticated principal has no email")
+        user_key = auth_user.email
+        display_name = auth_user.name or auth_user.email
+        norm_email = auth_user.email.strip().lower()
+        # The user may know their practice — accept it. If they don't supply
+        # one, leave practice as-is (don't wipe a previously-assigned one).
+
     ingest_id = _new_ingest_id()
     upload_dir = UPLOAD_ROOT / ingest_id
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -734,28 +781,35 @@ async def ingest_ccusage(
         df = cc_ingest(target, actor=user_key, source=f"claude-code:{file.filename}:{ingest_id}")
         new_rows, _ = insert_events(conn, df, staging=f"staging_{ingest_id.replace('-', '_')}")
         cost = float(df["native_cost_usd"].sum())
-        # Cross-vendor identity: a Claude Code user collapses with their Copilot
-        # rows only when they share an SSO email. If the upload omits one, keep
-        # whatever the user already has so a re-ingest does not wipe it.
-        norm_email = email.strip().lower() or None
+        # Preserve previously-set email if the upload omitted it (e.g., a
+        # non-admin re-upload where get_user.email is still None for a corp
+        # principal without a verified mail claim — defensive).
         if norm_email is None:
             prev = conn.execute(
                 "SELECT email FROM users WHERE user_key = ? AND vendor = 'claude-code'",
                 [user_key],
             ).fetchone()
             norm_email = prev[0] if prev else None
+        # Preserve previously-set practice if non-admin upload didn't supply one.
+        effective_practice = practice
+        if not is_admin and not effective_practice:
+            prev = conn.execute(
+                "SELECT practice FROM users WHERE user_key = ? AND vendor = 'claude-code'",
+                [user_key],
+            ).fetchone()
+            effective_practice = prev[0] if prev else None
         upsert_user(
             conn,
             user_key=user_key, display_name=display_name,
             vendor="claude-code", actor_id=f"claude-code:_:{user_key}",
-            plan_type=plan_type, practice=practice, email=norm_email,
+            plan_type=plan_type, practice=effective_practice, email=norm_email,
         )
         record_ingest_run(
             conn, ingest_id=ingest_id, file_index=0,
             started_at=started, completed_at=datetime.now(),
             vendor="claude-code", file_name=file.filename, file_path=str(target),
             user_key=user_key, display_name=display_name,
-            plan_type=plan_type, practice=practice,
+            plan_type=plan_type, practice=effective_practice,
             rows_ingested=len(df), new_rows=new_rows,
             native_cost_usd=cost, status="success", error_msg=None,
         )
@@ -763,7 +817,11 @@ async def ingest_ccusage(
         normalise(conn)
     finally:
         conn.close()
-    return {"ingest_id": ingest_id, "rows": len(df), "new_rows": new_rows, "cost": cost}
+    return {
+        "ingest_id": ingest_id, "rows": len(df), "new_rows": new_rows,
+        "cost": cost, "self_service": not is_admin,
+        "attributed_to": user_key,
+    }
 
 
 @app.get("/api/bootstrap")
@@ -1422,44 +1480,136 @@ def admin_dept_mappings_delete(department: str) -> JSONResponse:
         conn.close()
 
 
-# ── Practices CRUD (currently: list + edit manager_email) ───────────────────
-class PracticeManagerPatch(BaseModel):
-    manager_email: str | None = None  # null clears the field
+# ── Practices CRUD — N managers per practice via practice_managers table ────
+class PracticeManagersPatch(BaseModel):
+    emails: list[str]  # atomic replace of the full list; empty list clears
 
 
 @app.get("/api/admin/practices", dependencies=[Depends(require_admin)])
 def admin_practices_list() -> JSONResponse:
-    """List every practice with its current manager_email + other admin-
-    relevant fields. Drives the Practices admin tab. Practices themselves
-    are seeded from data/practices.csv via ensure_identity_schema's one-
-    time migration; this endpoint is read + edit only (no create/delete
-    yet — practice slugs are referenced from too many places to safely
-    delete from the UI).
+    """List every practice with its current managers list (zero-or-more emails)
+    + other admin-relevant fields. Drives the Practices admin tab. Practices
+    themselves are seeded from data/practices.csv via ensure_identity_schema's
+    one-time migration; this endpoint is read + edit only (no create/delete
+    yet — practice slugs are referenced from too many places to safely delete
+    from the UI). Managers are loaded from the practice_managers join table.
     """
     conn = _get_conn()
     try:
+        # Single query: LEFT JOIN to pick up zero-manager practices too.
         rows = conn.execute(
-            "SELECT name, display_name, colour, owner_name, manager_email "
-            "FROM practices ORDER BY display_name"
+            "SELECT p.name, p.display_name, p.colour, p.owner_name, "
+            "       pm.manager_email "
+            "FROM practices p "
+            "LEFT JOIN practice_managers pm ON pm.practice_slug = p.name "
+            "ORDER BY p.display_name, pm.manager_email"
         ).fetchall()
-        return JSONResponse({"practices": [
-            {
-                "slug": r[0], "display_name": r[1], "colour": r[2],
-                "owner_name": r[3], "manager_email": r[4],
-            }
-            for r in rows
-        ]})
+        # Fold the join back into one-row-per-practice with a managers list.
+        out: dict[str, dict] = {}
+        for slug, display, colour, owner, mgr in rows:
+            if slug not in out:
+                out[slug] = {
+                    "slug": slug, "display_name": display, "colour": colour,
+                    "owner_name": owner, "managers": [],
+                }
+            if mgr:
+                out[slug]["managers"].append(mgr)
+        return JSONResponse({"practices": list(out.values())})
     finally:
         conn.close()
 
 
-@app.patch("/api/admin/practices/{slug}", dependencies=[Depends(require_admin)])
-def admin_practices_update_manager(slug: str, patch: PracticeManagerPatch) -> JSONResponse:
-    """Set or clear `manager_email` on one practice. The Graph practices
-    sync's manager-chain walk consumes this; without it the practice has
-    no membership tree to attribute against.
+# ── DANGER zone: typed-confirm full-data wipe ───────────────────────────────
+_DANGER_RESET_PHRASE = "WIPE_ALL_DATA"  # client must echo this literally
+
+
+class DangerResetRequest(BaseModel):
+    confirm: str   # must equal _DANGER_RESET_PHRASE
+    scope:   str   # "events" | "users" | "ingest_log" | "all"
+
+
+@app.post("/api/admin/danger/reset", dependencies=[Depends(require_admin)])
+@limiter.limit("3/minute")
+def admin_danger_reset(request: Request, req: DangerResetRequest) -> JSONResponse:
+    """Wipe selected tables. Admin-only, rate-limited, typed-confirm.
+
+    Scopes:
+      events     — DELETE FROM events (rows preserved in users, mappings, etc.)
+      users      — DELETE FROM users AND events (events join on user actor_id)
+      ingest_log — DELETE FROM ingest_runs + identity_sync_log
+      all        — events + users + ingest_log + uploads dir contents
+
+    The typed `confirm` field defends against accidental fat-finger calls
+    (the client MUST send the literal string \"WIPE_ALL_DATA\"). Practices,
+    bu_role_mapping, department_to_practice, pricing are NEVER touched —
+    those are admin-curated config, not ingested data.
     """
-    email = (patch.manager_email or "").strip().lower() or None
+    if req.confirm != _DANGER_RESET_PHRASE:
+        raise HTTPException(
+            400,
+            f"confirm field must equal {_DANGER_RESET_PHRASE!r} — refusing destructive op",
+        )
+    scope = req.scope.strip().lower()
+    if scope not in ("events", "users", "ingest_log", "all"):
+        raise HTTPException(400, f"invalid scope {scope!r}; must be events|users|ingest_log|all")
+
+    conn = _get_rw_conn()
+    counts: dict[str, int] = {}
+    try:
+        if scope in ("events", "users", "all"):
+            n = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            conn.execute("DELETE FROM events")
+            counts["events"] = int(n)
+        if scope in ("users", "all"):
+            n = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            conn.execute("DELETE FROM users")
+            counts["users"] = int(n)
+        if scope in ("ingest_log", "all"):
+            n = conn.execute("SELECT COUNT(*) FROM ingest_runs").fetchone()[0]
+            conn.execute("DELETE FROM ingest_runs")
+            counts["ingest_runs"] = int(n)
+            n = conn.execute("SELECT COUNT(*) FROM identity_sync_log").fetchone()[0]
+            conn.execute("DELETE FROM identity_sync_log")
+            counts["identity_sync_log"] = int(n)
+        if scope == "all":
+            # Best-effort wipe of the uploads scratch dir; missing dir is fine.
+            try:
+                import shutil
+                if UPLOAD_ROOT.exists():
+                    shutil.rmtree(UPLOAD_ROOT)
+                    UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+                    counts["uploads_dir"] = 1
+            except OSError as e:
+                log.warning("danger reset: uploads dir cleanup failed: %s", e)
+    finally:
+        conn.close()
+    log.warning(
+        "DANGER RESET executed: scope=%s by admin=%s counts=%s",
+        scope, get_user(request).email, counts,
+    )
+    return JSONResponse({"scope": scope, "deleted": counts})
+
+
+@app.put("/api/admin/practices/{slug}/managers", dependencies=[Depends(require_admin)])
+def admin_practices_replace_managers(slug: str, patch: PracticeManagersPatch) -> JSONResponse:
+    """Atomic replace of the full manager list for one practice.
+
+    Body: `{"emails": ["sandra@example.com", "lesley@example.com"]}`.
+    Empty list clears all managers (practice still exists; just has zero
+    leaders for the chain walk — same effect as never setting one).
+
+    Atomicity matters because the UI shows the list as chips and the user
+    expects a save to reflect EXACTLY what they typed, not a diff against
+    server state. Truncate + insert keeps the contract simple.
+    """
+    # Normalise: lowercase, strip, deduplicate, drop blanks
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in patch.emails:
+        email = (raw or "").strip().lower()
+        if email and email not in seen:
+            seen.add(email)
+            cleaned.append(email)
     conn = _get_rw_conn()
     try:
         existing = conn.execute(
@@ -1468,9 +1618,14 @@ def admin_practices_update_manager(slug: str, patch: PracticeManagerPatch) -> JS
         if not existing:
             raise HTTPException(404, f"no practice with slug {slug!r}")
         conn.execute(
-            "UPDATE practices SET manager_email = ? WHERE name = ?",
-            [email, slug],
+            "DELETE FROM practice_managers WHERE practice_slug = ?", [slug],
         )
-        return JSONResponse({"slug": slug, "manager_email": email})
+        if cleaned:
+            conn.executemany(
+                "INSERT INTO practice_managers (practice_slug, manager_email) "
+                "VALUES (?, ?)",
+                [(slug, e) for e in cleaned],
+            )
+        return JSONResponse({"slug": slug, "managers": cleaned})
     finally:
         conn.close()

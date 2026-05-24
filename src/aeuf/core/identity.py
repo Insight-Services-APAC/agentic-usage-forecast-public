@@ -80,20 +80,56 @@ def practices_ddl(table: str = "practices") -> str:
         "    name           VARCHAR NOT NULL PRIMARY KEY,\n"
         "    display_name   VARCHAR NOT NULL,\n"
         "    colour         VARCHAR,\n"
-        "    owner_name     VARCHAR,\n"
-        # SSO email of the practice manager — drives the Graph practices
-        # sync's manager-chain walk. Optional; when NULL, the sync will only
-        # match users via direct department_to_practice mappings.
-        "    manager_email  VARCHAR\n"
+        "    owner_name     VARCHAR\n"
         ");"
     )
 
 
-def ensure_practices_manager_email_column(conn: duckdb.DuckDBPyConnection) -> None:
-    """Idempotent migration: add manager_email to an existing practices table."""
+def practice_managers_ddl(table: str = "practice_managers") -> str:
+    """N managers per practice (e.g., Sandra + Lesley both run Sales).
+    Drives the Graph practices sync's manager-chain walk — every email in
+    this table is a known leader; the walker matches any user whose chain
+    reaches one of them.
+
+    PK is (practice_slug, manager_email) so the same email could in theory
+    appear under multiple practices (e.g., a leader who runs two teams);
+    that's permitted by the schema but the walker stops at the first hit
+    so practical resolution is first-match-wins. Admin avoids this case
+    by curating the table.
+    """
+    return (
+        f"CREATE TABLE IF NOT EXISTS {table} (\n"
+        "    practice_slug   VARCHAR NOT NULL,\n"
+        "    manager_email   VARCHAR NOT NULL,\n"
+        "    created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,\n"
+        "    PRIMARY KEY (practice_slug, manager_email)\n"
+        ");"
+    )
+
+
+def ensure_practice_managers_migration(conn: duckdb.DuckDBPyConnection) -> None:
+    """One-time migration: copy any practices.manager_email rows into
+    practice_managers, then drop the old column. Idempotent (re-runs are
+    no-ops once practices.manager_email is gone).
+
+    Without this, a deploy of PR #17 onto a DB that has PR #15's schema
+    would lose Ada's manually-set per-practice leaders. With the
+    migration, the existing 7 single-manager rows seed practice_managers,
+    then the old column goes.
+    """
     cols = {r[1] for r in conn.execute("PRAGMA table_info(practices)").fetchall()}
     if "manager_email" not in cols:
-        conn.execute("ALTER TABLE practices ADD COLUMN manager_email VARCHAR")
+        return  # already migrated (or fresh DB that never had the column)
+    # Copy non-NULL/non-blank manager_emails into the join table, lowercased.
+    conn.execute(
+        "INSERT INTO practice_managers (practice_slug, manager_email) "
+        "SELECT name, LOWER(TRIM(manager_email)) "
+        "FROM practices "
+        "WHERE manager_email IS NOT NULL AND TRIM(manager_email) <> '' "
+        "ON CONFLICT DO NOTHING"
+    )
+    # DuckDB supports DROP COLUMN since 0.10 — safe in our pinned version.
+    conn.execute("ALTER TABLE practices DROP COLUMN manager_email")
 
 
 def ingest_runs_ddl(table: str = "ingest_runs") -> str:
@@ -155,7 +191,10 @@ def ensure_identity_schema(conn: duckdb.DuckDBPyConnection) -> None:
     conn.execute(users_ddl())
     ensure_users_email_column(conn)
     conn.execute(practices_ddl())
-    ensure_practices_manager_email_column(conn)
+    # practice_managers (N managers per practice) — created BEFORE the
+    # migration step so that step can INSERT into it.
+    conn.execute(practice_managers_ddl())
+    ensure_practice_managers_migration(conn)
     conn.execute(ingest_runs_ddl())
     conn.execute(identity_sync_log_ddl())
     conn.execute(UNIFIED_VIEW_SQL)
@@ -298,9 +337,12 @@ def load_practices_csv(conn: duckdb.DuckDBPyConnection, path: Path | str) -> int
     """Load practices.csv into the practices table (truncate-and-replace).
 
     Optional columns: `colour` (hex string for charts), `owner_name`, and
-    `manager_email` (SSO email of the practice manager — used by the Graph
-    practices sync's manager-chain walk). All columns beyond name +
-    display_name are optional and default to NULL.
+    `manager_emails` (semicolon-separated list of SSO emails — practice
+    managers used by the Graph practices sync's chain walk). Back-compat:
+    the singular `manager_email` column is also accepted and treated as a
+    single-element list. All columns beyond name + display_name are
+    optional. The managers list is loaded into `practice_managers`, NOT
+    a column on `practices`.
     """
     conn.execute("DELETE FROM practices")
     with open(path, encoding="utf-8") as f:
@@ -309,19 +351,34 @@ def load_practices_csv(conn: duckdb.DuckDBPyConnection, path: Path | str) -> int
     if not rows:
         return 0
     conn.executemany(
-        "INSERT INTO practices (name, display_name, colour, owner_name, manager_email) "
-        "VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO practices (name, display_name, colour, owner_name) "
+        "VALUES (?, ?, ?, ?)",
         [
             (
                 r["name"],
                 r["display_name"],
                 (r.get("colour") or "").strip() or None,
                 r.get("owner_name") or None,
-                (r.get("manager_email") or "").strip().lower() or None,
             )
             for r in rows
         ],
     )
+    # Refresh managers from the CSV. Truncate-and-replace for practices
+    # named in this CSV so re-loading from CSV gives deterministic state.
+    conn.execute("DELETE FROM practice_managers")
+    mgr_rows: list[tuple[str, str]] = []
+    for r in rows:
+        raw = r.get("manager_emails") or r.get("manager_email") or ""
+        for chunk in raw.replace(",", ";").split(";"):
+            email = chunk.strip().lower()
+            if email:
+                mgr_rows.append((r["name"], email))
+    if mgr_rows:
+        conn.executemany(
+            "INSERT INTO practice_managers (practice_slug, manager_email) "
+            "VALUES (?, ?) ON CONFLICT DO NOTHING",
+            mgr_rows,
+        )
     return len(rows)
 
 

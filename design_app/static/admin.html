@@ -140,7 +140,7 @@
 
     <!-- ─────────────────────── Files &amp; data tab ────────────────────── -->
     <section class="pane" id="pane-files">
-      <div class="card">
+      <div class="card mb-4">
         <div class="admin-toolbar">
           <span class="text-muted text-sm">All ingests recorded in <code>ingest_runs</code>.</span>
         </div>
@@ -153,6 +153,33 @@
             <tbody></tbody>
           </table>
         </div>
+      </div>
+
+      <!-- Danger zone — wipe ingested data when state is broken or test-data needs purging -->
+      <div class="card" style="border: 1px solid var(--error); background: linear-gradient(180deg, rgba(220,38,38,0.04), transparent);">
+        <details>
+          <summary style="cursor:pointer; padding: 8px 4px; font-weight: 700; color: var(--error);">
+            ⚠ Danger zone — wipe ingested data
+          </summary>
+          <div style="padding: 14px 4px;">
+            <p class="text-sm text-muted" style="margin-bottom: 14px;">
+              Wipes ingested events/users from the DB. Configuration tables
+              (practices, mappings, pricing, licences) are <strong>never</strong>
+              touched. Type the exact phrase to enable the button.
+            </p>
+            <div class="admin-toolbar">
+              <select class="input" id="danger-scope" style="max-width: 220px;">
+                <option value="events">events only (keep users + mappings)</option>
+                <option value="users">users + events (keep mappings)</option>
+                <option value="ingest_log">ingest_runs + sync_log only</option>
+                <option value="all">ALL: events + users + ingest_log + uploads</option>
+              </select>
+              <input class="input" id="danger-confirm" placeholder='Type WIPE_ALL_DATA to enable' style="min-width: 280px; font-family: 'Cascadia Code', monospace;">
+              <button class="btn" id="danger-btn" disabled style="background: var(--error); color: white; opacity: 0.4; cursor: not-allowed;">Wipe</button>
+            </div>
+            <div id="danger-result" class="text-xs" style="margin-top: 10px;"></div>
+          </div>
+        </details>
       </div>
     </section>
 
@@ -583,6 +610,48 @@
         else toast('Delete failed', 'error');
       }
     });
+
+    // ── Danger zone — typed-confirm wipe ────────────────────────────────
+    const DANGER_PHRASE = 'WIPE_ALL_DATA';
+    const dangerInput = document.getElementById('danger-confirm');
+    const dangerBtn = document.getElementById('danger-btn');
+    if (dangerInput && dangerBtn) {
+      dangerInput.addEventListener('input', () => {
+        const enabled = dangerInput.value.trim() === DANGER_PHRASE;
+        dangerBtn.disabled = !enabled;
+        dangerBtn.style.opacity = enabled ? '1' : '0.4';
+        dangerBtn.style.cursor = enabled ? 'pointer' : 'not-allowed';
+      });
+      dangerBtn.addEventListener('click', async () => {
+        const scope = document.getElementById('danger-scope').value;
+        const out = document.getElementById('danger-result');
+        if (!confirm(`REALLY wipe ${scope}? This is irreversible.`)) return;
+        dangerBtn.disabled = true;
+        try {
+          const r = await fetch('/api/admin/danger/reset', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ confirm: DANGER_PHRASE, scope }),
+          });
+          const j = await r.json();
+          if (r.ok) {
+            const counts = Object.entries(j.deleted || {})
+              .map(([k, v]) => `${esc(k)}: ${v}`).join(', ');
+            out.innerHTML = `<span style="color:var(--success);">✓ Wiped ${esc(scope)} — ${esc(counts)}</span>`;
+            toast('Wipe complete');
+            dangerInput.value = '';
+            dangerBtn.disabled = true;
+            dangerBtn.style.opacity = '0.4';
+            loadIngests();
+          } else {
+            out.innerHTML = `<span style="color:var(--error);">✗ ${esc(j.detail || 'wipe failed')}</span>`;
+          }
+        } finally {
+          if (dangerInput.value.trim() === DANGER_PHRASE) {
+            dangerBtn.disabled = false;
+          }
+        }
+      });
+    }
 
     // ── Pricing tab ────────────────────────────────────────────────────
     async function loadPricing() {
@@ -1070,33 +1139,52 @@
       }
     });
 
-    // ── Practices CRUD (manager_email edit) ─────────────────────────────
+    // ── Practices CRUD — multi-manager list editor ──────────────────────
+    // Renders each practice as a row with a textarea (one email per line)
+    // and a Save button. Save sends the full list via PUT — backend does
+    // atomic replace + dedup + normalisation.
     async function loadPractices() {
       const data = await fetch('/api/admin/practices').then(r => r.json());
       const tbody = document.querySelector('#practices-table tbody');
       tbody.innerHTML = (data.practices || []).map(p => `
         <tr data-slug="${esc(p.slug)}">
-          <td><code style="font-size:0.82rem;">${esc(p.slug)}</code></td>
-          <td>${esc(p.display_name)}</td>
-          <td><input class="input" type="email" data-prac-mgr style="font-size:0.84rem;padding:5px 8px;min-width:240px;" value="${esc(p.manager_email || '')}" placeholder="manager@example.com"></td>
-          <td><button class="btn btn-ghost btn-sm" data-prac-save>Save</button></td>
+          <td style="vertical-align:top;padding-top:10px;"><code style="font-size:0.82rem;">${esc(p.slug)}</code></td>
+          <td style="vertical-align:top;padding-top:10px;">${esc(p.display_name)}</td>
+          <td>
+            <textarea class="input" data-prac-mgrs rows="${Math.max(2, (p.managers || []).length + 1)}"
+              style="font-size:0.82rem;padding:6px 8px;min-width:280px;font-family:'Cascadia Code',monospace;"
+              placeholder="one email per line, e.g.&#10;sandra@example.com&#10;lesley@example.com">${esc((p.managers || []).join('\n'))}</textarea>
+            <div class="text-xs text-muted" style="margin-top:3px;">${(p.managers || []).length} manager${(p.managers || []).length !== 1 ? 's' : ''}</div>
+          </td>
+          <td style="vertical-align:top;padding-top:10px;"><button class="btn btn-ghost btn-sm" data-prac-save>Save</button></td>
         </tr>`).join('') || `<tr><td colspan="4" class="text-muted text-sm" style="padding:18px;text-align:center;">No practices yet — seed via bulk_setup or first-run auto-seed.</td></tr>`;
+
       tbody.querySelectorAll('[data-prac-save]').forEach(btn => {
         btn.addEventListener('click', async () => {
           const tr = btn.closest('tr');
           const slug = tr.dataset.slug;
-          const email = tr.querySelector('[data-prac-mgr]').value.trim();
+          const raw = tr.querySelector('[data-prac-mgrs]').value;
+          // Split on newlines + commas + semicolons, trim, drop empties.
+          // Backend dedups + lowercases; we just send the user's intent.
+          const emails = raw.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
           const out = document.getElementById('practices-result');
-          const r = await fetch('/api/admin/practices/' + encodeURIComponent(slug), {
-            method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ manager_email: email || null }),
-          });
-          const j = await r.json();
-          if (r.ok) {
-            out.innerHTML = `<span style="color:var(--success);">✓ ${esc(slug)} manager: ${esc(j.manager_email || '(cleared)')}</span>`;
-            toast('Saved');
-          } else {
-            out.innerHTML = `<span style="color:var(--error);">✗ ${esc(j.detail || 'save failed')}</span>`;
+          btn.disabled = true;
+          try {
+            const r = await fetch('/api/admin/practices/' + encodeURIComponent(slug) + '/managers', {
+              method: 'PUT', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ emails }),
+            });
+            const j = await r.json();
+            if (r.ok) {
+              const n = (j.managers || []).length;
+              out.innerHTML = `<span style="color:var(--success);">✓ ${esc(slug)}: ${n} manager${n !== 1 ? 's' : ''} saved</span>`;
+              toast('Saved');
+              loadPractices();  // re-render to show normalised values
+            } else {
+              out.innerHTML = `<span style="color:var(--error);">✗ ${esc(j.detail || 'save failed')}</span>`;
+            }
+          } finally {
+            btn.disabled = false;
           }
         });
       });

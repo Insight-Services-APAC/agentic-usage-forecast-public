@@ -86,15 +86,56 @@ def test_ingest_copilot_requires_admin_viewer_gets_403(app_with_isolated_db):
     assert resp.status_code == 403, f"viewer should be 403, got {resp.status_code}: {resp.text}"
 
 
-def test_ingest_ccusage_requires_admin_viewer_gets_403(app_with_isolated_db):
-    client = TestClient(app_with_isolated_db)
+_CCUSAGE_MINIMAL = (Path(__file__).parent / "fixtures" / "claude_code_minimal.json").read_bytes()
+
+
+def test_ingest_ccusage_self_service_viewer_attribution_forced_from_auth(app_with_isolated_db):
+    """Non-admin uploaders get attribution FORCED from their auth principal.
+    They cannot impersonate someone else even if they send form fields."""
+    client = TestClient(app_with_isolated_db, raise_server_exceptions=False)
+    # Viewer attempts to upload a ccusage file but sends Alice's identity in
+    # the form. The server must IGNORE the form fields and use the viewer's
+    # own email + display name from the X-MS-CLIENT-PRINCIPAL header.
     resp = client.post(
         "/api/ingest/ccusage",
         headers=_principal_header("viewer@example.com", [ROLE_VIEWER]),
         data={"user_key": "alice", "display_name": "Alice", "practice": "ops"},
-        files={"file": ("ccusage.json", b"[]", "application/json")},
+        files={"file": ("ccusage.json", _CCUSAGE_MINIMAL, "application/json")},
     )
-    assert resp.status_code == 403
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["self_service"] is True
+    assert body["attributed_to"] == "viewer@example.com", \
+        "non-admin form-field impersonation must be ignored"
+
+
+def test_ingest_ccusage_admin_requires_form_fields(app_with_isolated_db):
+    """Admin uploads on behalf of teammates — must provide attribution explicitly."""
+    client = TestClient(app_with_isolated_db, raise_server_exceptions=False)
+    admin_h = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    # Missing user_key → 400 with explanation
+    resp = client.post(
+        "/api/ingest/ccusage", headers=admin_h,
+        files={"file": ("ccusage.json", _CCUSAGE_MINIMAL, "application/json")},
+    )
+    assert resp.status_code == 400
+    assert "user_key" in resp.json()["detail"]
+
+
+def test_ingest_ccusage_admin_full_attribution_path(app_with_isolated_db):
+    """Admin path: full form override works, self_service flag is False."""
+    client = TestClient(app_with_isolated_db, raise_server_exceptions=False)
+    admin_h = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    resp = client.post(
+        "/api/ingest/ccusage", headers=admin_h,
+        data={"user_key": "alice", "display_name": "Alice", "practice": "ops",
+              "email": "alice@x.com"},
+        files={"file": ("ccusage.json", _CCUSAGE_MINIMAL, "application/json")},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["self_service"] is False
+    assert body["attributed_to"] == "alice"
 
 
 def test_ingest_unauthenticated_gets_401(app_with_isolated_db):
@@ -415,40 +456,62 @@ def test_practices_list_returns_seeded_practices(app_with_isolated_db):
     assert r.json() == {"practices": []}
 
 
-def test_practices_patch_sets_manager_email(app_with_isolated_db):
-    """Seed one practice, PATCH its manager_email, GET shows the new value."""
+def test_practices_put_managers_replaces_list_atomically(app_with_isolated_db):
+    """PUT replaces the full list. Second save reflects the LAST input."""
     _seed_practice(app_with_isolated_db, "ops")
     client = TestClient(app_with_isolated_db)
     admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
 
-    r = client.patch("/api/admin/practices/ops", headers=admin,
-                     json={"manager_email": "ALICE@x.com"})
+    r = client.put("/api/admin/practices/ops/managers", headers=admin,
+                   json={"emails": ["ALICE@x.com", "Bob@x.com"]})
     assert r.status_code == 200
-    assert r.json() == {"slug": "ops", "manager_email": "alice@x.com"}  # lowercased
+    body = r.json()
+    assert body["slug"] == "ops"
+    assert sorted(body["managers"]) == ["alice@x.com", "bob@x.com"]
 
     r = client.get("/api/admin/practices", headers=admin)
     row = next(p for p in r.json()["practices"] if p["slug"] == "ops")
-    assert row["manager_email"] == "alice@x.com"
+    assert sorted(row["managers"]) == ["alice@x.com", "bob@x.com"]
+
+    # Second save with a different list — REPLACES, doesn't append
+    r = client.put("/api/admin/practices/ops/managers", headers=admin,
+                   json={"emails": ["charlie@x.com"]})
+    assert r.status_code == 200
+    assert r.json()["managers"] == ["charlie@x.com"]
+    r = client.get("/api/admin/practices", headers=admin)
+    row = next(p for p in r.json()["practices"] if p["slug"] == "ops")
+    assert row["managers"] == ["charlie@x.com"]
 
 
-def test_practices_patch_can_clear_manager_email(app_with_isolated_db):
-    """null/empty in the patch body clears the column."""
+def test_practices_put_managers_empty_list_clears_all(app_with_isolated_db):
+    """PUT with [] removes every manager for that practice."""
     _seed_practice(app_with_isolated_db, "ops")
     client = TestClient(app_with_isolated_db)
     admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
-    client.patch("/api/admin/practices/ops", headers=admin,
-                 json={"manager_email": "alice@x.com"})
-    r = client.patch("/api/admin/practices/ops", headers=admin,
-                     json={"manager_email": ""})
+    client.put("/api/admin/practices/ops/managers", headers=admin,
+               json={"emails": ["alice@x.com"]})
+    r = client.put("/api/admin/practices/ops/managers", headers=admin,
+                   json={"emails": []})
     assert r.status_code == 200
-    assert r.json()["manager_email"] is None
+    assert r.json()["managers"] == []
 
 
-def test_practices_patch_404_unknown_slug(app_with_isolated_db):
+def test_practices_put_managers_dedup_and_normalise(app_with_isolated_db):
+    """Whitespace, case-variants, and dupes collapse to a single normalised entry."""
+    _seed_practice(app_with_isolated_db, "ops")
     client = TestClient(app_with_isolated_db)
     admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
-    r = client.patch("/api/admin/practices/does-not-exist", headers=admin,
-                     json={"manager_email": "x@x.com"})
+    r = client.put("/api/admin/practices/ops/managers", headers=admin,
+                   json={"emails": ["  ALICE@x.com ", "alice@x.com", "ALICE@X.COM", ""]})
+    assert r.status_code == 200
+    assert r.json()["managers"] == ["alice@x.com"]
+
+
+def test_practices_put_managers_404_unknown_slug(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.put("/api/admin/practices/does-not-exist/managers", headers=admin,
+                   json={"emails": ["x@x.com"]})
     assert r.status_code == 404
 
 
@@ -456,5 +519,128 @@ def test_practices_endpoints_require_admin(app_with_isolated_db):
     client = TestClient(app_with_isolated_db)
     viewer = _principal_header("viewer@x.com", [ROLE_VIEWER])
     assert client.get("/api/admin/practices", headers=viewer).status_code == 403
-    assert client.patch("/api/admin/practices/ops", headers=viewer,
-                        json={"manager_email": "x@x.com"}).status_code == 403
+    assert client.put("/api/admin/practices/ops/managers", headers=viewer,
+                      json={"emails": ["x@x.com"]}).status_code == 403
+
+
+# ── Danger reset — admin gate + typed-confirm + scope behaviour ─────────────
+def test_danger_reset_requires_admin(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    viewer = _principal_header("viewer@x.com", [ROLE_VIEWER])
+    r = client.post("/api/admin/danger/reset", headers=viewer,
+                    json={"confirm": "WIPE_ALL_DATA", "scope": "events"})
+    assert r.status_code == 403
+
+
+def test_danger_reset_requires_typed_confirm(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.post("/api/admin/danger/reset", headers=admin,
+                    json={"confirm": "wipe_all_data", "scope": "events"})  # wrong case
+    assert r.status_code == 400
+    assert "WIPE_ALL_DATA" in r.json()["detail"]
+
+
+def test_danger_reset_rejects_invalid_scope(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.post("/api/admin/danger/reset", headers=admin,
+                    json={"confirm": "WIPE_ALL_DATA", "scope": "everything"})
+    assert r.status_code == 400
+
+
+def test_danger_reset_events_scope_wipes_events_only(app_with_isolated_db):
+    """scope=events deletes events but preserves users + ingest_runs."""
+    from design_app import server as server_mod
+    # Seed: 1 user, 1 event, 1 ingest_run
+    conn = server_mod._get_rw_conn()
+    try:
+        conn.execute(
+            "INSERT INTO users (user_key, display_name, vendor, actor_id, plan_type, practice, email) "
+            "VALUES ('u1', 'U1', 'copilot', 'copilot:_:u1', 'enterprise', 'cto', NULL)"
+        )
+        conn.execute(
+            "INSERT INTO events (event_date, vendor, product, agent_kind, model, sku, "
+            "actor_id, source, native_cost_usd, source_row_hash) "
+            "VALUES ('2026-01-01', 'copilot', 'p', 'k', 'm', 's', 'copilot:_:u1', 'test', 1.0, 'h1')"
+        )
+        conn.execute(
+            "INSERT INTO ingest_runs (ingest_id, file_index, started_at, vendor, file_name, "
+            "file_path, status) VALUES ('ing1', 0, CURRENT_TIMESTAMP, 'copilot', 'x.csv', '/tmp/x.csv', 'success')"
+        )
+    finally:
+        conn.close()
+
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.post("/api/admin/danger/reset", headers=admin,
+                    json={"confirm": "WIPE_ALL_DATA", "scope": "events"})
+    assert r.status_code == 200, r.text
+    deleted = r.json()["deleted"]
+    assert deleted == {"events": 1}
+
+    conn = server_mod._get_conn()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1  # preserved
+        assert conn.execute("SELECT COUNT(*) FROM ingest_runs").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_danger_reset_users_scope_wipes_users_and_events(app_with_isolated_db):
+    """scope=users deletes users AND events (events join on user actor_id)."""
+    from design_app import server as server_mod
+    conn = server_mod._get_rw_conn()
+    try:
+        conn.execute(
+            "INSERT INTO users (user_key, display_name, vendor, actor_id, plan_type, practice, email) "
+            "VALUES ('u1', 'U1', 'copilot', 'copilot:_:u1', 'enterprise', 'cto', NULL)"
+        )
+        conn.execute(
+            "INSERT INTO events (event_date, vendor, product, agent_kind, model, sku, "
+            "actor_id, source, native_cost_usd, source_row_hash) "
+            "VALUES ('2026-01-01', 'copilot', 'p', 'k', 'm', 's', 'copilot:_:u1', 'test', 1.0, 'h1')"
+        )
+    finally:
+        conn.close()
+
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.post("/api/admin/danger/reset", headers=admin,
+                    json={"confirm": "WIPE_ALL_DATA", "scope": "users"})
+    assert r.status_code == 200
+    deleted = r.json()["deleted"]
+    assert deleted == {"events": 1, "users": 1}
+
+
+def test_danger_reset_never_touches_config_tables(app_with_isolated_db):
+    """Practices, bu_role_mapping, department_to_practice, pricing — UNTOUCHED."""
+    from design_app import server as server_mod
+    _seed_practice(app_with_isolated_db, "ops")
+    conn = server_mod._get_rw_conn()
+    try:
+        conn.execute(
+            "INSERT INTO bu_role_mapping (email_lower, email, practice) "
+            "VALUES ('alice@x.com', 'alice@x.com', 'ops')"
+        )
+        conn.execute(
+            "INSERT INTO department_to_practice (department_lower, department, practice_slug) "
+            "VALUES ('ai apps', 'AI Apps', 'ops')"
+        )
+    finally:
+        conn.close()
+
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.post("/api/admin/danger/reset", headers=admin,
+                    json={"confirm": "WIPE_ALL_DATA", "scope": "all"})
+    assert r.status_code == 200
+
+    conn = server_mod._get_conn()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM practices").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM bu_role_mapping").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM department_to_practice").fetchone()[0] == 1
+    finally:
+        conn.close()
