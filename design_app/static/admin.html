@@ -569,7 +569,16 @@
               style="font-size:0.78rem;padding:4px 8px;min-width:180px;"
               value="${esc(u.email || '')}" placeholder="alice@example.com">
           </td>
-          <td><code style="font-size:0.74rem;color:var(--t-muted);">${esc(u.plans || '—')}</code></td>
+          <td>
+            ${u.vendors.includes('claude-code') ? `
+              <select class="input" data-field="plan_type_cc" style="font-size:0.78rem;padding:4px 8px;min-width:130px;" title="Claude plan tier">
+                <option value="pro"   ${u.plan_type_cc === 'pro'   ? 'selected' : ''}>Pro · $20</option>
+                <option value="max"   ${u.plan_type_cc === 'max'   ? 'selected' : ''}>Max · $100</option>
+                <option value="max20" ${u.plan_type_cc === 'max20' ? 'selected' : ''}>Max 20 · $200</option>
+                <option value="api"   ${u.plan_type_cc === 'api'   ? 'selected' : ''}>API · usage</option>
+              </select>
+            ` : `<code style="font-size:0.74rem;color:var(--t-muted);" title="Plans inferred from upload">${esc(u.plans || '—')}</code>`}
+          </td>
           <td>${u.vendors.map(v => `<span class="pill ${v==='copilot'?'indigo':'magenta'}">${esc(v)}</span>`).join("")}</td>
           <td class="right num">${(u.events || 0).toLocaleString()}</td>
           <td class="right num">${fmtUsd(u.spend_total)}</td>
@@ -603,14 +612,32 @@
           practice:     tr.querySelector('[data-field="practice"]').value || null,
           email:        tr.querySelector('[data-field="email"]').value.trim(),
         };
+        // Save 1: shared fields (display_name / practice / email) — applies
+        // to every underlying row.
         const r = await fetch(url, {
           method: 'PATCH', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         });
-        if (r.ok) {
+        // Save 2 (conditional): Claude plan tier — scoped to the claude-code
+        // vendor row only so Copilot's 'enterprise' plan isn't corrupted.
+        const planSel = tr.querySelector('[data-field="plan_type_cc"]');
+        let planResult = { ok: true, updated: 0 };
+        if (planSel) {
+          const pr = await fetch(url, {
+            method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ plan_type: planSel.value, vendor: 'claude-code' }),
+          });
+          planResult.ok = pr.ok;
+          if (pr.ok) {
+            const pj = await pr.json().catch(() => ({}));
+            planResult.updated = pj.updated_rows || 1;
+          }
+        }
+        if (r.ok && planResult.ok) {
           const j = await r.json().catch(() => ({}));
           const n = j.updated_rows || 1;
-          toast(`Saved (${n} row${n !== 1 ? 's' : ''})`);
+          const planNote = planSel ? ` · Claude plan → ${planSel.value}` : '';
+          toast(`Saved (${n} row${n !== 1 ? 's' : ''})${planNote}`);
           loadUsers();
         } else {
           toast('Save failed', 'error');

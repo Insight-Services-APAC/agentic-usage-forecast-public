@@ -3,13 +3,14 @@
    <header id="app-nav"></header> at the top of <body>. */
 (function () {
   const PAGES = [
-    { key: "enterprise", label: "Overview",  href: "enterprise.html" },
-    { key: "users",      label: "Users",     href: "users.html" },
-    { key: "practices",  label: "Business Units", href: "practices.html" },
-    { key: "forecaster", label: "Forecaster", href: "forecaster.html" },
-    { key: "comparison", label: "Compare",   href: "comparison.html" },
-    { key: "upload",     label: "Upload",    href: "upload.html" },
-    { key: "admin",      label: "Admin",     href: "admin.html" },
+    { key: "enterprise",    label: "Overview",       href: "enterprise.html" },
+    { key: "cost-analysis", label: "Cost Analysis",  href: "cost-analysis.html" },
+    { key: "users",         label: "Users",          href: "users.html" },
+    { key: "practices",     label: "Business Units", href: "practices.html" },
+    { key: "forecaster",    label: "Forecaster",     href: "forecaster.html" },
+    { key: "comparison",    label: "Compare",        href: "comparison.html" },
+    { key: "upload",        label: "Upload",         href: "upload.html" },
+    { key: "admin",         label: "Admin",          href: "admin.html" },
   ];
 
   function getPeriodFromUrl() {

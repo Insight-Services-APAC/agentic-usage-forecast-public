@@ -1102,6 +1102,11 @@ class UserPatch(BaseModel):
     plan_type:    str | None = None
     practice:     str | None = None
     email:        str | None = None  # empty string clears; null leaves unchanged
+    # Optional vendor scope: when set (e.g. "claude-code"), the PATCH only
+    # updates rows for that vendor. Used by the Admin → Users tab's Claude
+    # plan editor — setting plan_type=max20 should only touch the Claude
+    # row, never the Copilot row (which is always 'enterprise').
+    vendor:       str | None = None
 
 
 class PricingPatch(BaseModel):
@@ -1156,6 +1161,10 @@ def admin_list_users(q: str = "", practice: str = "", limit: int = 1000) -> JSON
                 STRING_AGG(DISTINCT u.plan_type || ' (' || u.vendor || ')', ', ') AS plans_full,
                 MAX(u.practice)                                  AS practice,
                 MAX(u.email)                                     AS email,
+                -- Claude-vendor plan specifically (Pro/Max/Max20/API) — the
+                -- only vendor whose plan is admin-editable today; Copilot is
+                -- always 'enterprise'. NULL when the user has no Claude row.
+                MAX(CASE WHEN u.vendor = 'claude-code' THEN u.plan_type END) AS plan_type_cc,
                 COALESCE(SUM(e.native_cost_usd), 0)              AS spend_total,
                 COUNT(e.source_row_hash)                         AS events,
                 MIN(e.event_date)                                AS first_seen,
@@ -1173,15 +1182,16 @@ def admin_list_users(q: str = "", practice: str = "", limit: int = 1000) -> JSON
             "canonical_key":   r[0],
             "display_name":    r[1],
             "underlying_keys": (r[2] or "").split(",") if r[2] else [],
-            "user_key":        (r[2] or "").split(",")[0] if r[2] else r[0],  # one key for legacy refs
+            "user_key":        (r[2] or "").split(",")[0] if r[2] else r[0],
             "vendors":         (r[3] or "").split(",") if r[3] else [],
             "plans":           r[4],
             "practice":        r[5],
             "email":           r[6],
-            "spend_total":     float(r[7] or 0),
-            "events":          int(r[8] or 0),
-            "first_seen":      str(r[9]) if r[9] else None,
-            "last_seen":       str(r[10]) if r[10] else None,
+            "plan_type_cc":    r[7],                # null if no Claude row
+            "spend_total":     float(r[8] or 0),
+            "events":          int(r[9] or 0),
+            "first_seen":      str(r[10]) if r[10] else None,
+            "last_seen":       str(r[11]) if r[11] else None,
         } for r in rows]
         return JSONResponse({"users": out})
     finally:
@@ -1211,9 +1221,17 @@ def admin_patch_user(user_key: str, patch: UserPatch) -> JSONResponse:
             params.append(normalised)
         if not updates:
             return JSONResponse({"updated": 0})
+        # Vendor scope (optional) — restrict the UPDATE to one vendor's rows.
+        # Used by the Claude plan editor; plan_type=max20 must not bleed into
+        # the Copilot row (which is always 'enterprise').
+        vendor_clause = ""
         params.append(user_key)
+        if patch.vendor:
+            vendor_clause = " AND vendor = ?"
+            params.append(patch.vendor)
         conn.execute(
-            f"UPDATE users SET {', '.join(updates)} WHERE user_key = ?", params
+            f"UPDATE users SET {', '.join(updates)} WHERE user_key = ?{vendor_clause}",
+            params,
         )
         return JSONResponse({"updated": "ok"})
     finally:
@@ -1265,15 +1283,25 @@ def admin_patch_user_by_email(email: str, patch: UserPatch) -> JSONResponse:
             params.append(normalised)
         if not updates:
             return JSONResponse({"updated_rows": 0})
+        # Vendor scope (optional) — see admin_patch_user; same semantics.
+        vendor_clause = ""
+        vendor_count_clause = ""
+        count_params = [norm_email]
         params.append(norm_email)
-        # Count affected rows BEFORE the update so we can return a meaningful number.
+        if patch.vendor:
+            vendor_clause = " AND vendor = ?"
+            vendor_count_clause = " AND vendor = ?"
+            params.append(patch.vendor)
+            count_params.append(patch.vendor)
         n_before = conn.execute(
-            "SELECT COUNT(*) FROM users WHERE LOWER(email) = ?", [norm_email],
+            f"SELECT COUNT(*) FROM users WHERE LOWER(email) = ?{vendor_count_clause}",
+            count_params,
         ).fetchone()[0]
         if n_before == 0:
-            raise HTTPException(404, f"no users with email {norm_email!r}")
+            raise HTTPException(404, f"no users with email {norm_email!r}"
+                                     f"{f' for vendor {patch.vendor!r}' if patch.vendor else ''}")
         conn.execute(
-            f"UPDATE users SET {', '.join(updates)} WHERE LOWER(email) = ?",
+            f"UPDATE users SET {', '.join(updates)} WHERE LOWER(email) = ?{vendor_clause}",
             params,
         )
         return JSONResponse({"updated_rows": int(n_before)})

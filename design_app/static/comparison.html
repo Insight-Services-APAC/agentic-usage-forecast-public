@@ -40,7 +40,42 @@
       </div>
     </section>
 
-    <section class="card mt-4 anim-fade">
+    <!-- Vendor + plan split (moved from Overview per IA restructure). The
+         comparison page is the natural home for "how do the two vendors stack
+         up" — Overview now keeps the headline-only sections. -->
+    <section class="grid g-2 mt-4 anim-fade">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Billed spend by vendor</h2>
+            <div class="text-xs text-muted mt-2">Subscription fees + AIC overage, period-to-date.</div>
+          </div>
+          <div class="flex gap-2">
+            <span class="pill indigo"><span class="vsw vsw-copilot"></span>Copilot</span>
+            <span class="pill magenta"><span class="vsw vsw-cc"></span>Claude Code</span>
+          </div>
+        </div>
+        <div class="grid g-2" style="grid-template-columns: 1fr 1.1fr; align-items: center; gap: 24px;">
+          <div id="vendor-donut" style="height: 240px;"></div>
+          <div id="vendor-rows"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Claude Code plan mix</h2>
+            <div class="text-xs text-muted mt-2">User count by subscription tier.</div>
+          </div>
+        </div>
+        <div class="grid g-2" style="grid-template-columns: 1fr 1.1fr; align-items: center; gap: 24px;">
+          <div id="plan-donut" style="height: 240px;"></div>
+          <div id="plan-rows"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card mt-6 anim-fade">
       <div class="card-head">
         <div>
           <h2>Bill trend</h2>
@@ -101,6 +136,45 @@
   <script>
     AEUFShell.mount({ page: "comparison" });
     const A = window.AEUF;
+    const C = window.AEUFCharts;
+
+    // ── Vendor + plan donuts (moved from Overview per IA restructure) ────
+    function renderDonuts() {
+      const billing = A.BILLING || {};
+      const vendorsBill = billing.vendors || {};
+      const vData = Object.values(vendorsBill).map(v => ({
+        vendor: v.vendor,
+        spend:  v.current_total_usd,
+        users:  v.licence_count,
+        sub:    `${A.fmtInt(v.licence_count)} seats · ${A.fmtUsd(v.licence_fee_usd)} licence + ${A.fmtUsd(v.overage_cost_usd)} overage (usage-based)`,
+      }));
+      C.donut(document.getElementById("vendor-donut"), vData, { height: 240 });
+      document.getElementById("vendor-rows").innerHTML = vData.map(d => `
+        <div class="row-line">
+          <span class="name"><span class="vsw vsw-${d.vendor === 'copilot' ? 'copilot' : 'cc'}"></span>${A.VENDORS[d.vendor].label}</span>
+          <span class="meta">${d.sub}</span>
+          <span class="val">${A.fmtUsd(d.spend)}</span>
+        </div>`).join("");
+
+      // Plan mix — count + spend per Claude plan tier across active users.
+      const planMix = ["pro","max","max20","api"].map(k => ({
+        plan: k, label: A.PLANS[k].label,
+        users: A.USERS.filter(u => u.plan_cc === k).length,
+        spend: A.USERS.filter(u => u.plan_cc === k).reduce((s,u) => s + u.spend_cc, 0),
+        color: A.PLANS[k].color,
+      })).filter(r => r.users > 0);
+      const planColors = Object.fromEntries(planMix.map(p => [p.label, p.color]));
+      C.donut(document.getElementById("plan-donut"),
+        planMix.map(p => ({ label: p.label, spend: p.users })),
+        { value: "spend", height: 240, colors: planColors });
+      document.getElementById("plan-rows").innerHTML = planMix.map(p => `
+        <div class="row-line">
+          <span class="name"><span class="vsw" style="background:${p.color}"></span>${p.label}</span>
+          <span class="meta">${A.fmtInt(p.users)} users</span>
+          <span class="val">${A.fmtUsd(p.spend)}</span>
+        </div>`).join("");
+    }
+    renderDonuts();
 
     async function load() {
       const res = await fetch("/api/comparison").then(r => r.json());
