@@ -76,14 +76,19 @@
 
   /* Bill forecast — projects the org's ACTUAL bill (subscription + usage-based
      models) given a baseline/scenario inference cost and the BILLING config
-     emitted by the server. inferenceMonthly is in $; AICs are derived at $0.01.
+     emitted by the server.
+
+     vendorInferenceMonthly: { [vendor_id]: monthly_inference_usd } — per-vendor
+     so the mix slider can move dollars between vendors and the bill responds
+     correctly (seats, pool, and overage all scale per vendor).
 
      Returns { current_total, usage_total, per_vendor: {...} } per scenario.
 
-     Per-user scope: bills are pooled at the org level, so we scale this user's
-     impact into the org math — the *delta* from baseline shows the bill impact
-     of their behaviour change. */
-  function billingForecast({ inferenceMonthly, months, billing, userShare = 1.0 }) {
+     Per-user / per-practice scope: bills are pooled at the org level, so we
+     scale this scope's per-vendor inference vs the billing snapshot's per-
+     vendor totals — the *delta* from baseline shows the bill impact of the
+     scenario. */
+  function billingForecast({ vendorInferenceMonthly, months, billing, userShare = 1.0 }) {
     // licence_total + overage_total = usage_total (the UBB headline). Surfaced
     // separately so the Forecaster can render the "$X seat fees + $Y overage"
     // decomposition without re-doing the per-vendor math client-side.
@@ -94,24 +99,27 @@
     };
     if (!billing || !billing.vendors) return out;
 
-    // Org-wide scaling factor: this scenario's inference vs the period the
-    // billing snapshot was computed for. We compare monthly rates.
     const billingMonths = billing.months || 1;
-    const orgMonthlyInference = (billing.inference_total_usd || 0) / billingMonths;
-    const scaleFactor = orgMonthlyInference > 0
-      ? (inferenceMonthly * userShare) / orgMonthlyInference
-      : 0;
+    const vMap = vendorInferenceMonthly || {};
 
     for (const v of Object.values(billing.vendors)) {
-      const monthlyInference = (v.inference_cost_usd / billingMonths) * scaleFactor;
+      // Per-vendor scaling: how much of this vendor's historical inference does
+      // the scenario imply? Mix slider at 100% Claude → copilot vendorScale=0 →
+      // 0 Copilot seats, 0 pool, 0 overage. Mix slider at 100% Copilot → Claude
+      // vendorScale=0 → 0 Claude consumption cost (and 0 Claude seats, though
+      // Claude is $0/seat so seats are moot).
+      const monthlyInference = (vMap[v.vendor] || 0) * userShare;
+      const billingVendorMonthly = (v.inference_cost_usd || 0) / billingMonths;
+      const vendorScale = billingVendorMonthly > 0
+        ? monthlyInference / billingVendorMonthly
+        : 0;
+
       const monthlyAICs = monthlyInference / 0.01;
-      // Pool entitlement scales with seats — when the scenario implies fewer
-      // seats (per-user view, scaleFactor << 1), so does the included pool.
-      const monthlyIncluded = (v.aics_included / billingMonths) * scaleFactor;
-      // Licence fee scales the same way: this scope's *share* of the licence
-      // cost is proportional to its share of inference. For aggregate scope
-      // scaleFactor=1.0 so this is the full org licence bill.
-      const monthlyLicence = (v.licence_fee_usd / billingMonths) * scaleFactor;
+      // Pool entitlement and licence fees both scale with this vendor's share —
+      // the mix slider scales SEATS too, so moving 100% off a vendor models
+      // cancelling its licences.
+      const monthlyIncluded = (v.aics_included / billingMonths) * vendorScale;
+      const monthlyLicence = (v.licence_fee_usd / billingMonths) * vendorScale;
       const monthlyOverageAICs = Math.max(0, monthlyAICs - monthlyIncluded);
       const monthlyOverageCost = monthlyOverageAICs * 0.01;
 

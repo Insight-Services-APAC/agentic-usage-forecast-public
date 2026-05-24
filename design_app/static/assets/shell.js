@@ -101,19 +101,10 @@
   }
 
   function renderNav(activePage) {
-    const practice = getPractice();
-    // Style the practice scope chip with a coloured background when filtered
-    // (anything other than "all") so a stuck filter is visually obvious.
-    // Previously a scoped filter looked identical to "all" and led to "why
-    // is the dashboard empty?" confusion.
-    const practiceScoped = practice && practice !== "all";
-    const practiceLabel = practiceScoped
-      ? (window.AEUF.PRACTICES.find(p => p.id === practice)?.name || practice)
-      : "All practices";
-    const opts = [`<option value="all">All practices</option>`]
-      .concat(window.AEUF.PRACTICES.map(p => `<option value="${p.id}">${p.name}</option>`)).join("");
-    // Period picker lives on the page hero (next to Open forecaster), not in
-    // the nav — period scope is page-context, practice scope is global.
+    // Practice scope is no longer a global nav widget — each page that cares
+    // owns its own scope UI (Cost Analysis hero dropdown, Business Units +
+    // Forecaster chip rows, Users page filter). The localStorage state still
+    // persists across pages so a chosen practice carries over.
     const links = PAGES.map(p =>
       `<a href="${p.href}" data-page="${p.key}" class="${p.key === activePage ? 'active' : ''}">${p.label}</a>`).join("");
     return `
@@ -126,10 +117,6 @@
       </div>
       <nav class="nav-links">${links}</nav>
       <div class="nav-right">
-        <label class="scope-select" title="Practice scope (applies across all pages)">
-          <span class="dot"></span>
-          <select id="practice-scope">${opts}</select>
-        </label>
         <button class="theme-toggle" aria-label="Toggle theme">${themeIcon(getTheme())}</button>
         <button class="theme-toggle" id="tweaks-btn" aria-label="Tweaks" title="Tweaks">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1A2 2 0 1 1 4.3 17l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1A2 2 0 1 1 7 4.3l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1A2 2 0 1 1 19.7 7l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
@@ -308,12 +295,8 @@
     if (nav) {
       nav.className = "app-nav";
       nav.innerHTML = renderNav(page);
-      // wire up
-      const sel = nav.querySelector("#practice-scope");
-      sel.value = getPractice();
-      sel.addEventListener("change", () => setPractice(sel.value));
-      // Period picker is rendered on the enterprise.html hero — pages that
-      // want it can wire `#hero-period-scope` themselves via AEUFShell helpers.
+      // Practice scope is page-owned now (chip rows on Forecaster + Business
+      // Units, dropdown on Cost Analysis, built-in filter on Users).
       nav.querySelector(".theme-toggle").addEventListener("click", () => {
         setTheme(getTheme() === "dark" ? "light" : "dark");
       });

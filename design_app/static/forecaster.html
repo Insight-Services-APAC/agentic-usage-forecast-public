@@ -99,6 +99,21 @@
     .view-card .desc { font-size: 0.82rem; color: var(--t-muted); margin-top: 4px; }
 
     .r-chip-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; }
+
+    /* Practice-scope chip row — mirrors the Business Units page pattern, plus an "All practices" chip. */
+    .prac-scope-tabs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+      padding: 6px; border-radius: var(--r-pill); background: var(--s-overlay);
+      border: 1px solid var(--b-light); max-width: max-content; }
+    .prac-scope-tabs button { display: inline-flex; align-items: center; gap: 8px;
+      background: transparent; border: 0; padding: 6px 14px; border-radius: var(--r-pill);
+      color: var(--t-muted); font-weight: 600; font-size: 0.85rem; cursor: pointer;
+      transition: background .15s, color .15s, box-shadow .15s; }
+    .prac-scope-tabs button:hover { color: var(--t-primary); }
+    .prac-scope-tabs button .swatch { width: 10px; height: 10px; border-radius: 3px; }
+    .prac-scope-tabs button.active { background: var(--s-card-solid); color: var(--t-primary);
+      box-shadow: 0 1px 3px rgba(0,0,0,0.06); }
+    .prac-scope-tabs button .scope-amt { color: var(--t-muted); font-weight: 500; font-size: 0.8rem; }
+    .prac-scope-tabs button.active .scope-amt { color: var(--t-muted); }
   </style>
 </head>
 <body data-screen-label="04 Forecaster">
@@ -121,6 +136,11 @@
         <button class="active" data-scope="aggregate">Aggregate</button>
         <button data-scope="user">Single user</button>
       </div>
+    </section>
+
+    <!-- Practice scope chips (aggregate only — single-user picks one user directly) -->
+    <section class="mb-6" id="prac-scope-section">
+      <div class="prac-scope-tabs" id="prac-scope-tabs"></div>
     </section>
 
     <!-- User-mode subheader -->
@@ -222,7 +242,7 @@
           </div>
           <div class="mix-bar"><div class="cc" id="mix-bar-cc" style="width: 50%;"></div></div>
           <input type="range" min="0" max="100" step="1" value="50" class="slider mt-3" id="mix-slider">
-          <div class="hint">Re-allocates total spend between vendors at dollar parity. Baseline = today's split.</div>
+          <div class="hint">Re-allocates total spend between vendors at dollar parity, and scales each vendor's seat count with its share — moving 100% to Claude cancels Copilot seats. Baseline = today's split.</div>
         </div>
 
         <div class="ctrl-section">
@@ -367,14 +387,16 @@
       const transISO = (A.BILLING && A.BILLING.transition_date) || "2026-06-01";
       document.getElementById("transition-date").textContent = A.fmtDateAU(transISO);
 
-      const userShare = state.scope === "user" ? 1.0 : 1.0;
+      // Per-vendor inference is what billingForecast needs — passing only the
+      // total (as we used to) hid the mix shift from the bill calc and made
+      // the slider a no-op on projected $ in/out.
       const baselineBill = F.billingForecast({
-        inferenceMonthly: (b.cp30 + b.cc30),
-        months: fc.months, billing: A.BILLING, userShare,
+        vendorInferenceMonthly: { copilot: b.cp30, "claude-code": b.cc30 },
+        months: fc.months, billing: A.BILLING, userShare: 1.0,
       });
       const scenarioBill = F.billingForecast({
-        inferenceMonthly: (fc.scenarioCopilot30d + fc.scenarioCc30d),
-        months: fc.months, billing: A.BILLING, userShare,
+        vendorInferenceMonthly: { copilot: fc.scenarioCopilot30d, "claude-code": fc.scenarioCc30d },
+        months: fc.months, billing: A.BILLING, userShare: 1.0,
       });
 
       const dUsage     = scenarioBill.usage_total   - baselineBill.usage_total;
@@ -610,7 +632,7 @@
         }
         setInitialMix();
         state.vendorDiffMounted = false;
-        renderUserSelect(); render();
+        renderUserSelect(); renderScopeChips(); render();
       });
     });
 
@@ -662,10 +684,46 @@
       render();
     });
 
+    // Practice-scope chip row (Aggregate scope only). "All practices" first,
+    // then one chip per practice with this scope's monthly spend.
+    function renderScopeChips() {
+      const host = document.getElementById("prac-scope-tabs");
+      const section = document.getElementById("prac-scope-section");
+      // Hide in Single user mode — that mode picks a user directly via the
+      // user-select dropdown, practice scope only narrows the candidate list.
+      if (state.scope === "user") { section.style.display = "none"; return; }
+      section.style.display = "";
+      const active = AEUFShell.getPractice();
+      // "All practices" chip — uses the brand gradient swatch.
+      const allSpend = A.USERS.reduce((s, u) => s + (u.spend_total || 0), 0);
+      const chips = [
+        `<button data-id="all" class="${active === 'all' ? 'active' : ''}">
+          <span class="swatch" style="background: var(--grad-brand-135);"></span>All practices
+          <span class="scope-amt">${A.fmtUsd(allSpend)}</span>
+        </button>`
+      ];
+      for (const p of A.PRACTICES) {
+        const spend = A.USERS.filter(u => u.practice_id === p.id)
+          .reduce((s, u) => s + (u.spend_total || 0), 0);
+        chips.push(`<button data-id="${p.id}" class="${active === p.id ? 'active' : ''}">
+          <span class="swatch" style="background:${p.color}"></span>${p.short || p.name}
+          <span class="scope-amt">${A.fmtUsd(spend)}</span>
+        </button>`);
+      }
+      host.innerHTML = chips.join("");
+      host.querySelectorAll("button").forEach(b => {
+        b.addEventListener("click", () => {
+          if (AEUFShell.getPractice() === b.dataset.id) return;
+          AEUFShell.setPractice(b.dataset.id);
+        });
+      });
+    }
+
     window.addEventListener("aeuf:practice", () => {
       state.vendorDiffMounted = false;
       renderUserSelect();
       setInitialMix();
+      renderScopeChips();
       render();
     });
     window.addEventListener("aeuf:theme", () => { state.vendorDiffMounted = false; render(); });
@@ -685,6 +743,7 @@
       document.getElementById("scope-toggle").querySelectorAll("button").forEach(x => x.classList.toggle("active", x.dataset.scope === "user"));
     }
     renderUserSelect();
+    renderScopeChips();
     render(true);
   </script>
 </body>

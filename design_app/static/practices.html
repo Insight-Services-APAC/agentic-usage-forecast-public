@@ -64,7 +64,7 @@
         <div class="divider-bar"></div>
         <p class="subtitle">
           Business Unit - scoped roll-ups for BU owners: spend, vendor mix, model preferences, and a ranked
-          user table. Switch practice via the tabs below or the global scope dropdown.
+          user table. Switch practice via the tabs below; "All practices" jumps back to the org-wide Overview.
         </p>
       </div>
     </section>
@@ -173,7 +173,13 @@
 
     function renderTabs() {
       const host = document.getElementById("prac-tabs");
-      host.innerHTML = A.PRACTICES.map(p => {
+      // "All practices" first — this page is single-BU-focused, so the chip
+      // jumps back to Overview rather than try to render an aggregated view
+      // (which would duplicate Overview's UI).
+      const allChip = `<button data-id="all" title="Switch to org-wide Overview">
+        <span class="swatch" style="background: var(--grad-brand-135);"></span>All practices
+      </button>`;
+      const chips = A.PRACTICES.map(p => {
         // Some practices may have zero spend in this period → no rollup row;
         // surface them as "$0" so the tab still appears.
         const rollSpend = (A.PRACTICE_ROLLUP.find(r => r.id === p.id) || {}).spend || 0;
@@ -181,8 +187,16 @@
           <span class="swatch" style="background:${p.color}"></span>${p.name}
           <span class="text-muted text-xs" style="margin-left:4px;">${A.fmtUsd(rollSpend)}</span>
         </button>`;
-      }).join("");
-      host.querySelectorAll("button").forEach(b => b.addEventListener("click", () => setPractice(b.dataset.id)));
+      });
+      host.innerHTML = [allChip, ...chips].join("");
+      host.querySelectorAll("button").forEach(b => b.addEventListener("click", () => {
+        if (b.dataset.id === "all") {
+          AEUFShell.setPractice("all");
+          location.href = "enterprise.html";
+          return;
+        }
+        setPractice(b.dataset.id);
+      }));
     }
 
     function render() {
