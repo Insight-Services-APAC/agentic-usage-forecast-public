@@ -70,6 +70,34 @@
     return String(v);
   };
 
+  // ── Australian date formatting ──────────────────────────────────────────
+  // Dashboard reads like "13 Mar 2026" instead of US-style "Mar 13, 2026".
+  // Operators are in en-AU; the format change applies globally (charts via
+  // Plotly's tickformat, text via these helpers).
+  const _auDayMonth = new Intl.DateTimeFormat("en-AU", { day: "numeric", month: "short" });
+  const _auFull     = new Intl.DateTimeFormat("en-AU", { day: "numeric", month: "short", year: "numeric" });
+  const fmtDateAU = isoOrDate => {
+    if (!isoOrDate) return "—";
+    const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+    if (isNaN(d.getTime())) return String(isoOrDate);
+    return _auFull.format(d);          // "13 Mar 2026"
+  };
+  // Period range formatter — collapses same-year pairs:
+  //   "2026-03-13 → 2026-05-24" → "13 Mar → 24 May 2026"
+  //   "2025-12-15 → 2026-01-14" → "15 Dec 2025 → 14 Jan 2026"
+  const fmtPeriodRange = raw => {
+    if (!raw) return "";
+    const m = String(raw).match(/(\d{4}-\d{2}-\d{2})\s*[→\->]+\s*(\d{4}-\d{2}-\d{2})/);
+    if (!m) return raw;
+    const d0 = new Date(m[1]);
+    const d1 = new Date(m[2]);
+    if (isNaN(d0.getTime()) || isNaN(d1.getTime())) return raw;
+    if (d0.getFullYear() === d1.getFullYear()) {
+      return `${_auDayMonth.format(d0)} → ${_auFull.format(d1)}`;
+    }
+    return `${_auFull.format(d0)} → ${_auFull.format(d1)}`;
+  };
+
   const practiceById = id => PRACTICES.find(p => p.id === id);
   const userById = key => USERS.find(u => u.user_key === key);
 
@@ -205,7 +233,7 @@
     CUMULATIVE_AIC, POOL_THRESHOLD, SPEND_INSIGHTS, ORGANIZATIONS, PRODUCTS,
     BOOT: { data_freshness: FRESHNESS, period: PERIOD },
     totals,
-    fmtUsd, fmtInt, fmtPct, fmtTokens,
+    fmtUsd, fmtInt, fmtPct, fmtTokens, fmtDateAU, fmtPeriodRange,
     practiceById, userById, userModelSplit, userAgentSplit, userVendorSplit, userDaily,
     practiceWeekly, diagnose, recommendedCodes,
   };

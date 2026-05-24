@@ -17,40 +17,38 @@
   }
   function setPeriod(v) {
     const url = new URL(location.href);
-    if (v && v !== "all") url.searchParams.set("period", v);
-    else url.searchParams.delete("period");
-    // Period drives server-side aggregation, so a full reload is the right move.
-    // Mark that the user made an explicit period choice so the default-anchor
-    // redirect (below) doesn't fire again and override their pick.
-    try { sessionStorage.setItem("aeuf.period.picked", "1"); } catch (_) {}
+    // URL is the canonical state for period scope. We ALWAYS write the param
+    // (even for 'all') so a URL without the param means "use default" — the
+    // anchor below picks last_complete. Previous behaviour deleted the param
+    // for 'all' and relied on a sessionStorage flag to remember the explicit
+    // choice; that stickiness defeated the purpose of the anchor (users who
+    // chose 'all' once never saw the last-month default again).
+    url.searchParams.set("period", v || "all");
+    // Period drives server-side aggregation, so a full reload is required.
     location.href = url.toString();
   }
 
-  // First-load anchor: when the bootstrap exposes a `last_complete` period
-  // (most recent month for which the Copilot CSV is complete — Copilot
-  // exports exclude the current calendar month), default the dashboard to
-  // that month rather than "all periods". A one-shot sessionStorage flag
-  // prevents repeated redirects once the user has interacted with the
-  // period dropdown — picking "All periods" must remain sticky for the tab.
+  // First-load anchor: when the URL has NO period param and the bootstrap
+  // exposes a `last_complete` period (most recent month for which the Copilot
+  // CSV is complete — Copilot exports exclude the current calendar month),
+  // redirect to that month so the default view always lands on a closed
+  // billing window instead of mid-month flux.
+  //
+  // Why the anchor fires every visit when the URL is param-less, not just
+  // once-per-session: the user wants the dashboard to default to the last
+  // completed month, period. If they want "all periods" they can pick it
+  // explicitly — that becomes `?period=all` in the URL and stays sticky.
+  // The bare `/` URL means "show me the sensible default", every time.
   function anchorPeriodIfDefault() {
     try {
       const hasParam = new URLSearchParams(location.search).has("period");
-      if (hasParam) {
-        // User (or a prior redirect) chose a period explicitly. Mark the tab
-        // so the anchor doesn't fire on subsequent in-tab navigation to
-        // pages without the param — silently overriding their pick was a
-        // cross-page UX surprise (R1 F2).
-        try { sessionStorage.setItem("aeuf.period.picked", "1"); } catch (_) {}
-        return;
-      }
-      if (sessionStorage.getItem("aeuf.period.picked") === "1") return;
+      if (hasParam) return;
       const last = window.AEUF_BOOT && window.AEUF_BOOT.period && window.AEUF_BOOT.period.last_complete;
       if (!last) return;
-      sessionStorage.setItem("aeuf.period.picked", "1");
       const url = new URL(location.href);
       url.searchParams.set("period", last);
       location.replace(url.toString());
-    } catch (_) { /* sessionStorage can throw in private mode — fail open */ }
+    } catch (_) { /* URL/sessionStorage can throw in private mode — fail open */ }
   }
 
   const LS_PRACTICE = "aeuf.practice";
@@ -113,13 +111,8 @@
       : "All practices";
     const opts = [`<option value="all">All practices</option>`]
       .concat(window.AEUF.PRACTICES.map(p => `<option value="${p.id}">${p.name}</option>`)).join("");
-    // Period picker — populated from AEUF_BOOT.period.options
-    const periodMeta = (window.AEUF_BOOT && window.AEUF_BOOT.period) || { current: "all", options: [] };
-    const currentPeriod = periodMeta.current || "all";
-    const periodOpts = [`<option value="all">All periods</option>`]
-      .concat((periodMeta.options || []).map(p =>
-        `<option value="${p.period}">${p.period}</option>`
-      )).join("");
+    // Period picker lives on the page hero (next to Open forecaster), not in
+    // the nav — period scope is page-context, practice scope is global.
     const links = PAGES.map(p =>
       `<a href="${p.href}" data-page="${p.key}" class="${p.key === activePage ? 'active' : ''}">${p.label}</a>`).join("");
     return `
@@ -132,10 +125,6 @@
       </div>
       <nav class="nav-links">${links}</nav>
       <div class="nav-right">
-        <label class="scope-select" title="Billing period (whole dashboard)" style="background: var(--harmony-sheer); border-color: var(--harmony);">
-          <span class="dot" style="background: var(--harmony);"></span>
-          <select id="period-scope">${periodOpts}</select>
-        </label>
         <label class="scope-select" title="Practice scope (applies across all pages)">
           <span class="dot"></span>
           <select id="practice-scope">${opts}</select>
@@ -322,12 +311,8 @@
       const sel = nav.querySelector("#practice-scope");
       sel.value = getPractice();
       sel.addEventListener("change", () => setPractice(sel.value));
-      // Period picker — changing it reloads the page with ?period=YYYY-MM
-      const pSel = nav.querySelector("#period-scope");
-      if (pSel) {
-        pSel.value = getPeriodFromUrl();
-        pSel.addEventListener("change", () => setPeriod(pSel.value));
-      }
+      // Period picker is rendered on the enterprise.html hero — pages that
+      // want it can wire `#hero-period-scope` themselves via AEUFShell helpers.
       nav.querySelector(".theme-toggle").addEventListener("click", () => {
         setTheme(getTheme() === "dark" ? "light" : "dark");
       });
@@ -342,9 +327,12 @@
       // operators always want to know which vendor is behind regardless of
       // which page they landed on). Boot field is `data_freshness: {vendor: ISO}`.
       const fresh = (window.AEUF_BOOT && window.AEUF_BOOT.data_freshness) || {};
+      // Format the ISO date AU-style ("30 Apr 2026"). window.AEUF is loaded
+      // before mount(), so the formatter is guaranteed available.
+      const fmtAU = (window.AEUF && window.AEUF.fmtDateAU) || (s => s);
       const freshParts = [];
-      if (fresh.copilot)        freshParts.push(`Copilot data through <strong>${fresh.copilot}</strong>`);
-      if (fresh["claude-code"]) freshParts.push(`Claude Code through <strong>${fresh["claude-code"]}</strong>`);
+      if (fresh.copilot)        freshParts.push(`Copilot data through <strong>${fmtAU(fresh.copilot)}</strong>`);
+      if (fresh["claude-code"]) freshParts.push(`Claude Code through <strong>${fmtAU(fresh["claude-code"])}</strong>`);
       // Guard against duplicate insertion if mount() runs more than once
       // (defensive re-mount on theme change, hot-reload, future SPA wrapper).
       if (freshParts.length && !document.getElementById("data-freshness-bar")) {

@@ -27,6 +27,12 @@
         </p>
       </div>
       <div class="flex gap-2 items-center">
+        <!-- Period scope dropdown — moved from nav to page hero per user
+             feedback. Period scope is page-context, not global like practice. -->
+        <label class="scope-select" title="Billing period" style="background: var(--harmony-sheer); border-color: var(--harmony);">
+          <span class="dot" style="background: var(--harmony);"></span>
+          <select id="hero-period-scope"></select>
+        </label>
         <span id="period-pill" class="pill outline"><span class="dot"></span><span id="period-text">—</span></span>
         <a href="forecaster.html" class="btn btn-primary">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><polyline points="14 7 21 7 21 14"/></svg>
@@ -211,6 +217,30 @@
     AEUFShell.mount({ page: "enterprise" });
 
     const A = window.AEUF;
+
+    // Wire the hero period dropdown — populated from bootstrap.period.options.
+    // Format options as Australian-readable text (e.g. "April 2026") instead of
+    // raw YYYY-MM keys. "All periods" sticky-selectable for the explicit
+    // long-range view.
+    (function wireHeroPeriod() {
+      const sel = document.getElementById("hero-period-scope");
+      if (!sel) return;
+      const meta = (window.AEUF_BOOT && window.AEUF_BOOT.period) || { options: [], current: "all" };
+      const current = AEUFShell.getPeriodFromUrl();
+      const monthFmt = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" });
+      const opts = [`<option value="all">All periods</option>`].concat(
+        (meta.options || []).map(p => {
+          const [y, m] = (p.period || "").split("-");
+          const label = y && m
+            ? monthFmt.format(new Date(Number(y), Number(m) - 1, 1))
+            : p.period;
+          return `<option value="${p.period}">${label}</option>`;
+        })
+      );
+      sel.innerHTML = opts.join("");
+      sel.value = current;
+      sel.addEventListener("change", () => AEUFShell.setPeriod(sel.value));
+    })();
     const C = window.AEUFCharts;
 
     function currentPractice() {
@@ -245,9 +275,11 @@
         : `Cross-vendor usage across <b>GitHub Copilot</b> and <b>Claude Code</b>, with a single canonical pricebook and one user identity per person.`;
 
       // Period pill — driven by the real data window from /api/bootstrap.totals.
-      // Previously hardcoded; the new freshness row added by shell.js made the
-      // drift visible (R1 F1).
-      document.getElementById("period-text").textContent = A.totals.period || "—";
+      // Formatted Australian-style: "13 Mar → 24 May 2026" instead of the
+      // raw ISO "2026-03-13 → 2026-05-24". Same year is folded; cross-year
+      // ranges include both years.
+      document.getElementById("period-text").textContent =
+        A.fmtPeriodRange(A.totals.period) || "—";
 
       // Metrics — two layouts based on practice scope:
       // - Org view (pid == null): BILLED cost cards (subscription + usage-based)
@@ -263,7 +295,8 @@
       const curBill    = billing.current_total_usd  ?? 0;
       const usageBill  = billing.usage_total_usd    ?? 0;
       const infBill    = billing.inference_total_usd ?? totalSpend;
-      const transition = billing.transition_date || "2026-06-01";
+      const transitionISO = billing.transition_date || "2026-06-01";
+      const transition    = A.fmtDateAU(transitionISO);  // "1 Jun 2026"
       const periodMo   = billing.months ?? 1;
       const seatTotal  = Object.values(billing.vendors || {}).reduce((n, v) => n + (v.licence_count || 0), 0);
 
@@ -419,8 +452,17 @@
       const wkSub = document.getElementById("weekly-trend-sub");
       if (wkSub) {
         const periodCur = (A.BOOT && A.BOOT.period && A.BOOT.period.current) || "all";
+        // AU-format the period when scoped to a month (e.g. "April 2026").
+        let label = periodCur;
+        if (periodCur && periodCur !== "all") {
+          const [y, m] = periodCur.split("-");
+          if (y && m) {
+            label = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" })
+              .format(new Date(Number(y), Number(m) - 1, 1));
+          }
+        }
         wkSub.textContent = periodCur && periodCur !== "all"
-          ? `Native cost · ${periodCur} (period scope)`
+          ? `Native cost · ${label} (period scope)`
           : `Native cost · rolling ${s.weeks.length}-week window`;
       }
       C.weeklyTrend(document.getElementById("weekly-trend"), s.weeks);
