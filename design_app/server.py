@@ -889,16 +889,34 @@ def _asset_version() -> str:
 
 
 def _render_page(filename: str, period: str | None = None,
-                 practice: str | None = None) -> str:
+                 practice: str | None = None,
+                 request: Request | None = None) -> str:
     """Read a bundle HTML page, inject a bootstrap <script> block before data.js,
     and append a cache-busting `?v=<asset-mtime>` to every local script tag.
     `period` (YYYY-MM) scopes every bootstrap aggregate to a single month.
-    `practice` (BU slug or id) narrows the GitHub-parity aggregates to one BU."""
+    `practice` (BU slug or id) narrows the GitHub-parity aggregates to one BU.
+    `request` is the FastAPI Request, threaded through so we can resolve the
+    active user's identity + admin flag and ship them in AEUF_BOOT — the nav
+    in shell.js hides the Admin link when is_admin is false."""
     html_path = STATIC_DIR / filename
     if not html_path.exists():
         raise HTTPException(404, f"page {filename} not found")
     html = html_path.read_text(encoding="utf-8")
     boot = build_bootstrap_data(period=period, practice=practice)
+    # User identity for client-side role-aware UI (e.g. hide Admin link from
+    # viewers). The page itself stays ungated — only API endpoints under
+    # /api/admin/* enforce role server-side. This just stops viewers from
+    # clicking a link that would land them on a broken-looking admin page
+    # full of 403 errors.
+    if request is not None:
+        try:
+            user = get_user(request)
+            boot["user"] = {"email": user.email, "is_admin": user.is_admin}
+        except Exception as exc:  # pragma: no cover — defensive
+            log.warning("could not resolve user for bootstrap: %s", exc)
+            boot["user"] = {"email": None, "is_admin": False}
+    else:
+        boot["user"] = {"email": None, "is_admin": False}
     version = _asset_version()
     # XSS defence: json.dumps does not escape `/`, so a DB-stored string
     # containing `</script>` would break out of this inline script tag.
@@ -1043,14 +1061,14 @@ def _ensure_schema_on_startup() -> None:
 
 
 @app.get("/", response_class=HTMLResponse)
-def root(period: str | None = None, practice: str | None = None) -> str:
-    return _render_page("enterprise.html", period=period, practice=practice)
+def root(request: Request, period: str | None = None, practice: str | None = None) -> str:
+    return _render_page("enterprise.html", period=period, practice=practice, request=request)
 
 
 @app.get("/{page_name}.html", response_class=HTMLResponse)
-def page(page_name: str, period: str | None = None,
+def page(request: Request, page_name: str, period: str | None = None,
          practice: str | None = None) -> str:
-    return _render_page(f"{page_name}.html", period=period, practice=practice)
+    return _render_page(f"{page_name}.html", period=period, practice=practice, request=request)
 
 
 # ── Ingest endpoints (real backend) ─────────────────────────────────────────

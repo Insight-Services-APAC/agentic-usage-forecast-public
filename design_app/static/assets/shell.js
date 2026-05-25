@@ -2,6 +2,11 @@
    Each page should call AEUFShell.mount({page: "enterprise" | ... }) and provide
    <header id="app-nav"></header> at the top of <body>. */
 (function () {
+  // `adminOnly` pages are hidden from the nav for non-admins. The server-side
+  // route is intentionally NOT gated (so a viewer who knows the URL still
+  // reaches the page) — the API endpoints under /api/admin/* enforce role
+  // server-side. This is purely a "don't show viewers a link to a page that
+  // would look broken when its admin API calls all 403".
   const PAGES = [
     { key: "enterprise",    label: "Overview",       href: "enterprise.html" },
     { key: "cost-analysis", label: "Cost Analysis",  href: "cost-analysis.html" },
@@ -10,8 +15,12 @@
     { key: "forecaster",    label: "Forecaster",     href: "forecaster.html" },
     { key: "comparison",    label: "Compare",        href: "comparison.html" },
     { key: "upload",        label: "Upload",         href: "upload.html" },
-    { key: "admin",         label: "Admin",          href: "admin.html" },
+    { key: "admin",         label: "Admin",          href: "admin.html", adminOnly: true },
   ];
+
+  function isAdmin() {
+    return !!(window.AEUF_BOOT && window.AEUF_BOOT.user && window.AEUF_BOOT.user.is_admin);
+  }
 
   function getPeriodFromUrl() {
     return new URLSearchParams(location.search).get("period") || "all";
@@ -105,8 +114,11 @@
     // owns its own scope UI (Cost Analysis hero dropdown, Business Units +
     // Forecaster chip rows, Users page filter). The localStorage state still
     // persists across pages so a chosen practice carries over.
-    const links = PAGES.map(p =>
-      `<a href="${p.href}" data-page="${p.key}" class="${p.key === activePage ? 'active' : ''}">${p.label}</a>`).join("");
+    const admin = isAdmin();
+    const links = PAGES
+      .filter(p => admin || !p.adminOnly)
+      .map(p => `<a href="${p.href}" data-page="${p.key}" class="${p.key === activePage ? 'active' : ''}">${p.label}</a>`)
+      .join("");
     return `
       <div class="brand">
         ${prismLogo()}
