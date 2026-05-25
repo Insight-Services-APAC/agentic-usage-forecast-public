@@ -9,6 +9,7 @@ import pytest
 from aeuf.adapters.copilot import (
     CopilotSchemaError,
     _derive_agent_kind,
+    _drop_sidecar_rows,
     ingest,
     transform,
 )
@@ -116,7 +117,32 @@ def test_exceeds_quota_decoded_to_bool():
 def test_quota_tier_is_int():
     events = ingest(FIXTURE, source="test")
     assert events["quota_tier"].dtype.name == "Int32"
-    assert set(events["quota_tier"].dropna().unique().tolist()) == {0, 300, 1000}
+    # Note: 0 cannot appear here because _drop_sidecar_rows excludes those at
+    # adapter time. The fixture's overage row (charlie) carries quota_tier=1000
+    # with exceeds_quota=True, so the overage signal still tests.
+    assert set(events["quota_tier"].dropna().unique().tolist()) == {300, 1000}
+
+
+def test_sidecar_rows_are_dropped():
+    """Quota=0 rows are GitHub's parallel sidecar duplicates (Apr 24-30 2026
+    backfill window). _drop_sidecar_rows excludes them at adapter time so
+    numeric totals match GitHub's billing preview tool."""
+    raw = pd.read_csv(FIXTURE)
+    # Inject a sidecar duplicate of charlie's row with quota=0.
+    sidecar = raw.iloc[[5]].copy()  # charlie's row
+    sidecar["total_monthly_quota"] = 0
+    sidecar["aic_quantity"] = 5.0  # different number so hash dedup wouldn't catch it
+    sidecar["aic_gross_amount"] = 0.05
+    augmented = pd.concat([raw, sidecar], ignore_index=True)
+    # Adapter should drop the sidecar AND preserve charlie's real row.
+    out = transform(augmented, source="test")
+    assert (out["quota_tier"] == 0).sum() == 0, "sidecar rows must not survive"
+    # Direct helper test: returns the input unchanged when no sidecar rows.
+    out_direct = _drop_sidecar_rows(raw)
+    assert len(out_direct) == len(raw)
+    # And drops when present.
+    out_with_sidecar = _drop_sidecar_rows(augmented)
+    assert len(out_with_sidecar) == len(raw)
 
 
 def test_event_date_parses_to_datetime():

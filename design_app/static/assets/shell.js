@@ -15,6 +15,7 @@
     { key: "forecaster",    label: "Forecaster",     href: "forecaster.html" },
     { key: "comparison",    label: "Compare",        href: "comparison.html" },
     { key: "upload",        label: "Upload",         href: "upload.html" },
+    { key: "token-optimization", label: "Guide", href: "token-optimization.html" },
     { key: "admin",         label: "Admin",          href: "admin.html", adminOnly: true },
   ];
 

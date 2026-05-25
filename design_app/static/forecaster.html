@@ -235,6 +235,16 @@
         </div>
 
         <div class="ctrl-section">
+          <div class="lbl">Per-user budget cap (ULB)</div>
+          <div class="mix-display">
+            <span class="left">Cap $<span id="ulb-val">0</span>/user/mo</span>
+            <span class="right" style="color: var(--success);"><span id="ulb-blocked">0</span> users blocked</span>
+          </div>
+          <input type="range" min="0" max="500" step="10" value="0" class="slider mt-3" id="ulb-slider">
+          <div class="hint">Caps each user's monthly spend at this $ figure. <strong>0 = no cap.</strong> Concept lifted from the MIT-licensed UBB-BVA (vendor/UBB-BVA/).</div>
+        </div>
+
+        <div class="ctrl-section">
           <div class="lbl">Tool mix · Copilot share</div>
           <div class="mix-display">
             <span class="left"><span class="vsw vsw-copilot"></span>Copilot <span id="mix-cp">0</span>%</span>
@@ -281,8 +291,35 @@
       horizon: 90,
       copilotShare: 0.5,                   // recomputed from baseline below
       opts: {},                            // code → savings fraction (when active)
+      ulbUsd: 0,                           // per-user monthly budget cap; 0 = off
       vendorDiffMounted: false,
     };
+
+    // Apply the ULB cap to a list of users. Returns the per-user effective
+    // monthly spend (cp + cc summed), users-blocked count, and $ protected
+    // (the sum of (actual - cap) across blocked users). Math lifted from the
+    // MIT-licensed UBB-BVA's simulator.js (vendor/UBB-BVA/).
+    function applyULB(users, cap) {
+      let cpSum = 0, ccSum = 0, blocked = 0, protectedUsd = 0;
+      const months = dataMonths;
+      for (const u of users) {
+        const cpM = (u.spend_copilot || 0) / months;
+        const ccM = (u.spend_cc || 0) / months;
+        const monthly = cpM + ccM;
+        if (cap > 0 && monthly > cap) {
+          // Cap proportionally across vendors so the mix ratio is preserved.
+          const ratio = monthly > 0 ? cap / monthly : 0;
+          cpSum += cpM * ratio;
+          ccSum += ccM * ratio;
+          blocked += 1;
+          protectedUsd += (monthly - cap);
+        } else {
+          cpSum += cpM;
+          ccSum += ccM;
+        }
+      }
+      return { cp30: cpSum, cc30: ccSum, blocked, protectedUsd };
+    }
 
     // ─── Build baseline based on scope ───
     // cp30/cc30 are normalised 30-day inference rates. Compute by dividing
@@ -291,27 +328,31 @@
     function baseline() {
       if (state.scope === "user") {
         const u = A.userById(state.userKey);
-        const cp30 = u.spend_copilot / dataMonths;
-        const cc30 = u.spend_cc / dataMonths;
+        // ULB applied to a single user: cap their monthly spend if > cap.
+        const ulb = applyULB([u], state.ulbUsd);
         const plans = u.plan_cc ? { [u.plan_cc]: 1 } : {};
         const cpUsers = u.vendors.includes("copilot") ? 1 : 0;
         const ccUsers = u.vendors.includes("claude-code") ? 1 : 0;
-        return { cp30, cc30, plans, cpUsers, ccUsers, total30: cp30 + cc30, user: u };
+        return {
+          cp30: ulb.cp30, cc30: ulb.cc30, plans, cpUsers, ccUsers,
+          total30: ulb.cp30 + ulb.cc30, user: u,
+          ulbBlocked: ulb.blocked, ulbProtectedUsd: ulb.protectedUsd,
+        };
       } else {
-        // SUM the scoped users' actual spend — NOT org_totals × (us/all).
-        // The old proportional scaling assumed every user was average; for
-        // a scope with one heavy user (e.g. CTO = {Ada at $4,118/mo}) it
-        // produced 1/92 × org_totals ≈ $143, which made aggregate-CTO
-        // disagree with single-user-Ada by 30× on the same data.
         const pid = AEUFShell.getPractice();
         const us = pid === "all" ? A.USERS : A.USERS.filter(u => u.practice_id === pid);
-        const cp30 = us.reduce((s, u) => s + (u.spend_copilot || 0), 0) / dataMonths;
-        const cc30 = us.reduce((s, u) => s + (u.spend_cc || 0), 0) / dataMonths;
+        // ULB applied scope-wide. Order matters: cap BEFORE mix + optimisations
+        // so the slider operates on the policy-constrained baseline.
+        const ulb = applyULB(us, state.ulbUsd);
         const plans = {};
         us.forEach(u => { if (u.plan_cc) plans[u.plan_cc] = (plans[u.plan_cc] || 0) + 1; });
         const cpUsers = us.filter(u => u.vendors.includes("copilot")).length;
         const ccUsers = us.filter(u => u.vendors.includes("claude-code")).length;
-        return { cp30, cc30, plans, cpUsers, ccUsers, total30: cp30 + cc30, users: us };
+        return {
+          cp30: ulb.cp30, cc30: ulb.cc30, plans, cpUsers, ccUsers,
+          total30: ulb.cp30 + ulb.cc30, users: us,
+          ulbBlocked: ulb.blocked, ulbProtectedUsd: ulb.protectedUsd,
+        };
       }
     }
 
@@ -372,6 +413,19 @@
       document.getElementById("mix-bar-cc").style.width = (100 - cpPct) + "%";
       document.getElementById("mix-slider").value = cpPct;
       document.getElementById("mix-slider").style.setProperty("--p", cpPct + "%");
+
+      // ULB display — blocked users + $ protected. The protected $ is the
+      // baseline-pre-cap minus baseline-post-cap, summed across blocked users.
+      const blockedEl = document.getElementById("ulb-blocked");
+      if (blockedEl) {
+        if (state.ulbUsd > 0 && b.ulbBlocked > 0) {
+          blockedEl.textContent = `${b.ulbBlocked} blocked · ${A.fmtUsd(b.ulbProtectedUsd, 0)}/mo saved`;
+        } else if (state.ulbUsd > 0) {
+          blockedEl.textContent = "0 blocked";
+        } else {
+          blockedEl.textContent = "no cap";
+        }
+      }
 
       // Scenario cards — current vs usage-based bill (the headline numbers),
       // plus inference cost as a diagnostic third row. Bills are computed off
@@ -651,6 +705,18 @@
       });
     });
 
+    // ULB slider — per-user monthly budget cap. Same input/change split as
+    // mix slider so dragging stays smooth.
+    const ulb = document.getElementById("ulb-slider");
+    function liveUlbDisplay() {
+      const v = parseInt(ulb.value, 10);
+      state.ulbUsd = v;
+      ulb.style.setProperty("--p", (v / 5) + "%");  // 0-500 range
+      document.getElementById("ulb-val").textContent = v;
+    }
+    ulb.addEventListener("input", liveUlbDisplay);
+    ulb.addEventListener("change", render);
+
     // Mix slider — split into lightweight live update (during drag) and the
     // expensive render (on release). Render does 3 Plotly redraws + a full
     // opt-card innerHTML rebuild, so firing it on every `input` event (60+/sec
@@ -671,6 +737,11 @@
     // Reset
     document.getElementById("reset-btn").addEventListener("click", () => {
       state.opts = {};
+      state.ulbUsd = 0;
+      const ulbEl = document.getElementById("ulb-slider");
+      ulbEl.value = 0;
+      ulbEl.style.setProperty("--p", "0%");
+      document.getElementById("ulb-val").textContent = "0";
       setInitialMix();
       render();
     });

@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import logging
 from pathlib import Path
 from typing import Final
 
 import pandas as pd
 
 from aeuf.core.schema import column_names, validate_dataframe
+
+log = logging.getLogger(__name__)
 
 VENDOR: Final[str] = "copilot"
 
@@ -71,13 +74,64 @@ def _row_hash(df: pd.DataFrame) -> pd.Series:
     return joined.map(_h).astype("string")
 
 
+def _drop_sidecar_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop GitHub's quota=0 sidecar duplicate rows.
+
+    Behaviour adopted from the MIT-licensed UBB-Business-Value-Analyser
+    (vendor/UBB-BVA/, file `docs/js/parser.js`): during certain backfill
+    windows (notably Apr 24-30 2026) GitHub's internal sidecar service
+    emits parallel CSV rows for each genuine premium-request usage
+    record. The sidecar row uses `total_monthly_quota = 0` while the
+    canonical row carries the user's real quota (300 / 1000 / INT_MAX).
+    Including both inflates PRU, gross, and overage totals — observed
+    ~24% inflation on the April 2026 export.
+
+    Our existing hash-based row dedup did NOT catch these because the
+    sidecar rows carry slightly different `quantity` / `aic_quantity`
+    values than their canonical siblings, so the hashes differ.
+
+    **Sibling-aware rule (refinement of UBB-BVA's blanket drop):** drop a
+    quota=0 row ONLY when the same (username, date) appears elsewhere in
+    the export with a non-zero quota. This preserves legitimate quota=0
+    rows in datasets that don't follow GitHub's sidecar pattern (e.g.,
+    our own synthetic test data, where 80% of rows are quota=0 by design)
+    while still cutting GitHub's real sidecar duplicates.
+    """
+    if "total_monthly_quota" not in df.columns:
+        return df.reset_index(drop=True)
+    quota = df["total_monthly_quota"].fillna(-1).astype("Int64")
+    is_zero = quota == 0
+    if not is_zero.any():
+        return df.reset_index(drop=True)
+    # Build the set of (username, date) keys that have a NON-zero sibling.
+    non_zero = df.loc[~is_zero, ["username", "date"]]
+    has_sibling = pd.MultiIndex.from_arrays(
+        [non_zero["username"].astype(str), non_zero["date"].astype(str)]
+    ).unique()
+    zero_keys = pd.MultiIndex.from_arrays([
+        df.loc[is_zero, "username"].astype(str),
+        df.loc[is_zero, "date"].astype(str),
+    ])
+    drop_mask = pd.Series(False, index=df.index)
+    drop_mask.loc[is_zero] = zero_keys.isin(has_sibling)
+    n_drop = int(drop_mask.sum())
+    if n_drop > 0:
+        log.info(
+            "copilot adapter: dropped %d quota=0 sidecar duplicates of "
+            "non-zero-quota siblings (~%.1f%% of %d). Numeric totals now "
+            "align with GitHub's billing preview tool.",
+            n_drop, 100.0 * n_drop / len(df), len(df),
+        )
+    return df.loc[~drop_mask].reset_index(drop=True)
+
+
 def transform(raw: pd.DataFrame, *, source: str) -> pd.DataFrame:
     """Project a Copilot DataFrame onto the canonical schema."""
     missing = EXPECTED_SOURCE_COLUMNS - set(raw.columns)
     if missing:
         raise CopilotSchemaError(f"Copilot export missing columns: {sorted(missing)}")
 
-    df = raw.copy()
+    df = _drop_sidecar_rows(raw)
     for c in ("username", "product", "sku", "model", "organization", "cost_center_name"):
         df[c] = df[c].astype("string")
 

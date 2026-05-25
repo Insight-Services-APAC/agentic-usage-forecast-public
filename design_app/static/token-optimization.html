@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>AEUF — Token optimisation guide</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <style>
+    .tok-hero { padding: 18px 22px 0; }
+    .tok-toc {
+      display: flex; gap: 12px; flex-wrap: wrap; margin: 24px 0 32px;
+      padding: 6px; border-radius: var(--r-pill);
+      background: var(--s-overlay); border: 1px solid var(--b-light);
+      max-width: max-content;
+    }
+    .tok-toc a {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 8px 14px; border-radius: var(--r-pill);
+      color: var(--t-muted); font-weight: 600; font-size: 0.85rem;
+      text-decoration: none; transition: background .15s, color .15s;
+    }
+    .tok-toc a:hover { color: var(--t-primary); background: var(--s-card-solid); }
+    .tok-toc .num {
+      width: 22px; height: 22px; border-radius: 50%;
+      display: inline-flex; align-items: center; justify-content: center;
+      background: var(--harmony); color: white; font-size: 0.7rem; font-weight: 800;
+    }
+    .tok-section { margin-bottom: 48px; }
+    .tok-section h2 {
+      font-size: 1.4rem; font-weight: 700; letter-spacing: -0.02em;
+      color: var(--t-primary); margin-bottom: 6px;
+    }
+    .tok-section .lead {
+      color: var(--t-muted); font-size: 0.95rem; margin-bottom: 22px;
+    }
+    .tok-grid {
+      display: grid; gap: 16px;
+      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    }
+    .tok-card {
+      background: var(--s-card-glass); backdrop-filter: blur(8px);
+      border: 1px solid var(--b-light); border-radius: var(--r-card);
+      padding: 18px 20px; box-shadow: var(--sh-card);
+    }
+    .tok-card h3 {
+      font-size: 0.98rem; font-weight: 700; color: var(--t-primary);
+      letter-spacing: -0.01em; margin-bottom: 8px;
+    }
+    .tok-card p {
+      font-size: 0.86rem; color: var(--t-primary); line-height: 1.55;
+    }
+    .tok-card p code {
+      background: var(--s-overlay); padding: 1px 6px; border-radius: 4px;
+      font-family: "Cascadia Code", ui-monospace, monospace; font-size: 0.82rem;
+    }
+    .tok-card .tags {
+      display: flex; gap: 6px; flex-wrap: wrap; margin-top: 12px;
+    }
+    .tok-card .tag {
+      font-size: 0.7rem; font-weight: 600; letter-spacing: 0.04em;
+      padding: 3px 8px; border-radius: 4px;
+      background: var(--s-overlay); color: var(--t-muted);
+      text-transform: uppercase;
+    }
+    .tok-card .tag.accent { background: var(--harmony-sheer); color: var(--harmony); }
+    .tok-card .tag.success { background: var(--success-lite); color: var(--success); }
+    .tok-card .tag.warn { background: var(--warning-lite); color: var(--warning); }
+    .tok-card .tag.danger { background: var(--error-lite); color: var(--error); }
+    .tok-footer {
+      padding: 24px 22px; margin-top: 32px;
+      border-top: 1px dashed var(--b-light);
+      color: var(--t-muted); font-size: 0.85rem; line-height: 1.55;
+    }
+    .tok-footer a { color: var(--harmony); }
+  </style>
+</head>
+<body data-screen-label="Token optimisation">
+  <header id="app-nav"></header>
+
+  <main class="page">
+    <section class="page-header tok-hero">
+      <div class="titlebox">
+        <div class="crumb">Help · Token optimisation</div>
+        <h1>Token optimisation for Copilot</h1>
+        <div class="divider-bar"></div>
+        <p class="subtitle">
+          Output tokens cost <strong>3–5×</strong> more than input. Agent mode costs <strong>5–25×</strong> more than Ask mode. Small habit changes — terser prompts, scoped context, the right surface, the right model — compound into large savings once AI Credits are your billing unit. This guide collects the highest-leverage techniques across practices, tools, and observability.
+        </p>
+        <p class="subtitle" style="margin-top: 8px;">
+          Based on GitHub's <a href="https://support.github.com/product-guides/github-copilot/accelerate-usage/improve-agent-quality-and-token-optimization" target="_blank" rel="noopener" style="color: var(--harmony);">Improve agent quality and token optimization</a> product guide.
+        </p>
+      </div>
+    </section>
+
+    <nav class="tok-toc" aria-label="Sections">
+      <a href="#foundation"><span class="num">1</span> Foundation · best practices</a>
+      <a href="#tools"><span class="num">2</span> Surface-specific tools</a>
+      <a href="#observability"><span class="num">3</span> Observability</a>
+    </nav>
+
+    <!-- ====================== Section 1 ====================== -->
+    <section id="foundation" class="tok-section">
+      <h2>1 · Foundation · best practices</h2>
+      <p class="lead">General strategies to reduce token consumption while maintaining output quality.</p>
+
+      <div class="tok-grid">
+        <article class="tok-card">
+          <h3>Be specific in prompts</h3>
+          <p>Vague prompts cause back-and-forth cycles, and every revision costs tokens. Front-load context: language, framework, constraints, and expected output format.</p>
+          <div class="tags"><span class="tag accent">Prompting</span><span class="tag">All surfaces</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Use completions over chat</h3>
+          <p>Inline tab completions and comment-driven suggestions consume far fewer tokens than a chat round-trip. For a small function or loop, a descriptive comment + tab beats opening chat.</p>
+          <div class="tags"><span class="tag success">Completions</span><span class="tag">Low cost</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Scope context surgically</h3>
+          <p>Never ask the AI to "read the codebase". Most tasks touch 2–3 files — point at them with <code>#file</code> references. If you need to read a file yourself, do it yourself; don't load it into context.</p>
+          <div class="tags"><span class="tag accent">Context window</span><span class="tag">Precision</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Break down large tasks</h3>
+          <p>Decompose features into smaller, focused steps. Smaller requests produce better results with fewer retry tokens and less wasted output on wrong approaches.</p>
+          <div class="tags"><span class="tag">Decomposition</span><span class="tag success">Quality</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Accept &amp; edit, don't regenerate</h3>
+          <p>If a suggestion is 80% right, accept it and edit the rest manually. Regeneration re-reads the full context and produces a full new response — doubling cost for marginal gain.</p>
+          <div class="tags"><span class="tag">Workflow</span><span class="tag success">Savings</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Understand context accumulation</h3>
+          <p>Every message re-reads the entire conversation. Message 40 costs far more than message 5 — tool outputs, file reads, and command results stack permanently. New topic = new conversation.</p>
+          <div class="tags"><span class="tag warn">Core mechanic</span><span class="tag">Session hygiene</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Use <code>/compact</code> proactively</h3>
+          <p>Don't wait until context is bloated. Run <code>/compact</code> after each sub-task — it summarises and compresses history, keeping the thread alive but dropping the raw weight. Highest-leverage habit for long sessions.</p>
+          <div class="tags"><span class="tag accent">CLI &amp; chat</span><span class="tag success">High leverage</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Keep session notes</h3>
+          <p>End each session by asking Copilot to summarise key decisions and next steps to a notes file. Start the next session by loading that file — carrying forward only what matters, not 200 messages of accumulated context.</p>
+          <div class="tags"><span class="tag">Workflow</span><span class="tag">Carry-forward</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Don't use AI for your own reads</h3>
+          <p>Reading a log, an API response, or a data file? Do it in your terminal or editor. Every file the AI reads gets appended to context permanently. Keep AI context for tasks that actually need AI.</p>
+          <div class="tags"><span class="tag warn">Discipline</span><span class="tag">Hygiene</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Reduce reasoning effort</h3>
+          <p>Extended thinking can burn tens of thousands of output tokens per request. For renames, simple edits, and quick lookups, lower the effort level. Don't under-invest on architecture, don't overspend on mechanical work.</p>
+          <div class="tags"><span class="tag danger">Output cost</span><span class="tag">Thinking</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Write caveman prompts</h3>
+          <p>Drop articles, filler, pleasantries, hedging. Pattern: <code>[thing] [action] [reason]</code>. "Refactor function. Fix auth. Make efficient." conveys the same intent as a 40-token polite version at 10 tokens. Real-world: <strong>30–50% savings on input.</strong></p>
+          <div class="tags"><span class="tag accent">Prompt compression</span><span class="tag success">30–50%</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Constrain output format</h3>
+          <p>Output tokens cost <strong>5×</strong> input. One line — "Code only, no explanation" — in <code>copilot-instructions.md</code> cuts output cost <strong>40–70%</strong> on every code task. Other wins: "one sentence", "3 bullets max", "Yes/no, then one line why".</p>
+          <div class="tags"><span class="tag danger">5× multiplier</span><span class="tag success">40–70%</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Compress your instructions file</h3>
+          <p>Your <code>.github/copilot-instructions.md</code> is loaded on <em>every</em> interaction. A 200-line file burns ~1,500 tokens per call before you type anything. A 6-line, ~50-token version saves <strong>~72,500 tokens over 50 interactions</strong>.</p>
+          <div class="tags"><span class="tag warn">Always-on</span><span class="tag success">High leverage</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Use declarative guardrails</h3>
+          <p>Imperative instructions ("First read X, then Y, then Z…") are long and fragile. Declarative invariants ("All exported functions: JSDoc required.") are short, stable, and compose. Five invariants stack; five procedures interfere.</p>
+          <div class="tags"><span class="tag">Instruction design</span><span class="tag accent">Composability</span></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ====================== Section 2 ====================== -->
+    <section id="tools" class="tok-section">
+      <h2>2 · Surface-specific tools</h2>
+      <p class="lead">Token-efficient features and tools across each Copilot surface.</p>
+
+      <div class="tok-grid">
+        <article class="tok-card">
+          <h3>VS Code — Inline completions</h3>
+          <p>Tab completions use far fewer tokens than chat. For small snippets, let inline suggestions do the work. Use <em>Next Edit Suggestions</em> and <em>Copilot Edits</em> for multi-file changes instead of chat-based iteration.</p>
+          <div class="tags"><span class="tag accent">VS Code</span><span class="tag success">Completions</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>VS Code — Vision &amp; references</h3>
+          <p>Drag images into chat for UI work instead of describing layouts in text. Use <code>#file</code>, <code>#selection</code>, <code>#codebase</code> to provide precise context without pasting code into the prompt.</p>
+          <div class="tags"><span class="tag accent">VS Code</span><span class="tag">Context</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>VS Code — Agent mode</h3>
+          <p>Agent mode iterates autonomously, but every tool output stacks into context permanently — each loop compounds the cost of every subsequent message. Set approval to <code>Auto</code> thoughtfully and watch for runaway loops. Reserve agent mode for tasks that genuinely need autonomy.</p>
+          <div class="tags"><span class="tag accent">VS Code</span><span class="tag warn">Agentic</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Copilot CLI</h3>
+          <p>Use sub-agents (<code>explore</code>, <code>task</code>) for parallel work — smaller, cheaper models with isolated context. Use <code>grep</code> / <code>glob</code> / <code>view</code> for simple lookups. Know the difference: <code>/compact</code> summarises; <code>/clear</code> wipes.</p>
+          <div class="tags"><span class="tag accent">Terminal</span><span class="tag">Sub-agents</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Copilot Cloud Agent</h3>
+          <p>Write detailed issues with clear acceptance criteria — vague issues cause more exploration loops. Use <code>copilot-setup-steps.yml</code> to pre-install dependencies so the agent doesn't burn tokens figuring out the environment.</p>
+          <div class="tags"><span class="tag success">Cloud</span><span class="tag">Autonomous</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Model selection</h3>
+          <p><strong>Default to Auto.</strong> Auto chooses from the supported pool and applies a discount on paid plans. Override only when needed: <em>fast</em> (Haiku) for renames, <em>standard</em> (GPT-4.1, Sonnet) for daily work, <em>premium</em> (Opus) for architecture. Teams switching from "always Sonnet" to "Auto, override when needed" generally reduce spend.</p>
+          <div class="tags"><span class="tag success">Cost control</span><span class="tag">All surfaces</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Delegate to sub-agents</h3>
+          <p>Tasks needing many file reads or long analysis belong in a sub-agent — separate session, isolated context. You get the result without the session weight landing in your main conversation. Anything touching more than 3–4 large files is a candidate.</p>
+          <div class="tags"><span class="tag accent">CLI</span><span class="tag">Isolation</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Exclude files from context</h3>
+          <p>Use <code>.copilotignore</code> (or equivalent) for build artefacts, lock files, logs, <code>node_modules</code>. Anything Copilot doesn't need shouldn't be visible — but don't over-prune; excluding files Copilot actually needs causes worse suggestions and more retries.</p>
+          <div class="tags"><span class="tag">Configuration</span><span class="tag">One-time</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Prefer CLI tools over MCP</h3>
+          <p>Where a CLI equivalent exists, use it. A shell command returning 10 lines costs 10 tokens of context. The same request through an MCP server might return a JSON blob 100× larger — and the full output lands in context permanently.</p>
+          <div class="tags"><span class="tag warn">MCP</span><span class="tag success">Reduction</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>VS Code — Copilot Edits</h3>
+          <p>For multi-file refactors, use <em>Copilot Edits</em> instead of asking chat to generate code you copy-paste. Edits applies changes directly across files in one operation — fewer round trips, less context, no manual transfer overhead.</p>
+          <div class="tags"><span class="tag accent">VS Code</span><span class="tag">Multi-file</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Choose Ask, Edit, or Agent</h3>
+          <p>Agent mode costs <strong>5–25×</strong> more than Ask for the same prompt — it triggers many internal LLM calls, file reads, and tool evaluations. "What does this function do?" → Ask. Single-file change → Edit. Multi-file refactor with clear scope → Agent. <em>Never</em> use Agent for a vague prompt.</p>
+          <div class="tags"><span class="tag danger">5–25×</span><span class="tag success">60–90% savings</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Scope instructions with <code>applyTo</code></h3>
+          <p>Split a big <code>copilot-instructions.md</code> into a small always-on core plus scoped files in <code>.github/instructions/</code>. Each takes an <code>applyTo</code> glob — Copilot only loads it when editing matching files. Flipping the always-on/scoped ratio cuts per-interaction context <strong>50–80%</strong>.</p>
+          <div class="tags"><span class="tag">Configuration</span><span class="tag success">50–80%</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Audit your MCP servers</h3>
+          <p>Each MCP tool definition costs 100–500 tokens — loaded <em>every agent step</em>. 10 servers × 5 tools × 200 tokens × 15 steps = <strong>150K tokens</strong> just describing tools. Disable what you don't need; use workspace <code>.vscode/mcp.json</code> instead of enabling everything globally.</p>
+          <div class="tags"><span class="tag danger">Hidden tax</span><span class="tag warn">MCP</span></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ====================== Section 3 ====================== -->
+    <section id="observability" class="tok-section">
+      <h2>3 · Observability · monitor your usage</h2>
+      <p class="lead">Track and understand your Copilot consumption to stay in control.</p>
+
+      <div class="tok-grid">
+        <article class="tok-card">
+          <h3>AI Credit tracking</h3>
+          <p>Monitor usage at <a href="https://github.com/settings/copilot" target="_blank" rel="noopener">github.com/settings/copilot</a>. From June 2026, Copilot uses <strong>usage-based billing</strong> — every interaction consumes AI Credits at <a href="https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing" target="_blank" rel="noopener">published per-model rates</a>. 1 AI Credit = $0.01 USD. Code completions and Next Edit suggestions remain unlimited.</p>
+          <div class="tags"><span class="tag accent">Settings</span><span class="tag">Dashboard</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Know your per-token costs</h3>
+          <p>Models have vastly different per-token rates. Output costs <strong>3–5×</strong> input. Agent mode and Cloud Agent sessions consume far more tokens per task than chat or completions because they run multiple internal LLM calls. Match model and surface to the value of the task.</p>
+          <div class="tags"><span class="tag">Awareness</span><span class="tag accent">AI Credits</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Model pricing tiers</h3>
+          <p><strong>Lightweight</strong> (GPT-5 mini, Gemini 3 Flash) cheapest. <strong>Versatile</strong> (GPT-4.1, Sonnet, Haiku) mid-range. <strong>Powerful</strong> (Opus, GPT-5.5, Gemini 2.5 Pro) most expensive. All draw from the same AI Credit pool — choosing the right tier per task is the primary cost lever.</p>
+          <div class="tags"><span class="tag">Billing</span><span class="tag accent">Tiers</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Build personal habits</h3>
+          <p>Periodically review your AI Credit consumption and reflect on which workflows cost the most. Long chat threads on expensive models? Could inline completions have done it? Small habit changes compound into big savings.</p>
+          <div class="tags"><span class="tag">Habits</span><span class="tag">Self-audit</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>CLI session awareness</h3>
+          <p>In Copilot CLI, use <code>/usage</code> to see current-session usage. Use <code>/compact</code> regularly to compress history and free up context. Watch for long-running agent loops that may burn through tokens.</p>
+          <div class="tags"><span class="tag accent">CLI</span><span class="tag success">Real-time</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Billing &amp; plan management</h3>
+          <p>Review included AI Credits at <a href="https://github.com/settings/billing" target="_blank" rel="noopener">github.com/settings/billing</a>. Each plan includes credits matching its price ($10 Pro, $39 Pro+, $19/user Business, $39/user Enterprise). Business and Enterprise pool unused credits across the org. Admins can set budgets at enterprise, cost-centre, and user levels.</p>
+          <div class="tags"><span class="tag">Billing</span><span class="tag">Plans</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Set a baseline first</h3>
+          <p>Before optimising, measure. Pick a representative task, note AI Credits consumed, then apply optimisations and re-run. Without a baseline you're guessing — the comparison is your signal, not generic percentage claims.</p>
+          <div class="tags"><span class="tag accent">Measurement</span><span class="tag">Before/after</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Recognise context overload</h3>
+          <p>Context overload doesn't always show up as a bill — sometimes as errors. Frequent internal errors, dropped connections, or "chat has reached its limit" messages mean context is too large. Don't retry — <code>/compact</code> or start fresh.</p>
+          <div class="tags"><span class="tag danger">Error signals</span><span class="tag">Debug</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Watch for runaway loops</h3>
+          <p>Agent mode and sub-agents can loop — retrying failed commands, re-reading files, exploring dead ends. Each iteration adds context and cost. If the AI is repeating itself or spinning on an error, intervene. A 30-second human fix beats 10 rounds of AI retries.</p>
+          <div class="tags"><span class="tag warn">Agentic</span><span class="tag">Intervention</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Prune context files ruthlessly</h3>
+          <p>Research shows LLM-generated context files (from <code>/init</code> or similar) <strong>hurt</strong> agent performance while increasing cost <strong>20–23%</strong>. Agents already know how to <code>ls</code> and <code>grep</code>. Delete anything discoverable. Keep only landmines: things that look normal but cause mistakes ("Use uv not pip", "Don't refactor the auth module").</p>
+          <div class="tags"><span class="tag success">Research-backed</span><span class="tag success">20–23%</span></div>
+        </article>
+        <article class="tok-card">
+          <h3>Keep commits &amp; reviews terse</h3>
+          <p>The Coding Agent reads git history and PR comments — every verbose commit or review costs tokens when ingested. Use Conventional Commits, subject ≤50 chars. For reviews, one-line format with severity prefix: "L42: 🔴 bug: user can be null. Add null guard." (~12 tokens vs ~40 for a paragraph). Compounds across a repo's history.</p>
+          <div class="tags"><span class="tag">Git hygiene</span><span class="tag success">Compound</span></div>
+        </article>
+      </div>
+    </section>
+
+    <footer class="tok-footer">
+      <strong>Source:</strong> GitHub's <a href="https://support.github.com/product-guides/github-copilot/accelerate-usage/improve-agent-quality-and-token-optimization" target="_blank" rel="noopener">Improve agent quality and token optimization</a> product guide. Content adapted with attribution from the MIT-licensed <a href="https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/token-optimization.html" target="_blank" rel="noopener">UBB-Business-Value-Analyser</a> (see <code>vendor/UBB-BVA/</code> in this repo). Pair this with the Forecaster page to model how these habits change projected spend.
+    </footer>
+  </main>
+
+  <script src="assets/data.js"></script>
+  <script src="assets/shell.js"></script>
+  <script>
+    AEUFShell.mount({ page: "token-optimization" });
+  </script>
+</body>
+</html>

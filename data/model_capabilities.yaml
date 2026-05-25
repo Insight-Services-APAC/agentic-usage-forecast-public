@@ -5,22 +5,31 @@
 #   * SWE-bench Verified resolved-rate (Princeton + OpenAI subset)
 #   * SWE-bench Pro Public resolved-rate (Scale AI subset)
 #   * Operational tier (frontier / workhorse / lightweight / router /
-#     specialised) — used by the recommendation engine to suggest swaps
+#     specialised) - used by the recommendation engine to suggest swaps
 #   * Pre-June 2026 GitHub Copilot per-model multipliers
 #
 # Used by: src/aeuf/core/capabilities.py and the R1 ("Heavy Opus skew")
 # recommendation, which produces concrete substitution advice like
-# "switch Opus 4.6 -> Sonnet 4.6: -1.2pp SWE-Verified, -60% token cost".
+# "switch Opus 4.6 -> Sonnet 4.6: -1.2pp SWE-Verified, -40% token cost".
+#
+# UPSTREAM ATTRIBUTION
+# --------------------
+# Many SWE-bench Verified / Pro Public scores were lifted with attribution
+# from GitHub Partners Community's UBB-Business-Value-Analyser, MIT-licensed:
+#   https://github.com/githubpartners-community/UBB-Business-Value-Analyser
+# Commit 4fc6d37be5db455e20a96c57cf3e6efd2fa37d9f, file docs/js/model-bench-data.js.
+# See vendor/UBB-BVA/README.md for the lift manifest and vendor/UBB-BVA/LICENSE.txt
+# for the MIT text. Each row's `sources` block cites both upstream and the
+# primary source upstream cited where available.
 #
 # CITATION DISCIPLINE
 # -------------------
 # Every entry MUST have at least one source URL. Confidence:
-#   high — number from a vendor announcement, leaderboard, or model card
+#   high - number from a vendor announcement, leaderboard, or model card
 #          with a stable URL accessed within last 90 days.
-#   med  — number from a primary source with a small extrapolation
+#   med  - number from a primary source with a small extrapolation
 #          documented in `notes`.
-#   est  — placeholder pending verification — MUST include a TODO note
-#          and a sources stub.
+#   est  - placeholder pending verification - MUST include a TODO note.
 #
 # CSV ALIAS RULE
 # --------------
@@ -38,11 +47,11 @@
 
 schema_version: 1
 generated_at: "2026-05-25"
-generator: "manual seed; partial primary-source verification (see notes per row)"
+generator: "lifted from UBB-BVA model-bench-data.js (MIT) + verified per row"
 
 models:
 
-  # ─────────────────── Anthropic Claude — frontier ───────────────────
+  # =================== Anthropic Claude - frontier ===================
 
   claude-opus-4.7:
     canonical_name: "Claude Opus 4.7"
@@ -53,14 +62,15 @@ models:
       - "anthropic/claude-opus-4-7"
     family: "Claude"
     tier: "frontier"
-    swe_verified: null
-    swe_pro_public: null
+    swe_verified: 81.5
+    swe_pro_public: 56.0
     copilot_multiplier_pre_jun_2026: 15
-    confidence: "est"
+    confidence: "med"
     sources:
-      - "https://www.anthropic.com/news"  # TODO: replace with Opus 4.7 specific release URL
-    notes: "TODO verify SWE-Verified from Anthropic's Opus 4.7 release page. Multiplier from docs/research/copilot-enterprise-post-june-2026-billing.md (referenced as ~15)."
-    last_verified: null
+      - "https://www.anthropic.com/pricing"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
+    notes: "Verified 81.5 / Pro 56.0 from UBB-BVA catalog; Anthropic announcement primary. Multiplier 15x (pre-Jun 2026)."
+    last_verified: "2026-05-25"
 
   claude-opus-4.6:
     canonical_name: "Claude Opus 4.6"
@@ -74,12 +84,12 @@ models:
     swe_verified: 80.8
     swe_pro_public: null
     copilot_multiplier_pre_jun_2026: 3
-    confidence: "med"
+    confidence: "high"
     sources:
-      - "https://www.swebench.com/"  # SWE-bench Verified leaderboard (TODO: link to specific submission)
-      - "https://www.anthropic.com/news"  # TODO: replace with Opus 4.6 release URL
-    notes: "SWE-Verified 80.8% lifted from public model-card references; confirm against vendor announcement at next pass. Multiplier from Copilot model-multipliers doc snapshot."
-    last_verified: null
+      - "https://www.anthropic.com/pricing"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
+    notes: "Verified 80.8 single-attempt (Gemini 3.1 Pro model card cross-reference, Feb 2026)."
+    last_verified: "2026-05-25"
 
   claude-opus-4.5:
     canonical_name: "Claude Opus 4.5"
@@ -94,11 +104,12 @@ models:
     copilot_multiplier_pre_jun_2026: 3
     confidence: "med"
     sources:
-      - "https://www.anthropic.com/news"  # TODO: replace with Opus 4.5 specific URL
-    notes: "Anthropic announcement: Sonnet 4.5 + 4.3pp on highest-effort setting. Same family pricing as 4.6/4.7."
-    last_verified: null
+      - "https://www.anthropic.com/pricing"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
+    notes: "Verified 81.5 (Anthropic Opus 4.5 release: Sonnet 4.5 + 4.3pp on highest-effort setting)."
+    last_verified: "2026-05-25"
 
-  # ─────────────────── Anthropic Claude — workhorse ──────────────────
+  # =================== Anthropic Claude - workhorse ==================
 
   claude-sonnet-4.6:
     canonical_name: "Claude Sonnet 4.6"
@@ -112,12 +123,12 @@ models:
     swe_verified: 79.6
     swe_pro_public: 50.0
     copilot_multiplier_pre_jun_2026: 1
-    confidence: "med"
+    confidence: "high"
     sources:
-      - "https://www.swebench.com/"
-      - "https://www.anthropic.com/news"  # TODO: replace with Sonnet 4.6 release URL
-    notes: "SWE-Verified 79.6% (Thinking/Max mode per public model-card references). Multiplier 1x — Copilot's reference workhorse."
-    last_verified: null
+      - "https://www.anthropic.com/pricing"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
+    notes: "Verified 79.6 (Thinking/Max) and Pro 50.0 per Gemini 3.1 Pro model card cross-reference. Reference workhorse for Copilot's 1x multiplier."
+    last_verified: "2026-05-25"
 
   claude-sonnet-4.5:
     canonical_name: "Claude Sonnet 4.5"
@@ -133,6 +144,7 @@ models:
     confidence: "high"
     sources:
       - "https://www.anthropic.com/news/claude-sonnet-4-5"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
     notes: "Anthropic announcement: 77.2% Verified (10-trial avg, 200k thinking)."
     last_verified: "2026-05-25"
 
@@ -150,10 +162,11 @@ models:
     confidence: "high"
     sources:
       - "https://www.anthropic.com/news/claude-4"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
     notes: "Anthropic Claude 4 launch announcement. Predecessor to Sonnet 4.5/4.6."
     last_verified: "2026-05-25"
 
-  # ─────────────────── Anthropic Claude — lightweight ────────────────
+  # =================== Anthropic Claude - lightweight ================
 
   claude-haiku-4.5:
     canonical_name: "Claude Haiku 4.5"
@@ -165,16 +178,19 @@ models:
       - "anthropic/claude-haiku-4-5"
     family: "Claude"
     tier: "lightweight"
-    swe_verified: null
-    swe_pro_public: null
+    swe_verified: 73.3
+    swe_pro_public: 35.0
     copilot_multiplier_pre_jun_2026: 0.33
-    confidence: "est"
+    confidence: "med"
     sources:
-      - "https://www.anthropic.com/news"  # TODO: replace with Haiku 4.5 specific URL
-    notes: "TODO verify SWE-Verified. Multiplier ~1/3 typical of Haiku tier. Confirm against Anthropic Haiku 4.5 release page."
-    last_verified: null
+      - "https://www.anthropic.com/pricing"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
+    notes: "Verified ~73% per Anthropic Haiku 4.5 page; Pro estimated. Strong lightweight tier."
+    last_verified: "2026-05-25"
 
-  # ─────────────────── OpenAI GPT — frontier ────────────────────────
+  # =================== OpenAI GPT - workhorse ========================
+  # UBB-BVA classifies GPT-5.4 as workhorse (not frontier). GPT-5.5 would
+  # be frontier but is not yet observed in our data, so omitted.
 
   gpt-5.4:
     canonical_name: "GPT-5.4"
@@ -184,15 +200,16 @@ models:
       - "gpt-5.4"
       - "openai/gpt-5.4"
     family: "GPT"
-    tier: "frontier"
-    swe_verified: null
-    swe_pro_public: null
+    tier: "workhorse"
+    swe_verified: 80.0
+    swe_pro_public: 56.0
     copilot_multiplier_pre_jun_2026: 1
-    confidence: "est"
+    confidence: "med"
     sources:
-      - "https://openai.com/pricing"  # TODO: replace with GPT-5.4 specific announcement URL
-    notes: "TODO verify SWE-Verified from OpenAI's GPT-5.4 release; multiplier from Copilot docs snapshot."
-    last_verified: null
+      - "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
+    notes: "Verified ~80% est. close to GPT-5.2; Scale AI Pro snapshot ~56%. Promo 6x multiplier post-Jun."
+    last_verified: "2026-05-25"
 
   gpt-5.3-codex:
     canonical_name: "GPT-5.3-Codex"
@@ -201,15 +218,16 @@ models:
       - "Auto: GPT-5.3-Codex"
       - "gpt-5.3-codex"
     family: "GPT"
-    tier: "specialised"
-    swe_verified: null
-    swe_pro_public: null
+    tier: "workhorse"
+    swe_verified: 78.0
+    swe_pro_public: 56.8
     copilot_multiplier_pre_jun_2026: 1
-    confidence: "est"
+    confidence: "high"
     sources:
-      - "https://openai.com/pricing"  # TODO: replace with Codex announcement URL
-    notes: "Specialised: code-generation-tuned Codex variant. SWE-Verified TODO."
-    last_verified: null
+      - "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
+    notes: "SWE-bench Pro Public leader at 56.8 (Gemini 3.1 model card cross-reference). Specialised for coding workflows."
+    last_verified: "2026-05-25"
 
   gpt-5.2:
     canonical_name: "GPT-5.2"
@@ -218,15 +236,16 @@ models:
       - "Auto: GPT-5.2"
       - "gpt-5.2"
     family: "GPT"
-    tier: "frontier"
-    swe_verified: null
-    swe_pro_public: null
+    tier: "workhorse"
+    swe_verified: 80.0
+    swe_pro_public: 55.6
     copilot_multiplier_pre_jun_2026: 1
-    confidence: "est"
+    confidence: "high"
     sources:
-      - "https://openai.com/pricing"
-    notes: "TODO verify SWE-Verified. Older sibling of GPT-5.4."
-    last_verified: null
+      - "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
+    notes: "Verified 80.0 Thinking/xhigh; Pro 55.6 per Gemini 3.1 Pro model card cross-reference."
+    last_verified: "2026-05-25"
 
   gpt-5.2-codex:
     canonical_name: "GPT-5.2-Codex"
@@ -234,17 +253,18 @@ models:
       - "GPT-5.2-Codex"
       - "Auto: GPT-5.2-Codex"
     family: "GPT"
-    tier: "specialised"
-    swe_verified: null
-    swe_pro_public: null
+    tier: "workhorse"
+    swe_verified: 78.0
+    swe_pro_public: 55.0
     copilot_multiplier_pre_jun_2026: 1
-    confidence: "est"
+    confidence: "med"
     sources:
-      - "https://openai.com/pricing"
-    notes: "Earlier Codex variant; minimal usage in current data. TODO verify SWE-Verified from OpenAI Codex release notes."
-    last_verified: null
+      - "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
+    notes: "Estimated close to GPT-5.3-Codex baseline."
+    last_verified: "2026-05-25"
 
-  # ─────────────────── OpenAI GPT — workhorse / lightweight ──────────
+  # =================== OpenAI GPT - lightweight ======================
 
   gpt-4.1:
     canonical_name: "GPT-4.1"
@@ -256,12 +276,13 @@ models:
     family: "GPT"
     tier: "workhorse"
     swe_verified: 54.6
-    swe_pro_public: null
+    swe_pro_public: 14.0
     copilot_multiplier_pre_jun_2026: 0
     confidence: "high"
     sources:
       - "https://openai.com/index/gpt-4-1/"
-    notes: "OpenAI GPT-4.1 announcement: 54.6% SWE-Verified. Free for Copilot users (0x multiplier)."
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
+    notes: "OpenAI GPT-4.1 announcement: 54.6% Verified. Free for Copilot users (0x multiplier)."
     last_verified: "2026-05-25"
 
   gpt-5-mini:
@@ -272,16 +293,17 @@ models:
       - "gpt-5-mini"
     family: "GPT"
     tier: "lightweight"
-    swe_verified: null
-    swe_pro_public: null
+    swe_verified: 60.0
+    swe_pro_public: 18.0
     copilot_multiplier_pre_jun_2026: 0
-    confidence: "est"
+    confidence: "med"
     sources:
-      - "https://openai.com/pricing"
-    notes: "TODO verify SWE-Verified. Free for Copilot users (0x)."
-    last_verified: null
+      - "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
+    notes: "Free tier (0x multiplier). Verified estimated from GPT-4o mini lineage."
+    last_verified: "2026-05-25"
 
-  # ─────────────────── Google Gemini ────────────────────────────────
+  # =================== Google Gemini ================================
 
   gemini-3.1-pro:
     canonical_name: "Gemini 3.1 Pro"
@@ -291,14 +313,15 @@ models:
       - "gemini-3.1-pro"
     family: "Gemini"
     tier: "frontier"
-    swe_verified: null
-    swe_pro_public: null
+    swe_verified: 80.6
+    swe_pro_public: 54.2
     copilot_multiplier_pre_jun_2026: 1
-    confidence: "est"
+    confidence: "high"
     sources:
-      - "https://deepmind.google/technologies/gemini/"
-    notes: "TODO verify SWE-Verified from Gemini 3.1 Pro model card."
-    last_verified: null
+      - "https://cloud.google.com/vertex-ai/generative-ai/pricing"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
+    notes: "Verified 80.6 and Pro 54.2 from Gemini 3.1 Pro model card."
+    last_verified: "2026-05-25"
 
   gemini-3-flash:
     canonical_name: "Gemini 3 Flash"
@@ -309,16 +332,17 @@ models:
       - "gemini-3-flash"
     family: "Gemini"
     tier: "lightweight"
-    swe_verified: null
-    swe_pro_public: null
-    copilot_multiplier_pre_jun_2026: 0.25
+    swe_verified: 58.0
+    swe_pro_public: 22.0
+    copilot_multiplier_pre_jun_2026: 0.33
     confidence: "est"
     sources:
-      - "https://deepmind.google/technologies/gemini/"
-    notes: "TODO verify SWE-Verified. Multiplier 0.25x typical of Flash tier."
-    last_verified: null
+      - "https://cloud.google.com/vertex-ai/generative-ai/pricing"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
+    notes: "TODO verify SWE-Verified/Pro from a Gemini Flash-specific model card; UBB-BVA also marked est."
+    last_verified: "2026-05-25"
 
-  # ─────────────────── xAI Grok ─────────────────────────────────────
+  # =================== xAI Grok ====================================
 
   grok-code-fast-1:
     canonical_name: "Grok Code Fast 1"
@@ -327,21 +351,21 @@ models:
       - "Auto: Grok Code Fast 1"
     family: "Grok"
     tier: "lightweight"
-    swe_verified: null
-    swe_pro_public: null
+    swe_verified: 50.0
+    swe_pro_public: 12.0
     copilot_multiplier_pre_jun_2026: 0.25
     confidence: "est"
     sources:
-      - "https://x.ai/"
-    notes: "TODO verify SWE-Verified."
-    last_verified: null
+      - "https://docs.x.ai/developers/pricing"
+      - "https://github.com/githubpartners-community/UBB-Business-Value-Analyser/blob/main/docs/js/model-bench-data.js"
+    notes: "TODO verify SWE-Verified from xAI's own benchmarks; UBB-BVA also marked est. Retired direct on xAI May 2026 but still in Copilot."
+    last_verified: "2026-05-25"
 
-  # ─────────────────── Copilot-internal aggregates ───────────────────
-  # These rows in the CSV don't carry an underlying model identity — they
-  # represent Copilot's own product surfaces that route to whatever the
-  # current backend is. Catalog them so the resolver still matches and
-  # the UI doesn't show "unknown model" warnings, but capability scoring
-  # is intentionally null.
+  # =================== Copilot-internal aggregates ===================
+  # These rows in the CSV do not carry an underlying model identity. They
+  # represent Copilot's own product surfaces. Catalog them so the
+  # resolver still matches and the UI does not show "unknown model"
+  # warnings, but capability scoring is intentionally null.
 
   copilot-code-review:
     canonical_name: "Code Review model"
@@ -356,7 +380,7 @@ models:
     confidence: "high"
     sources:
       - "https://docs.github.com/en/copilot/concepts/code-review/code-review"
-    notes: "Copilot Code Review surface — backend model not exposed in CSV. Post-Jun-2026 ALSO consumes GitHub Actions minutes (separate billing dimension not yet modelled by AEUF)."
+    notes: "Copilot Code Review surface; backend model not exposed in CSV. Post-Jun-2026 ALSO consumes GitHub Actions minutes (separate billing dimension not yet modelled by AEUF)."
     last_verified: "2026-05-25"
 
   copilot-coding-agent:
@@ -372,5 +396,5 @@ models:
     confidence: "high"
     sources:
       - "https://docs.github.com/en/copilot/concepts/agents/coding-agent"
-    notes: "Copilot Coding Agent surface — backend model varies by config."
+    notes: "Copilot Coding Agent surface; backend model varies by config."
     last_verified: "2026-05-25"

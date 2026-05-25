@@ -215,8 +215,11 @@ def test_find_best_swap_no_target_returns_none(catalog: CapabilityCatalog) -> No
 
 
 def test_find_best_swap_source_missing_bench_returns_none(catalog: CapabilityCatalog) -> None:
-    """Models without a SWE-Verified score can't produce a quantified swap."""
-    cost_by_key = {"claude-opus-4.7": 0.041, "claude-sonnet-4.6": 0.025}
-    swap = find_best_swap(catalog, "claude-opus-4.7", cost_by_key)
-    # Opus 4.7 currently lacks swe_verified (est confidence), so no swap.
+    """Models without a SWE-Verified score can't produce a quantified swap.
+
+    Uses copilot-code-review which is permanently bench-null by design
+    (backend model not exposed by GitHub).
+    """
+    cost_by_key = {"copilot-code-review": 0.041, "claude-sonnet-4.6": 0.025}
+    swap = find_best_swap(catalog, "copilot-code-review", cost_by_key)
     assert swap is None
