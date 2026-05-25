@@ -139,8 +139,23 @@ def _build_capabilities_section(conn: duckdb.DuckDBPyConnection) -> list[dict]:
     Shipped to the client so the R1 ("Heavy Opus skew") recommendation
     can produce concrete substitution advice with capability and cost
     deltas, rather than the generic "use Sonnet" message.
+
+    Failure mode: an unreadable / missing catalog must NOT 500 the entire
+    bootstrap (the whole page goes down). Log and return an empty list;
+    R1 falls back to its generic-advice path. This guard caught the
+    PR #33 incident where the new YAML was not shipped in the image.
     """
-    catalog = CapabilityCatalog.load()
+    try:
+        catalog = CapabilityCatalog.load()
+    except FileNotFoundError:
+        log.warning(
+            "model_capabilities.yaml not found — R1 will fall back to generic advice. "
+            "Check Dockerfile + .dockerignore allow-list the file."
+        )
+        return []
+    except Exception as exc:  # pragma: no cover — defensive
+        log.warning("capability catalog failed to load (%s) — R1 falls back", exc)
+        return []
     # Build a lower-cased model_name → rates index from the pricing table.
     # The same name can appear under multiple vendors; prefer the first non-null.
     # The table may not exist in fresh / test DBs — degrade gracefully: ship

@@ -18,6 +18,7 @@ build/
 data/*
 !data/practices.csv
 !data/licenses.yaml
+!data/model_capabilities.yaml
 
 # Local-only docs / screenshots
 docs/

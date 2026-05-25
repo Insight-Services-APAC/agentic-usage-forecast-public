@@ -40,8 +40,12 @@ COPY --chown=aeuf:aeuf design_app/  /app/design_app/
 # bu_role_mapping and department_to_practice are DB-backed admin-editable
 # from a fresh-empty state; small enough that re-entry through the UI is
 # acceptable, so no image-baked seed for those.
-COPY --chown=aeuf:aeuf data/practices.csv  /app/data/practices.csv
-COPY --chown=aeuf:aeuf data/licenses.yaml  /app/data/licenses.yaml
+COPY --chown=aeuf:aeuf data/practices.csv           /app/data/practices.csv
+COPY --chown=aeuf:aeuf data/licenses.yaml           /app/data/licenses.yaml
+# model_capabilities.yaml drives R1's concrete swap recommendations; loaded
+# on every bootstrap (not a one-time seed). Without it,
+# build_bootstrap_data raises FileNotFoundError and every page 500s.
+COPY --chown=aeuf:aeuf data/model_capabilities.yaml /app/data/model_capabilities.yaml
 
 # Volume mount target. Container Apps will attach Azure Files here at /data
 # at runtime. The build-time mkdir is just a placeholder; the bicep
