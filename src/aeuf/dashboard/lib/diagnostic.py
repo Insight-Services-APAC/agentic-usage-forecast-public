@@ -184,7 +184,18 @@ def signal_token_class_share(t: dict) -> Signal | None:
                   metric)
 
 
-def signal_model_mix(by_model: pd.DataFrame) -> Signal | None:
+def signal_model_mix(
+    by_model: pd.DataFrame,
+    swap_rationale: str | None = None,
+) -> Signal | None:
+    """R1 — model-mix signal.
+
+    When ``swap_rationale`` is provided (caller looked it up against the
+    capability catalog), it replaces the generic "use Sonnet" advice with
+    a concrete substitution proposal. Kept in parallel with the JS
+    diagnose() in design_app/static/assets/data.js — drift between the
+    two means two different recommendations for the same user.
+    """
     share = _model_share(by_model)
     if not share:
         return None
@@ -192,15 +203,21 @@ def signal_model_mix(by_model: pd.DataFrame) -> Signal | None:
     sonnet = share.get("sonnet", 0)
     haiku = share.get("haiku", 0)
     metric = f"Opus {opus*100:.0f}% · Sonnet {sonnet*100:.0f}% · Haiku {haiku*100:.0f}%"
+    generic_heavy = (
+        f"{metric}. Opus dominates spend with negligible Sonnet/Haiku. Routing 40–60% "
+        "of routine work to Sonnet typically cuts blended spend 25–35%. Biggest single "
+        "lever available."
+    )
+    generic_leaning = (
+        f"{metric}. Some routing opportunity — try defaulting to Sonnet for non-architectural work."
+    )
     if opus > 0.70 and sonnet < 0.10 and haiku < 0.05:
         return Signal("Model mix", "alert", "Heavy Opus skew",
-                      f"{metric}. Opus dominates spend with negligible Sonnet/Haiku. Routing 40–60% "
-                      "of routine work to Sonnet typically cuts blended spend 25–35%. Biggest single "
-                      "lever available.",
+                      swap_rationale or generic_heavy,
                       metric)
     if opus > 0.50:
         return Signal("Model mix", "warn", "Opus-leaning",
-                      f"{metric}. Some routing opportunity — try defaulting to Sonnet for non-architectural work.",
+                      swap_rationale or generic_leaning,
                       metric)
     if opus < 0.30 and sonnet > 0.50:
         return Signal("Model mix", "ok", "Mature routing",

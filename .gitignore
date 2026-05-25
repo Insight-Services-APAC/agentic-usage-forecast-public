@@ -23,6 +23,7 @@ data/*
 !data/synthetic.csv
 !data/practices.csv
 !data/licenses.yaml
+!data/model_capabilities.yaml
 !data/bu_role_mapping.csv
 !data/department_to_practice.csv
 !data/claude_code/

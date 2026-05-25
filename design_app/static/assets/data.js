@@ -16,6 +16,10 @@
   const PRACTICE_ROLLUP = boot.practice_rollup || [];
   const PLAN_MIX  = boot.plan_mix || [];
   const MODELS    = boot.models || [];
+  // Capability catalog: per-model SWE-bench scores, tier, and pre-computed
+  // best-swap suggestions. Used by R1 to produce concrete substitution
+  // advice instead of generic "use Sonnet" messages.
+  const CAPABILITIES = boot.capabilities || [];
   const UPLOADS   = boot.uploads || [];
   const totals    = boot.totals || {};
   const VENDOR_SPLIT = boot.vendor_split || [];
@@ -157,8 +161,65 @@
     return WEEKS;
   }
 
+  // Resolve a CSV model string to a capability catalog entry. Mirrors the
+  // server-side resolver in capabilities.py: tries canonical name + aliases,
+  // case-insensitive, with one-step "Auto: " prefix fallback.
+  function capabilityFor(modelStr) {
+    if (!modelStr) return null;
+    const s = String(modelStr).trim().toLowerCase();
+    for (const c of CAPABILITIES) {
+      if ((c.canonical_name || "").toLowerCase() === s) return c;
+      if ((c.aliases || []).some(a => (a || "").toLowerCase() === s)) return c;
+    }
+    if (s.startsWith("auto: ")) return capabilityFor(modelStr.trim().slice(6));
+    return null;
+  }
+
+  // Heaviest catalog'd frontier-tier model in the user's model_split that
+  // ALSO has a suggested_swap (server pre-computed). Drives R1's concrete
+  // swap advice. Returns {model, vendor, spend, events, capability} or null.
+  function dominantSwappableFrontier(u) {
+    if (!u || !u.model_split || !u.model_split.length) return null;
+    let best = null;
+    for (const m of u.model_split) {
+      const cap = capabilityFor(m.model);
+      if (cap && cap.tier === "frontier" && cap.suggested_swap) {
+        if (!best || (m.spend || 0) > (best.spend || 0)) {
+          best = { ...m, capability: cap };
+        }
+      }
+    }
+    return best;
+  }
+
   function diagnose(u) {
     const out = [];
+    // R1 (Model mix) fires regardless of token-level data — opus_share is
+    // computed cross-vendor from row-level cost, so Copilot-only users who
+    // route through Claude Opus also trigger it. Placed outside the
+    // totalTokens gate that wraps R2/R3/R4 (those genuinely need tokens).
+    const opusShare = u.opus_share || 0;
+    if (opusShare > 0.5 && (u.spend_total || 0) > 500) {
+      const dominant = dominantSwappableFrontier(u);
+      const swap = dominant && dominant.capability.suggested_swap;
+      const level = opusShare > 0.7 ? "alert" : "warn";
+      const headline = opusShare > 0.7 ? "Heavy Opus skew" : "Opus-leaning";
+      const advice = swap
+        ? swap.rationale
+        : (opusShare > 0.7
+            ? "Route 40–60% of routine work to Sonnet — biggest single lever."
+            : "Default to Sonnet for non-architectural work.");
+      out.push({ level, code: "R1", name: "Model mix",
+        metric: fmtPct(opusShare, 0), headline,
+        verdict: `Opus is ${fmtPct(opusShare, 0)} of total spend.`,
+        advice });
+    } else if ((u.spend_total || 0) > 0) {
+      out.push({ level: "ok", code: "R1", name: "Model mix",
+        metric: fmtPct(opusShare, 0), headline: "Balanced",
+        verdict: `Opus is ${fmtPct(opusShare, 0)} of total spend.`,
+        advice: "Mix looks healthy." });
+    }
+
     const totalTokens = (u.input_tokens || 0) + (u.output_tokens || 0) + (u.cache_read || 0) + (u.cache_creation || 0);
     if (totalTokens > 0) {
       const cacheDenom = (u.input_tokens || 0) + (u.cache_read || 0);
@@ -185,25 +246,8 @@
           verdict: "Cache_creation / cache_read = " + cacheRWRatio.toFixed(3),
           advice: cacheRWRatio >= 0.2 ? "Tighten session cadence to keep cache warm." : "Sessions are amortising writes nicely." });
       }
-      // opus_share is now cross-vendor (Copilot routes to Claude Opus too),
-      // so the trigger is against total spend, not just CC spend.
-      const opusShare = u.opus_share || 0;
-      if (opusShare > 0.70 && u.spend_total > 500) {
-        out.push({ level: "alert", code: "R1", name: "Model mix",
-          metric: fmtPct(opusShare, 0), headline: "Heavy Opus skew",
-          verdict: `Opus is ${fmtPct(opusShare,0)} of total spend with negligible Sonnet/Haiku.`,
-          advice: "Route 40–60% of routine work to Sonnet — biggest single lever." });
-      } else if (opusShare > 0.5) {
-        out.push({ level: "warn", code: "R1", name: "Model mix",
-          metric: fmtPct(opusShare, 0), headline: "Opus-leaning",
-          verdict: `Opus is ${fmtPct(opusShare, 0)} of total spend.`,
-          advice: "Default to Sonnet for non-architectural work." });
-      } else {
-        out.push({ level: "ok", code: "R1", name: "Model mix",
-          metric: fmtPct(opusShare, 0), headline: "Balanced",
-          verdict: `Opus is ${fmtPct(opusShare, 0)} of total spend.`,
-          advice: "Mix looks healthy." });
-      }
+      // R1 (model mix) is now above the totalTokens gate so it fires for
+      // Copilot-only users routed through Claude Opus too. See above.
       if (u.variance_cv > 1.0) {
         out.push({ level: "warn", code: "R6", name: "Daily spend variance",
           metric: "CV " + u.variance_cv.toFixed(2), headline: "spiky usage",
@@ -230,8 +274,9 @@
   }
 
   window.AEUF = {
-    PRACTICES, VENDORS, PLANS, MODELS, USERS, WEEKS, PRACTICE_ROLLUP, PLAN_MIX,
+    PRACTICES, VENDORS, PLANS, MODELS, CAPABILITIES, USERS, WEEKS, PRACTICE_ROLLUP, PLAN_MIX,
     OPTIMISATIONS, UPLOADS, VENDOR_SPLIT, BILLING,
+    capabilityFor, dominantSwappableFrontier,
     CUMULATIVE_AIC, POOL_THRESHOLD, SPEND_INSIGHTS, ORGANIZATIONS, PRODUCTS,
     BOOT: { data_freshness: FRESHNESS, period: PERIOD },
     totals,

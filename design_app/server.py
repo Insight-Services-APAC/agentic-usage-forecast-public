@@ -48,6 +48,11 @@ from aeuf.core.billing import (
 from aeuf.core.billing import (
     to_dict as billing_to_dict,
 )
+from aeuf.core.capabilities import (
+    CapabilityCatalog,
+    blended_cost_per_turn_usd,
+    find_best_swap,
+)
 from aeuf.core.github_identity import (
     sync_github_identities,
     sync_identities_from_file,
@@ -120,6 +125,77 @@ def _get_conn() -> duckdb.DuckDBPyConnection:
 def _get_rw_conn() -> duckdb.DuckDBPyConnection:
     """Read-write DuckDB connection for ingest."""
     return connect(DB_PATH)
+
+
+def _build_capabilities_section(conn: duckdb.DuckDBPyConnection) -> list[dict]:
+    """Build the model-capability list for AEUF_BOOT.
+
+    Loads the YAML capability catalog, joins per-token rates from the
+    LiteLLM-derived ``pricing`` table, computes a typical-turn blended
+    cost for each entry, and finds a best-swap suggestion for every
+    frontier-tier entry whose source + target both have prices AND
+    SWE-Verified scores.
+
+    Shipped to the client so the R1 ("Heavy Opus skew") recommendation
+    can produce concrete substitution advice with capability and cost
+    deltas, rather than the generic "use Sonnet" message.
+    """
+    catalog = CapabilityCatalog.load()
+    # Build a lower-cased model_name → rates index from the pricing table.
+    # The same name can appear under multiple vendors; prefer the first non-null.
+    # The table may not exist in fresh / test DBs — degrade gracefully: ship
+    # the catalog without blended costs (and therefore without swap advice).
+    pricing_index: dict[str, tuple[float | None, float | None, float | None]] = {}
+    try:
+        rows = conn.execute(
+            "SELECT model, input_cost_per_token, "
+            "       cache_read_cost_per_token, output_cost_per_token "
+            "FROM pricing"
+        ).fetchall()
+    except duckdb.CatalogException:
+        rows = []
+    for row in rows:
+        model_name, inp, cached, outp = row
+        key = (model_name or "").lower()
+        existing = pricing_index.get(key)
+        if existing is None or existing[0] is None:
+            pricing_index[key] = (inp, cached, outp)
+
+    # For each catalog entry, find rates by trying canonical_name + aliases.
+    cost_by_key: dict[str, float] = {}
+    for m in catalog.all():
+        for cand in (m.canonical_name, *m.aliases):
+            rates = pricing_index.get(cand.lower())
+            if rates and rates[0] is not None and rates[2] is not None:
+                cost = blended_cost_per_turn_usd(*rates)
+                if cost:
+                    cost_by_key[m.key] = cost
+                break
+
+    # Build the shipped list. Swap suggestions only on frontier tier.
+    out: list[dict] = []
+    for m in catalog.all():
+        cost = cost_by_key.get(m.key)
+        swap = find_best_swap(catalog, m.key, cost_by_key) if m.tier == "frontier" else None
+        out.append({
+            "key":               m.key,
+            "canonical_name":    m.canonical_name,
+            "aliases":           list(m.aliases),
+            "family":            m.family,
+            "tier":              m.tier,
+            "swe_verified":      m.swe_verified,
+            "swe_pro_public":    m.swe_pro_public,
+            "confidence":        m.confidence,
+            "blended_cost_per_turn_usd": cost,
+            "suggested_swap": ({
+                "to_key":               swap.to_key,
+                "to_name":              swap.to_name,
+                "capability_delta_pp":  swap.capability_delta_pp,
+                "cost_ratio":           swap.cost_ratio,
+                "rationale":            swap.rationale,
+            } if swap else None),
+        })
+    return out
 
 
 # ── Bootstrap data builder ──────────────────────────────────────────────────
@@ -772,6 +848,7 @@ def build_bootstrap_data(
                  "default": o.default_savings, "applies": o.applies_to}
                 for o in OPTIMISATIONS
             ],
+            "capabilities":     _build_capabilities_section(conn),
         }
     finally:
         conn.close()
