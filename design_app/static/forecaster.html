@@ -325,35 +325,46 @@
     // cp30/cc30 are normalised 30-day inference rates. Compute by dividing
     // the observed spend by the data window's length in months (from BILLING).
     const dataMonths = (A.BILLING && A.BILLING.months) ? A.BILLING.months : 1.0;
+    // PURE baseline — today's actual mix, no policy applied. Cards labelled
+    // "Baseline · today's mix" use this. The ULB cap belongs in the scenario
+    // path, NOT here — otherwise the cap's savings get hidden inside the
+    // baseline and the user can't see what the cap is buying them.
     function baseline() {
       if (state.scope === "user") {
         const u = A.userById(state.userKey);
-        // ULB applied to a single user: cap their monthly spend if > cap.
-        const ulb = applyULB([u], state.ulbUsd);
         const plans = u.plan_cc ? { [u.plan_cc]: 1 } : {};
         const cpUsers = u.vendors.includes("copilot") ? 1 : 0;
         const ccUsers = u.vendors.includes("claude-code") ? 1 : 0;
+        const cp30 = (u.spend_copilot || 0) / dataMonths;
+        const cc30 = (u.spend_cc || 0) / dataMonths;
         return {
-          cp30: ulb.cp30, cc30: ulb.cc30, plans, cpUsers, ccUsers,
-          total30: ulb.cp30 + ulb.cc30, user: u,
-          ulbBlocked: ulb.blocked, ulbProtectedUsd: ulb.protectedUsd,
+          cp30, cc30, plans, cpUsers, ccUsers, total30: cp30 + cc30, user: u,
+          users: [u],
         };
       } else {
         const pid = AEUFShell.getPractice();
         const us = pid === "all" ? A.USERS : A.USERS.filter(u => u.practice_id === pid);
-        // ULB applied scope-wide. Order matters: cap BEFORE mix + optimisations
-        // so the slider operates on the policy-constrained baseline.
-        const ulb = applyULB(us, state.ulbUsd);
+        const cp30 = us.reduce((s, u) => s + (u.spend_copilot || 0), 0) / dataMonths;
+        const cc30 = us.reduce((s, u) => s + (u.spend_cc || 0), 0) / dataMonths;
         const plans = {};
         us.forEach(u => { if (u.plan_cc) plans[u.plan_cc] = (plans[u.plan_cc] || 0) + 1; });
         const cpUsers = us.filter(u => u.vendors.includes("copilot")).length;
         const ccUsers = us.filter(u => u.vendors.includes("claude-code")).length;
         return {
-          cp30: ulb.cp30, cc30: ulb.cc30, plans, cpUsers, ccUsers,
-          total30: ulb.cp30 + ulb.cc30, users: us,
-          ulbBlocked: ulb.blocked, ulbProtectedUsd: ulb.protectedUsd,
+          cp30, cc30, plans, cpUsers, ccUsers, total30: cp30 + cc30, users: us,
         };
       }
+    }
+
+    // POST-ULB baseline — what the scenario path uses as its starting point
+    // before applying mix shift + optimisations. Surfaces ULB stats (blocked
+    // users count, $/mo protected) so the rail readout stays accurate.
+    function postUlbBaseline(b) {
+      const ulb = applyULB(b.users || [], state.ulbUsd);
+      return {
+        cp30: ulb.cp30, cc30: ulb.cc30,
+        ulbBlocked: ulb.blocked, ulbProtectedUsd: ulb.protectedUsd,
+      };
     }
 
     function selected() {
@@ -362,13 +373,22 @@
     }
 
     function compute() {
-      const b = baseline();
+      const b = baseline();                        // PURE — no policy applied
+      const postUlb = postUlbBaseline(b);          // post-cap, pre-mix, pre-opts
+      // Forecast's "baseline" input is the scenario STARTING POINT for mix +
+      // opts. We pass the post-ULB rates so mix/opts compound on top of the
+      // cap. The PURE baseline is kept separately for the bill cards' "today"
+      // column so the user can see what the cap is saving.
       const fc = F.forecast({
-        baselineCopilot30d: b.cp30, baselineCc30d: b.cc30,
+        baselineCopilot30d: postUlb.cp30, baselineCc30d: postUlb.cc30,
         ccUserCount: b.ccUsers, ccPlanCounts: b.plans,
         copilotUserCount: b.cpUsers, horizonDays: state.horizon,
         copilotShare: state.copilotShare, selected: selected(),
       });
+      // Stash ULB stats on b so render() can surface them.
+      b.ulbBlocked = postUlb.ulbBlocked;
+      b.ulbProtectedUsd = postUlb.ulbProtectedUsd;
+      b.postUlb = postUlb;
       return { b, fc };
     }
 
