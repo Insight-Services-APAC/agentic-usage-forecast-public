@@ -52,9 +52,24 @@
     short:   o.short,
     default: Number(o.default),
     applies: o.applies,
+    practice_group: o.practice_group || null,
     icon:    o.icon || "leaf",
     detail:  o.detail || "",
   }));
+
+  // Detection findings — empirical evidence the Forecaster renders beside
+  // the R1–R6 toggles. Shape: { id, name, group, severity, related_codes,
+  // headline, evidence }. Produced server-side by aeuf.core.patterns.
+  const DETECTIONS = boot.detections || [];
+
+  // Severities the server may emit on a detection. Derived from the
+  // Python Severity Literal so the JS whitelist never drifts. The
+  // Forecaster builds ALLOWED_SEVERITIES from this and warns when a
+  // payload arrives with an unknown value. Fallback covers the
+  // emergency path where the server failed to emit the field at all.
+  const SEVERITIES = Array.isArray(boot.severities) && boot.severities.length
+    ? boot.severities
+    : ["low", "medium"];
 
   const fmtUsd = (v, decimals = 0) => {
     if (v == null || isNaN(v)) return "—";
@@ -275,7 +290,7 @@
 
   window.AEUF = {
     PRACTICES, VENDORS, PLANS, MODELS, CAPABILITIES, USERS, WEEKS, PRACTICE_ROLLUP, PLAN_MIX,
-    OPTIMISATIONS, UPLOADS, VENDOR_SPLIT, BILLING,
+    OPTIMISATIONS, DETECTIONS, SEVERITIES, UPLOADS, VENDOR_SPLIT, BILLING,
     capabilityFor, dominantSwappableFrontier,
     CUMULATIVE_AIC, POOL_THRESHOLD, SPEND_INSIGHTS, ORGANIZATIONS, PRODUCTS,
     BOOT: { data_freshness: FRESHNESS, period: PERIOD },

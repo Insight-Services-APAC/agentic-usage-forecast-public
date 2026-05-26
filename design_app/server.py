@@ -17,7 +17,7 @@ import time
 import uuid
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import duckdb
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -65,6 +65,7 @@ from aeuf.core.identity import (
     upsert_user,
 )
 from aeuf.core.normalise import normalise
+from aeuf.core.patterns import Severity, detect_patterns
 from aeuf.core.pricing import refresh as pricing_refresh
 from aeuf.core.store import connect, ensure_events_schema, insert_events
 from aeuf.dashboard.lib.forecast import OPTIMISATIONS
@@ -860,10 +861,25 @@ def build_bootstrap_data(
             "practice_scope":   practice_db_slug,
             "optimisations":    [
                 {"code": o.code, "label": o.label, "short": o.short,
-                 "default": o.default_savings, "applies": o.applies_to}
+                 "default": o.default_savings, "applies": o.applies_to,
+                 "practice_group": o.practice_group}
                 for o in OPTIMISATIONS
             ],
+            # Capabilities are a static catalog snapshot — they don't
+            # respond to the period filter. Detections DO honour the
+            # period filter (they're data-derived). The asymmetry is
+            # deliberate: the catalog is "what models are available";
+            # the detections are "what's happening in the data window".
             "capabilities":     _build_capabilities_section(conn),
+            "detections":       detect_patterns(
+                conn, period_clause=period_clause, period_params=period_params,
+            ),
+            # Severities the client may receive on a detection. Derived
+            # from the ``Severity`` Literal in ``aeuf.core.patterns`` so
+            # the JS whitelist + class-name CSS guards never drift from
+            # what the server can actually emit. The Forecaster's
+            # ``ALLOWED_SEVERITIES`` set is built from this list.
+            "severities":       list(get_args(Severity)),
         }
     finally:
         conn.close()

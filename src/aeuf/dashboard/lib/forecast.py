@@ -19,6 +19,24 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+# Practice-group taxonomy borrowed from Microsoft's AI Engineering Coach
+# (MIT, github.com/microsoft/AI-Engineering-Coach). Coach's full taxonomy
+# has five buckets: prompt-quality, session-hygiene, code-review,
+# tool-mastery, context-management. AEUF's R1–R6 only currently land in
+# three of those (tool-mastery, context-management, session-hygiene) —
+# the other two (prompt-quality, code-review) need per-request text /
+# review-pass signals that AEUF's daily-aggregate canonical row doesn't
+# carry. The narrow type below reflects what is REACHABLE today rather
+# than what Coach defines, so the UI never has to render an empty bucket.
+# Expand back to the full five once a per-request event tier lands and
+# new R-toggles can be authored against it. See
+# vendor/AI-Engineering-Coach/README.md for the lineage.
+PracticeGroup = Literal[
+    "session-hygiene",
+    "tool-mastery",
+    "context-management",
+]
+
 
 @dataclass(frozen=True)
 class Optimisation:
@@ -27,28 +45,29 @@ class Optimisation:
     short: str               # one-line description shown in the toggle
     default_savings: float   # 0.0–1.0
     applies_to: Literal["copilot", "claude-code", "all"]
+    practice_group: PracticeGroup
 
 
 # Defaults derived from the research note (midpoints of the documented ranges).
 OPTIMISATIONS: tuple[Optimisation, ...] = (
     Optimisation("R1", "Model routing Opus → Sonnet/Haiku",
                  "Default to Sonnet; reserve Opus for hard reasoning. Largest single lever.",
-                 0.30, "claude-code"),
+                 0.30, "claude-code", "tool-mastery"),
     Optimisation("R2", "Context discipline + /compact",
                  "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=70; deny-list build dirs; explicit /compact.",
-                 0.15, "claude-code"),
+                 0.15, "claude-code", "context-management"),
     Optimisation("R3", "5-min TTL awareness",
                  "Tighten session cadence to keep cache warm during bursty work.",
-                 0.10, "claude-code"),
+                 0.10, "claude-code", "context-management"),
     Optimisation("R4", "Output filtering",
                  "BASH_MAX_OUTPUT_LENGTH, MAX_MCP_OUTPUT_TOKENS, pre-grep logs.",
-                 0.07, "claude-code"),
+                 0.07, "claude-code", "tool-mastery"),
     Optimisation("R5", "Effort + thinking discipline",
                  "/effort low|medium for routine work; disable thinking for non-reasoning.",
-                 0.07, "claude-code"),
+                 0.07, "claude-code", "tool-mastery"),
     Optimisation("R6", "/clear between unrelated tasks",
                  "Stop carrying irrelevant context across task switches.",
-                 0.05, "claude-code"),
+                 0.05, "claude-code", "session-hygiene"),
 )
 
 # Subscription fee per user per month (USD).

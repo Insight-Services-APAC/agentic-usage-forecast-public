@@ -1117,3 +1117,50 @@ def test_bootstrap_last_complete_skips_future_dated_periods(
     boot = server_mod.build_bootstrap_data(today=date(2026, 5, 24))
     assert boot["period"]["last_complete"] == "2026-04", \
         "future-dated 2027-01 must be skipped, not picked as the anchor"
+
+
+# ── Practice-group taxonomy + detections JSON contract ──────────────────────
+def test_bootstrap_optimisations_carry_practice_group(app_with_isolated_db):
+    """The JS layer reads optimisations[i].practice_group to group R-cards by
+    practice. Dropping the field server-side silently breaks the UI without
+    failing test_patterns.py (which tests the Optimisation dataclass, not the
+    JSON shape)."""
+    from design_app import server as server_mod
+    boot = server_mod.build_bootstrap_data()
+    opts = boot.get("optimisations", [])
+    assert opts, "bootstrap must always emit the R1–R6 optimisations list"
+    allowed = {"session-hygiene", "tool-mastery", "context-management"}
+    for o in opts:
+        assert o.get("practice_group") in allowed, (
+            f"{o.get('code')!r} missing or invalid practice_group: {o!r}"
+        )
+
+
+def test_bootstrap_emits_detections_list(app_with_isolated_db):
+    """Bootstrap must always include a `detections` key, even when empty —
+    the JS layer assumes `boot.detections || []`. A missing key would not
+    break with the `|| []` fallback today but would mask a server-side
+    regression where the runner stopped being called at all."""
+    from design_app import server as server_mod
+    boot = server_mod.build_bootstrap_data()
+    assert "detections" in boot, "detections key must be present"
+    assert isinstance(boot["detections"], list), "detections must be a list"
+    # Empty DB → no triggers (each detector requires non-trivial data volumes).
+    assert boot["detections"] == []
+
+
+def test_bootstrap_emits_severities_matches_python_literal(app_with_isolated_db):
+    """The JS `ALLOWED_SEVERITIES` whitelist is built from `boot.severities` so
+    that the JS guard cannot drift from what the server can emit. Verify the
+    server's emitted list matches `typing.get_args(Severity)` exactly — if a
+    future contributor narrows or widens the Literal, this test catches a
+    forgotten server-side update."""
+    from typing import get_args
+
+    from aeuf.core.patterns import Severity
+    from design_app import server as server_mod
+    boot = server_mod.build_bootstrap_data()
+    assert boot.get("severities") == list(get_args(Severity)), (
+        "boot.severities must mirror the Severity Literal exactly; "
+        f"got {boot.get('severities')!r}, expected {list(get_args(Severity))!r}"
+    )

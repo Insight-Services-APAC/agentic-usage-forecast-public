@@ -14,3 +14,14 @@ internal information-classification policies.
 Third-party components used by this software retain their respective
 licences. See `pyproject.toml` for the Python dependency list and the
 `package.json` files under `node_modules/` for the JavaScript dependencies.
+
+Lifted-source attributions (concept and/or code borrowed under permissive
+licences) live under `vendor/`:
+
+- `vendor/UBB-BVA/` — UBB-Business-Value-Analyser (MIT, GitHub Partners).
+  Model capability YAML, token-optimisation guide, ULB lever concept, synthetic
+  generator. See `vendor/UBB-BVA/README.md` for the per-file lineage.
+- `vendor/AI-Engineering-Coach/` — Microsoft AI Engineering Coach (MIT).
+  Practice-group taxonomy and the optimisation-pattern detection naming
+  borrowed in `src/aeuf/core/patterns.py` and `src/aeuf/dashboard/lib/forecast.py`.
+  See `vendor/AI-Engineering-Coach/README.md` for the per-concept lineage.

@@ -105,6 +105,31 @@ class CapabilityCatalog:
         catalog._build_alias_index()
         return catalog
 
+    @classmethod
+    def load_cached(cls, path: Path | str | None = None) -> "CapabilityCatalog":
+        """Return a memoised catalog for the default path.
+
+        Same return as :meth:`load`, but the default-path load is memoised
+        so hot callers (e.g. ``patterns.detect_frontier_overreliance`` on
+        every bootstrap request) don't reread the YAML. Cache survives for
+        the lifetime of the importing process; pytest fixtures must call
+        :meth:`clear_cache` between tests if they monkey-patch the YAML
+        or want fresh disk reads (see ``tests/conftest.py``). Non-default
+        paths bypass the cache because tests want fresh loads.
+        """
+        if path is not None:
+            return cls.load(path)
+        cached = _DEFAULT_CATALOG_CACHE.get("default")
+        if cached is None:
+            cached = cls.load()
+            _DEFAULT_CATALOG_CACHE["default"] = cached
+        return cached
+
+    @classmethod
+    def clear_cache(cls) -> None:
+        """Drop the :meth:`load_cached` memoised entry. Test isolation only."""
+        _DEFAULT_CATALOG_CACHE.clear()
+
     def _build_alias_index(self) -> None:
         idx: dict[str, str] = {}
         for key, m in self.by_key.items():
@@ -135,6 +160,9 @@ class CapabilityCatalog:
 
     def all(self) -> Iterable[ModelCapability]:
         return self.by_key.values()
+
+
+_DEFAULT_CATALOG_CACHE: dict[str, "CapabilityCatalog"] = {}
 
 
 def _as_float_or_none(v: object) -> float | None:

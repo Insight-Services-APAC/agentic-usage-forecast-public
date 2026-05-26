@@ -71,6 +71,44 @@
       color: var(--success); background: var(--success-lite);
       padding: 2px 6px; border-radius: 4px; margin-left: 6px; vertical-align: 1px;
     }
+    /* "Observed" pill — empirical evidence from aeuf.core.patterns. Distinct
+       from "suggested" (which is recommendation-engine output, not data-driven). */
+    .rcard .badge-observed {
+      display: inline-block; font-size: 0.62rem; font-weight: 700;
+      letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--warning); background: var(--warning-lite);
+      padding: 2px 6px; border-radius: 4px; margin-left: 6px; vertical-align: 1px;
+    }
+
+    /* Observations card — lists triggered detections from aeuf.core.patterns. */
+    .obs-list { display: flex; flex-direction: column; gap: 12px; }
+    .obs-item {
+      display: grid; grid-template-columns: auto 1fr auto;
+      gap: 12px; align-items: start; padding: 12px 14px;
+      border: 1px solid var(--b-light); border-radius: 10px;
+      background: var(--s-surface);
+    }
+    .obs-item .obs-dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      margin-top: 6px; background: var(--t-muted);
+    }
+    .obs-item.sev-low    .obs-dot { background: var(--t-muted); }
+    .obs-item.sev-medium .obs-dot { background: var(--warning); }
+    .obs-item .obs-body .obs-title { font-weight: 600; color: var(--t-primary); font-size: 0.88rem; }
+    .obs-item .obs-body .obs-meta {
+      font-size: 0.68rem; letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--t-muted); margin-top: 2px;
+    }
+    .obs-item .obs-body .obs-headline { color: var(--t-secondary, var(--t-primary)); font-size: 0.8rem; margin-top: 6px; line-height: 1.45; }
+    .obs-item .obs-rcodes { display: flex; flex-direction: column; gap: 4px; align-items: flex-end; }
+    .obs-item .obs-rcode {
+      font-size: 0.7rem; font-weight: 700; color: var(--harmony);
+      background: var(--harmony-sheer); padding: 2px 8px; border-radius: 6px;
+    }
+    .obs-empty {
+      padding: 14px 16px; border: 1px dashed var(--b-light); border-radius: 10px;
+      color: var(--t-muted); font-size: 0.82rem; text-align: center;
+    }
     .rcard .saver { padding: 8px 0 0; display: none; }
     .rcard.active .saver { display: block; }
     .rcard .saver .row { display: flex; justify-content: space-between; align-items: center; font-size: 0.74rem; color: var(--t-muted); }
@@ -211,6 +249,18 @@
             </div>
           </div>
           <div id="projection" style="height: 300px;"></div>
+        </div>
+
+        <!-- Observations — empirical evidence behind the R-toggles, sourced
+             from aeuf.core.patterns detectors. -->
+        <div class="view-card">
+          <div class="card-head">
+            <div>
+              <h2>Observed patterns</h2>
+              <div class="desc">Detections from the canonical events table — practice-grouped using the taxonomy adopted from Microsoft's AI Engineering Coach (MIT). Each finding cites the R-codes it's evidence for.</div>
+            </div>
+          </div>
+          <div id="obs-list" class="obs-list"></div>
         </div>
 
         <!-- Assumptions -->
@@ -621,11 +671,95 @@
 
       // R-card values
       renderOpts(b, fc);
+      // Observations panel — data-driven evidence from aeuf.core.patterns.
+      // Scope: org-wide today (detectors run on the whole canonical events
+      // table). The card stays visible in user mode to make that scope
+      // contract explicit instead of silently disappearing.
+      renderObservations();
+    }
+
+    // Build a Set of R-codes that any current detection cites — drives the
+    // "observed" pill on each matching R-card. Computed once per render.
+    function observedRCodes() {
+      const codes = new Set();
+      for (const d of (A.DETECTIONS || [])) {
+        for (const c of (d.related_codes || [])) codes.add(c);
+      }
+      return codes;
+    }
+
+    // Sev whitelist — guards the class-name interpolation in renderObservations
+    // so a malformed payload can't inject CSS-class shapes. Built from the
+    // server-emitted A.SEVERITIES list (derived from the Python Severity
+    // Literal in aeuf.core.patterns) so the two surfaces never drift.
+    // Note: any new severity that lands here STILL needs a matching
+    // .obs-item.sev-<NAME> CSS rule in this file; the JS whitelist is
+    // necessary but not sufficient for the dot color to show up.
+    const ALLOWED_SEVERITIES = new Set(A.SEVERITIES || ["low", "medium"]);
+
+    function renderObservations() {
+      const host = document.getElementById("obs-list");
+      const dets = A.DETECTIONS || [];
+      host.replaceChildren();
+      if (!dets.length) {
+        const empty = document.createElement("div");
+        empty.className = "obs-empty";
+        empty.textContent = "No patterns triggered for the current period. Detectors run against the canonical events table for the active period filter.";
+        host.appendChild(empty);
+        return;
+      }
+      // Build with DOM APIs (not innerHTML) — name/headline/top-model can flow
+      // through from user-uploaded ccusage JSON via events.model and must not
+      // be parsed as HTML. R1 finding F1 (cross-vendor adversarial review).
+      for (const d of dets) {
+        let sev;
+        if (ALLOWED_SEVERITIES.has(d.severity)) {
+          sev = d.severity;
+        } else {
+          // Surfaces a server/client schema drift rather than silently
+          // downgrading. Defensive: still renders the item with "low"
+          // styling so the user sees the finding text.
+          console.warn(`[AEUF] unknown detection severity ${JSON.stringify(d.severity)} on detection ${JSON.stringify(d.id)}; falling back to "low"`);
+          sev = "low";
+        }
+        const item = document.createElement("div");
+        item.className = `obs-item sev-${sev}`;
+
+        const dot = document.createElement("div");
+        dot.className = "obs-dot";
+        dot.setAttribute("aria-hidden", "true");
+
+        const body = document.createElement("div");
+        body.className = "obs-body";
+        const title = document.createElement("div");
+        title.className = "obs-title";
+        title.textContent = d.name || "";
+        const meta = document.createElement("div");
+        meta.className = "obs-meta";
+        meta.textContent = `${(d.group || '').replaceAll('-', ' ')} · ${sev}`;
+        const headline = document.createElement("div");
+        headline.className = "obs-headline";
+        headline.textContent = d.headline || "";
+        body.append(title, meta, headline);
+
+        const rcodes = document.createElement("div");
+        rcodes.className = "obs-rcodes";
+        for (const c of (d.related_codes || [])) {
+          const pill = document.createElement("span");
+          pill.className = "obs-rcode";
+          pill.textContent = c;
+          rcodes.appendChild(pill);
+        }
+
+        item.append(dot, body, rcodes);
+        host.appendChild(item);
+      }
     }
 
     function renderOpts(b, fc) {
       const host = document.getElementById("opt-list");
       const recs = state.scope === "user" ? A.recommendedCodes(b.user) : new Set();
+      const observed = observedRCodes();
       const months = state.horizon / 30;
       host.innerHTML = A.OPTIMISATIONS.map(o => {
         const active = state.opts[o.code] != null;
@@ -634,11 +768,12 @@
         const ccBase = fc.scenarioMixCc * months;
         const impact = ccBase * sav;
         const isRec = recs.has(o.code);
+        const isObs = observed.has(o.code);
         return `<div class="rcard ${active ? 'active' : ''} ${isRec ? 'suggested' : ''}" data-code="${o.code}">
           <div class="top">
             <div class="rcode">${o.code}</div>
             <div style="flex:1;">
-              <div class="nameline">${o.label}${isRec ? '<span class="badge-suggested">suggested</span>' : ''}</div>
+              <div class="nameline">${o.label}${isRec ? '<span class="badge-suggested">suggested</span>' : ''}${isObs ? '<span class="badge-observed" title="An observed pattern cites this R-code as a remedy">observed</span>' : ''}</div>
               <div class="desc">${o.short}</div>
             </div>
             <div class="impact" title="If this alone were applied">−${A.fmtUsd(impact)}</div>
