@@ -30,6 +30,7 @@ from slowapi.middleware import SlowAPIMiddleware
 from slowapi.util import get_remote_address
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from aeuf.adapters.claude_code import CcusageSchemaError, consolidate_ccusage
 from aeuf.adapters.claude_code import ingest as cc_ingest
 from aeuf.adapters.copilot import ingest as cp_ingest
 from aeuf.core import bu_role_mapping as bu_role_mapping_store
@@ -1325,6 +1326,129 @@ async def ingest_ccusage(
         "cost": cost, "self_service": not is_admin,
         "attributed_to": user_key,
     }
+
+
+@app.post("/api/admin/ingest/ccusage-consolidated", dependencies=[Depends(require_admin)])
+@limiter.limit("10/minute")
+async def ingest_ccusage_consolidated(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    email: str = Form(...),
+    absorb: str = Form(""),
+    plan_type: str = Form("max"),
+    practice: str | None = Form(None),
+) -> JSONResponse:
+    """Consolidate ONE person's Claude usage from one-or-more `ccusage daily --json` files
+    into a single email-attributed identity (`claude-code:_:<email>`), summing across files
+    (one export per machine). It REPLACES that identity's data within the covered date range,
+    so re-uploads are idempotent and mistakes are recoverable — uploads never accumulate.
+    `absorb` is an optional comma-separated list of old/mislabelled actor_ids that were the
+    same person, deleted as part of the consolidation. Rejects `--group-by-project` exports."""
+    email = (email or "").strip().lower()
+    if not email or "@" not in email:
+        raise HTTPException(400, "a valid email is required (the identity to attribute to)")
+    actor_id = f"claude-code:_:{email}"
+    absorb_actors = [a.strip() for a in (absorb or "").split(",") if a.strip()]
+
+    payloads, names = [], []
+    for f in files:
+        raw = await f.read()
+        try:
+            payloads.append(json.loads(raw))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise HTTPException(400, f"{f.filename}: not valid JSON ({e})") from e
+        names.append(f.filename)
+    try:
+        df = consolidate_ccusage(payloads, email=email, source=f"claude-code-consolidated:{email}")
+    except CcusageSchemaError as e:
+        raise HTTPException(400, f"consolidation rejected: {e}") from e
+
+    rows_in = len(df)
+    lo = df["event_date"].min().date().isoformat() if rows_in else None
+    hi = df["event_date"].max().date().isoformat() if rows_in else None
+
+    started = datetime.now()
+    ingest_id = _new_ingest_id()
+    conn = _get_rw_conn()
+    deleted: dict[str, int] = {}
+    warnings: list[str] = []
+    new_rows = 0
+    cost = 0.0
+    try:
+        ensure_events_schema(conn)
+        ensure_identity_schema(conn)
+        # Atomic: the absorb-delete + range-delete + insert must all-or-nothing, else an
+        # insert failure after the deletes would lose data (DuckDB autocommits per statement).
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            # Absorb (delete) old mislabelled actors. Warn if any had data OUTSIDE the upload's
+            # range — that history is removed and NOT refilled (the lose-Mar-Apr trap).
+            for a in absorb_actors:
+                if a == actor_id:
+                    continue  # never delete the very identity we're writing
+                n = conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE vendor='claude-code' AND actor_id=?", [a]
+                ).fetchone()[0]
+                if not n:
+                    warnings.append(f"absorb actor {a!r} had no rows (typo?)")
+                    continue
+                if lo is not None:
+                    outside = conn.execute(
+                        "SELECT COUNT(*) FROM events WHERE vendor='claude-code' AND actor_id=? AND "
+                        "(CAST(event_date AS DATE) < CAST(? AS DATE) OR CAST(event_date AS DATE) > CAST(? AS DATE))",
+                        [a, lo, hi],
+                    ).fetchone()[0]
+                    if outside:
+                        warnings.append(
+                            f"absorbed {a}: {outside} of {n} rows were OUTSIDE your upload range "
+                            f"{lo}..{hi} and are now gone — ensure your files cover them"
+                        )
+                conn.execute("DELETE FROM events WHERE vendor='claude-code' AND actor_id=?", [a])
+                deleted[a] = int(n)
+            # Replace this identity's data within the covered range (idempotent re-upload).
+            if rows_in:
+                nrep = conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE vendor='claude-code' AND actor_id=? "
+                    "AND CAST(event_date AS DATE) BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)",
+                    [actor_id, lo, hi],
+                ).fetchone()[0]
+                conn.execute(
+                    "DELETE FROM events WHERE vendor='claude-code' AND actor_id=? "
+                    "AND CAST(event_date AS DATE) BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)",
+                    [actor_id, lo, hi],
+                )
+                if nrep:
+                    deleted[f"{actor_id} (replaced {lo}..{hi})"] = int(nrep)
+                new_rows, _ = insert_events(conn, df, staging=f"cons_{ingest_id.replace('-', '_')}")
+                cost = float(df["native_cost_usd"].sum())
+            upsert_user(
+                conn, user_key=email, display_name=email, vendor="claude-code",
+                actor_id=actor_id, plan_type=plan_type, practice=practice, email=email,
+            )
+            record_ingest_run(
+                conn, ingest_id=ingest_id, file_index=0,
+                started_at=started, completed_at=datetime.now(),
+                vendor="claude-code", file_name=", ".join(names) or "(none)",
+                file_path=f"(consolidated: {len(names)} file(s))",
+                user_key=email, display_name=email, plan_type=plan_type, practice=practice,
+                rows_ingested=rows_in, new_rows=new_rows, native_cost_usd=cost,
+                status="success", error_msg="; ".join(warnings) or None,
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        pricing_refresh(conn)
+        normalise(conn)
+    finally:
+        conn.close()
+    log.warning("CONSOLIDATED ccusage by admin=%s -> %s: %d rows from %s; deleted=%s; warnings=%s",
+                get_user(request).email, email, rows_in, names, deleted, warnings)
+    return JSONResponse({
+        "status": "success", "attributed_to": email, "files": names,
+        "rows": rows_in, "new_rows": new_rows, "cost": round(cost, 2),
+        "deleted": deleted, "warnings": warnings,
+    })
 
 
 @app.get("/api/bootstrap")

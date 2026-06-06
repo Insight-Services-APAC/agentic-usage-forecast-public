@@ -169,6 +169,66 @@ def transform(
     return out
 
 
+def consolidate_ccusage(payloads: list[dict], *, email: str, source: str) -> pd.DataFrame:
+    """Merge one-or-more plain ``ccusage daily --json`` payloads into ONE canonical frame
+    attributed to ``email`` (actor ``claude-code:_:<email>``), summing across files by
+    (date, model). Designed for multi-machine consolidation: drop in **one export per
+    machine** and they sum. Do NOT include two snapshots of the SAME machine in one upload —
+    they would sum and double-count (the daily aggregate has no session IDs to dedupe on).
+    That mistake is recoverable: the endpoint replaces the identity's range, so re-uploading
+    the correct one-per-machine set overwrites it.
+
+    Rejects ``--group-by-project`` exports (a non-empty ``project`` field) — mixing a
+    combined export with per-project exports double-counts the same usage, which is exactly
+    the failure this consolidation prevents. Re-uses ``transform`` for the canonical mapping
+    + hashing, so a consolidated row is byte-identical to a single-file ``transform`` of the
+    same summed data (idempotent across re-uploads).
+    """
+    agg: dict[tuple[str, str], dict[str, float]] = {}
+    for pi, payload in enumerate(payloads):
+        if not isinstance(payload, dict):
+            raise CcusageSchemaError(f"file {pi}: expected a JSON object at top level")
+        daily = payload.get("daily")
+        if not isinstance(daily, list):
+            raise CcusageSchemaError(
+                f"file {pi}: expected a top-level 'daily' array (use `ccusage daily --json`)"
+            )
+        for i, d in enumerate(daily):
+            if not isinstance(d, dict):
+                raise CcusageSchemaError(f"file {pi}.daily[{i}] is not an object")
+            if d.get("project"):
+                raise CcusageSchemaError(
+                    f"file {pi}.daily[{i}] has a 'project' value ({d['project']!r}) — this is a "
+                    "`--group-by-project` export, which double-counts. Re-run plain "
+                    "`ccusage daily --json` (no --group-by-project) and upload that."
+                )
+            date_str = d.get("date")
+            if not isinstance(date_str, str):
+                raise CcusageSchemaError(f"file {pi}.daily[{i}] missing string 'date'")
+            for j, mb in enumerate(d.get("modelBreakdowns") or []):
+                if not isinstance(mb, dict):
+                    raise CcusageSchemaError(f"file {pi}.daily[{i}].modelBreakdowns[{j}] is not an object")
+                model = mb.get("modelName")
+                if not isinstance(model, str) or not model:
+                    raise CcusageSchemaError(f"file {pi}.daily[{i}].modelBreakdowns[{j}] missing 'modelName'")
+                where = f"file{pi}.daily[{i}].mb[{j}]"
+                a = agg.setdefault((date_str, model), {"i": 0, "o": 0, "cc": 0, "cr": 0, "cost": 0.0})
+                a["i"] += _coerce_int(mb.get("inputTokens"), where=f"{where}.inputTokens")
+                a["o"] += _coerce_int(mb.get("outputTokens"), where=f"{where}.outputTokens")
+                a["cc"] += _coerce_int(mb.get("cacheCreationTokens"), where=f"{where}.cacheCreationTokens")
+                a["cr"] += _coerce_int(mb.get("cacheReadTokens"), where=f"{where}.cacheReadTokens")
+                a["cost"] += _coerce_float(mb.get("cost"), where=f"{where}.cost")
+
+    by_date: dict[str, list[dict]] = {}
+    for (date_str, model), a in agg.items():
+        by_date.setdefault(date_str, []).append({
+            "modelName": model, "inputTokens": int(a["i"]), "outputTokens": int(a["o"]),
+            "cacheCreationTokens": int(a["cc"]), "cacheReadTokens": int(a["cr"]), "cost": a["cost"],
+        })
+    merged = {"daily": [{"date": dt, "modelBreakdowns": mbs} for dt, mbs in sorted(by_date.items())]}
+    return transform(merged, actor=email, source=source)
+
+
 def rehash_canonical_rows(conn: duckdb.DuckDBPyConnection) -> int:
     """Recompute v2 `source_row_hash` in place for existing claude-code events from their
     canonical columns — so a legacy-scheme store adopts v2 WITHOUT re-uploading the

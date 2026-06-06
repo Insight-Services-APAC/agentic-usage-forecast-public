@@ -1250,3 +1250,97 @@ def test_rehash_claude_empty_ok(app_with_isolated_db):
         headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
     )
     assert r.status_code == 200 and r.json()["rehashed"] == 0
+
+
+# ── Consolidated ccusage upload ──────────────────────────────────────────────
+def test_consolidated_ccusage_requires_admin(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    r = client.post(
+        "/api/admin/ingest/ccusage-consolidated",
+        headers=_principal_header("viewer@example.com", [ROLE_VIEWER]),
+        data={"email": "x@y.com"},
+        files=[("files", ("a.json", b'{"daily":[]}', "application/json"))],
+    )
+    assert r.status_code == 403
+
+
+def test_consolidated_ccusage_absorbs_and_replaces(app_with_isolated_db):
+    """Absorbs an old mislabelled actor, attributes to email, and REPLACES stale data in
+    range (so cost is the new value, not doubled)."""
+    from aeuf.adapters import claude_code
+    from aeuf.core.store import connect, ensure_events_schema, insert_events
+    from design_app import server as server_mod
+
+    p_old = {"daily": [{"date": "2026-05-01", "modelBreakdowns": [
+        {"modelName": "m", "inputTokens": 1, "outputTokens": 1,
+         "cacheCreationTokens": 1, "cacheReadTokens": 1, "cost": 99.0}]}]}
+    conn = connect(server_mod.DB_PATH)
+    ensure_events_schema(conn)
+    insert_events(conn, claude_code.transform(p_old, actor="alovelace", source="old"))
+    insert_events(conn, claude_code.transform(p_old, actor="x@y.com", source="stale"))
+    conn.close()
+
+    new = (b'{"daily":[{"date":"2026-05-01","modelBreakdowns":[{"modelName":"m",'
+           b'"inputTokens":10,"outputTokens":10,"cacheCreationTokens":10,'
+           b'"cacheReadTokens":10,"cost":5.0}]}]}')
+    client = TestClient(app_with_isolated_db)
+    r = client.post(
+        "/api/admin/ingest/ccusage-consolidated",
+        headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
+        data={"email": "x@y.com", "absorb": "claude-code:_:alovelace"},
+        files=[("files", ("ada.json", new, "application/json"))],
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["attributed_to"] == "x@y.com"
+
+    conn = connect(server_mod.DB_PATH)
+    actors = {a for (a,) in conn.execute(
+        "SELECT DISTINCT actor_id FROM events WHERE vendor='claude-code'").fetchall()}
+    cost = conn.execute(
+        "SELECT ROUND(SUM(native_cost_usd),2) FROM events WHERE vendor='claude-code'").fetchone()[0]
+    conn.close()
+    assert actors == {"claude-code:_:x@y.com"}        # alovelace absorbed, one identity
+    assert cost == 5.0                                 # stale $99 replaced (not 99, not 104)
+
+
+def test_consolidated_ccusage_rejects_group_by_project(app_with_isolated_db):
+    grouped = (b'{"daily":[{"date":"2026-05-01","project":"proj-a","modelBreakdowns":'
+               b'[{"modelName":"m","inputTokens":1,"outputTokens":1,'
+               b'"cacheCreationTokens":1,"cacheReadTokens":1,"cost":1.0}]}]}')
+    client = TestClient(app_with_isolated_db, raise_server_exceptions=False)
+    r = client.post(
+        "/api/admin/ingest/ccusage-consolidated",
+        headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
+        data={"email": "x@y.com"},
+        files=[("files", ("g.json", grouped, "application/json"))],
+    )
+    assert r.status_code == 400
+    assert "group-by-project" in r.json().get("detail", "")
+
+
+def test_consolidated_ccusage_reupload_corrects_not_accumulates(app_with_isolated_db):
+    """The 'once-off' safety net: a bad upload is recoverable — re-uploading the correct
+    file REPLACES the range (cost = latest), never accumulates."""
+    client = TestClient(app_with_isolated_db)
+    hdr = _principal_header("admin@example.com", [ROLE_ADMIN])
+
+    def upload(cost):
+        body = ('{"daily":[{"date":"2026-05-01","modelBreakdowns":[{"modelName":"m",'
+                '"inputTokens":1,"outputTokens":1,"cacheCreationTokens":1,'
+                f'"cacheReadTokens":1,"cost":{cost}}}]}}]}}').encode()
+        return client.post(
+            "/api/admin/ingest/ccusage-consolidated", headers=hdr,
+            data={"email": "z@y.com"},
+            files=[("files", ("z.json", body, "application/json"))],
+        )
+
+    assert upload(10.0).status_code == 200
+    assert upload(3.0).status_code == 200  # re-upload with corrected value
+    from aeuf.core.store import connect
+    from design_app import server as server_mod
+    conn = connect(server_mod.DB_PATH)
+    cost = conn.execute(
+        "SELECT ROUND(SUM(native_cost_usd),2) FROM events WHERE actor_id='claude-code:_:z@y.com'"
+    ).fetchone()[0]
+    conn.close()
+    assert cost == 3.0  # replaced, not 13.0
