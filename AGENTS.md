@@ -193,12 +193,21 @@ Token columns are null for Copilot rows; `quantity_requests` is null for Claude 
 `INSERT OR REPLACE` (see `store._upsert_sql`). Re-uploading a month-to-date export
 therefore **upserts**: a still-open day whose numbers grew between exports overwrites its
 prior row instead of inserting a duplicate; an unchanged re-upload is a no-op. ⚠️ The
-Copilot identity scheme changed in Jun 2026 (was a content hash incl. quantity) — a DB
-populated under the old scheme must be **rebuilt once** (clear `events`, re-ingest the
-cumulative exports) or old+new rows for the same month will coexist. `store.ensure_events_schema`
-stamps a `_aeuf_meta.events_hash_scheme` version and warns when a populated DB predates the
-current scheme. The Claude Code adapter still hashes content (tokens+cost), so it is NOT yet
-upsert-safe on revised re-uploads (see §Open questions — the two adapters are asymmetric).
+Copilot identity scheme changed in Jun 2026 (was a content hash incl. quantity). The store
+tracks the hash scheme **per vendor** in `_aeuf_meta`; `check_events_hash_scheme` warns per
+vendor when a populated DB predates the current scheme (v2), and a fresh-vendor ingest
+self-stamps v2. The two vendors rebuild differently:
+- **copilot** can't be auto-migrated (the raw source columns to recompute old hashes aren't
+  retained) — delete just its rows (Admin → Danger zone → `copilot`) and re-ingest the
+  cumulative exports.
+- **claude-code** IS re-hashable in place (every hash input is retained on the canonical row;
+  `project=''` for standard `ccusage --json` ingests) — run Admin → "Re-hash Claude Code to v2"
+  (`/api/admin/migrate/rehash-claude`, in `claude_code.rehash_canonical_rows`), which preserves
+  the per-user data with **no re-upload** of ccusage (often unrecoverable).
+
+Separately, the Claude Code hash includes the measures (tokens+cost), so a *revised* re-upload
+of the same day still inserts a new row rather than upserting (see §Open questions — the two
+adapters are asymmetric).
 
 ## Identity layer
 

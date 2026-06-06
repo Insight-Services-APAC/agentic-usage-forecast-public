@@ -2312,10 +2312,16 @@ def admin_danger_reset(request: Request, req: DangerResetRequest) -> JSONRespons
     """Wipe selected tables. Admin-only, rate-limited, typed-confirm.
 
     Scopes:
-      events     — DELETE FROM events (rows preserved in users, mappings, etc.)
-      users      — DELETE FROM users AND events (events join on user actor_id)
-      ingest_log — DELETE FROM ingest_runs + identity_sync_log
-      all        — events + users + ingest_log + uploads dir contents
+      events      — DELETE FROM events (rows preserved in users, mappings, etc.)
+      copilot     — DELETE only copilot rows (keep claude-code data + config)
+      claude-code — DELETE only claude-code rows (keep copilot data + config)
+      users       — DELETE FROM users AND events (events join on user actor_id)
+      ingest_log  — DELETE FROM ingest_runs + identity_sync_log
+      all         — events + users + ingest_log + uploads dir contents
+
+    The vendor-scoped deletes exist so a hash-scheme rebuild can re-ingest the
+    org-wide copilot data WITHOUT touching the per-user (often unrecoverable)
+    claude-code data — re-hash that in place via /api/admin/migrate/rehash-claude.
 
     The typed `confirm` field defends against accidental fat-finger calls
     (the client MUST send the literal string \"WIPE_ALL_DATA\"). Practices,
@@ -2328,12 +2334,20 @@ def admin_danger_reset(request: Request, req: DangerResetRequest) -> JSONRespons
             f"confirm field must equal {_DANGER_RESET_PHRASE!r} — refusing destructive op",
         )
     scope = req.scope.strip().lower()
-    if scope not in ("events", "users", "ingest_log", "all"):
-        raise HTTPException(400, f"invalid scope {scope!r}; must be events|users|ingest_log|all")
+    # Vendor-scoped deletes use the canonical vendor strings; 'claude_code' aliases the hyphen form.
+    vendor_scopes = {"copilot": "copilot", "claude-code": "claude-code", "claude_code": "claude-code"}
+    valid_scopes = ("events", "users", "ingest_log", "all", *vendor_scopes)
+    if scope not in valid_scopes:
+        raise HTTPException(400, f"invalid scope {scope!r}; must be one of {', '.join(valid_scopes)}")
 
     conn = _get_rw_conn()
     counts: dict[str, int] = {}
     try:
+        if scope in vendor_scopes:
+            vendor = vendor_scopes[scope]
+            n = conn.execute("SELECT COUNT(*) FROM events WHERE vendor = ?", [vendor]).fetchone()[0]
+            conn.execute("DELETE FROM events WHERE vendor = ?", [vendor])
+            counts[f"events:{vendor}"] = int(n)
         if scope in ("events", "users", "all"):
             n = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
             conn.execute("DELETE FROM events")
@@ -2366,6 +2380,34 @@ def admin_danger_reset(request: Request, req: DangerResetRequest) -> JSONRespons
         scope, get_user(request).email, counts,
     )
     return JSONResponse({"scope": scope, "deleted": counts})
+
+
+@app.post("/api/admin/migrate/rehash-claude", dependencies=[Depends(require_admin)])
+@limiter.limit("3/minute")
+def admin_rehash_claude(request: Request) -> JSONResponse:
+    """Re-hash existing claude-code events to the current (v2) scheme IN PLACE, preserving
+    the per-user data (no re-upload needed). Deterministic + idempotent. Stamps claude-code
+    as v2 so the hash-scheme banner clears for that vendor. Use this instead of wiping when
+    the ccusage data can't be re-collected; copilot uses delete + re-ingest instead."""
+    from aeuf.adapters import claude_code
+    from aeuf.core.store import stamp_vendor_scheme
+    conn = _get_rw_conn()
+    try:
+        updated = claude_code.rehash_canonical_rows(conn)
+        stamp_vendor_scheme(conn, claude_code.VENDOR)
+        remaining = check_events_hash_scheme(conn)
+    finally:
+        conn.close()
+    log.warning(
+        "REHASH claude-code executed by admin=%s: %d rows re-hashed to v2 (project='' assumed)",
+        get_user(request).email, updated,
+    )
+    return JSONResponse({
+        "status": "success",
+        "rehashed": updated,
+        "hash_scheme_warning": remaining,
+        "note": "re-hashed assuming project='' (standard ccusage --json; NOT --group-by-project)",
+    })
 
 
 @app.put("/api/admin/practices/{slug}/managers", dependencies=[Depends(require_admin)])

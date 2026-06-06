@@ -54,63 +54,109 @@ def connect(path: str | Path) -> duckdb.DuckDBPyConnection:
     return duckdb.connect(str(path))
 
 
-def _read_scheme(conn: duckdb.DuckDBPyConnection) -> tuple[int | None, int]:
-    """(stored hash-scheme version or None, current event row count). Assumes
-    `_aeuf_meta` and `events` exist."""
+def _has_meta(conn: duckdb.DuckDBPyConnection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_name = '_aeuf_meta' AND table_schema = current_schema()"
+    ).fetchone() is not None
+
+
+def _global_scheme(conn: duckdb.DuckDBPyConnection) -> int | None:
     row = conn.execute("SELECT value FROM _aeuf_meta WHERE key = 'events_hash_scheme'").fetchone()
-    stored = int(row[0]) if row else None
-    n_rows = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-    return stored, n_rows
+    return int(row[0]) if row else None
 
 
-def _stale_scheme_message(stored: int | None, n_rows: int) -> str:
+def _vendor_effective_scheme(conn: duckdb.DuckDBPyConnection, vendor: str) -> int | None:
+    """The per-vendor scheme stamp if present, else the global stamp, else None
+    (a pre-versioning / legacy-content DB)."""
+    row = conn.execute(
+        "SELECT value FROM _aeuf_meta WHERE key = ?", [f"events_hash_scheme:{vendor}"]
+    ).fetchone()
+    return int(row[0]) if row else _global_scheme(conn)
+
+
+def stamp_vendor_scheme(
+    conn: duckdb.DuckDBPyConnection, vendor: str, version: int = EVENTS_HASH_SCHEME_VERSION,
+) -> None:
+    """Record that `vendor`'s events rows are under hash scheme `version`. Used by a
+    fresh-vendor ingest and by the claude_code in-place re-hash migration."""
+    conn.execute("CREATE TABLE IF NOT EXISTS _aeuf_meta (key VARCHAR PRIMARY KEY, value VARCHAR)")
+    conn.execute(
+        "INSERT OR REPLACE INTO _aeuf_meta VALUES (?, ?)",
+        [f"events_hash_scheme:{vendor}", str(version)],
+    )
+
+
+def _stale_vendors(conn: duckdb.DuckDBPyConnection) -> list[tuple[str, int | None, int]]:
+    """(vendor, effective_scheme, row_count) for every vendor whose rows are NOT at the
+    current scheme. Assumes `_aeuf_meta` + `events` exist."""
+    out: list[tuple[str, int | None, int]] = []
+    for (vendor,) in conn.execute(
+        "SELECT DISTINCT vendor FROM events WHERE vendor IS NOT NULL"
+    ).fetchall():
+        sch = _vendor_effective_scheme(conn, vendor)
+        if sch != EVENTS_HASH_SCHEME_VERSION:
+            n = conn.execute("SELECT COUNT(*) FROM events WHERE vendor = ?", [vendor]).fetchone()[0]
+            out.append((vendor, sch, n))
+    return out
+
+
+def _stale_scheme_message(stale: list[tuple[str, int | None, int]]) -> str:
+    parts = "; ".join(
+        f"{v} — {n:,} rows under v{s if s is not None else 'legacy(content)'}"
+        for v, s, n in stale
+    )
+    vendors = {v for v, _, _ in stale}
+    fixes = []
+    if "copilot" in vendors:
+        fixes.append(
+            "for copilot, delete that vendor's rows (Admin -> Danger zone -> 'copilot only') "
+            "and re-ingest the cumulative exports"
+        )
+    if "claude-code" in vendors:
+        fixes.append(
+            "for claude-code, run Admin -> 'Re-hash Claude Code to v2' (preserves the data in "
+            "place, no re-upload needed)"
+        )
+    fix_text = ("; ".join(fixes) + ".") if fixes else "rebuild the affected vendor's rows."
     return (
-        f"The events store holds {n_rows:,} rows under hash scheme "
-        f"v{stored if stored is not None else 'legacy(content)'}, but the code is at "
+        f"The events store holds rows under an older hash scheme ({parts}); the code is at "
         f"v{EVENTS_HASH_SCHEME_VERSION}. source_row_hash changed meaning, so re-ingesting an "
-        "already-loaded period will DUPLICATE rows instead of upserting. Rebuild: clear the "
-        "events table and re-ingest the cumulative exports."
+        f"already-loaded period for these vendors will DUPLICATE rows instead of upserting. Fix: "
+        f"{fix_text}"
     )
 
 
 def check_events_hash_scheme(conn: duckdb.DuckDBPyConnection) -> str | None:
-    """Read-only: return a human warning if `events` holds rows under an older
-    hash scheme, else None. Safe to call from the UI after `ensure_events_schema`.
-    """
-    has_meta = conn.execute(
-        "SELECT 1 FROM information_schema.tables "
-        "WHERE table_name = '_aeuf_meta' AND table_schema = current_schema()"
-    ).fetchone()
-    if not has_meta:
+    """Read-only: a human warning if any vendor's `events` rows are under an older hash
+    scheme, else None. Safe to call from the UI after `ensure_events_schema`."""
+    if not _has_meta(conn):
         return None
-    stored, n_rows = _read_scheme(conn)
-    if stored == EVENTS_HASH_SCHEME_VERSION or n_rows == 0:
-        return None
-    return _stale_scheme_message(stored, n_rows)
+    stale = _stale_vendors(conn)
+    return _stale_scheme_message(stale) if stale else None
 
 
 def _guard_hash_scheme(conn: duckdb.DuckDBPyConnection) -> None:
-    """Stamp a fresh `events` table with the current hash scheme, or warn loudly
-    if a populated table predates it.
+    """Stamp a fresh `events` table with the current global scheme, or warn loudly if a
+    populated table has any vendor predating it.
 
-    Re-keying source_row_hash means old-scheme rows and new-scheme rows for the
-    same logical bucket no longer collide, so re-ingesting an already-present
-    period would DUPLICATE rather than upsert. We cannot auto-fix (the raw source
-    columns needed to recompute old hashes are not retained), so we surface it in
-    logs AND (via `check_events_hash_scheme`) in the Upload UI. A fresh/empty
-    table is stamped; a rebuild (clear + re-ingest) self-heals back to a clean stamp.
+    Re-keying source_row_hash means old- and new-scheme rows for the same bucket no
+    longer collide, so re-ingesting an already-present period would DUPLICATE. copilot
+    can't be auto-fixed (raw source columns to recompute old hashes aren't retained) —
+    delete + re-ingest. claude_code IS re-hashable in place (see the migration). A
+    fresh/empty table is stamped; a rebuild self-heals.
     """
     conn.execute("CREATE TABLE IF NOT EXISTS _aeuf_meta (key VARCHAR PRIMARY KEY, value VARCHAR)")
-    stored, n_rows = _read_scheme(conn)
-    if stored == EVENTS_HASH_SCHEME_VERSION:
-        return
+    n_rows = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
     if n_rows == 0:
         conn.execute(
             "INSERT OR REPLACE INTO _aeuf_meta VALUES ('events_hash_scheme', ?)",
             [str(EVENTS_HASH_SCHEME_VERSION)],
         )
         return
-    log.warning("%s", _stale_scheme_message(stored, n_rows))
+    msg = check_events_hash_scheme(conn)
+    if msg:
+        log.warning("%s", msg)
 
 
 def ensure_events_schema(conn: duckdb.DuckDBPyConnection, table: str = "events") -> None:
@@ -160,8 +206,19 @@ def insert_events(
     conn.register(staging, df)
     try:
         n_before = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        # A vendor with no prior rows is a fresh load (these rows ARE current-scheme),
+        # so we can stamp it v2. A vendor that already had rows is left alone — it could
+        # be mixed-scheme, which check_events_hash_scheme must keep flagging.
+        fresh_vendors: list[str] = []
+        if table == "events" and "vendor" in df.columns:
+            for v in df["vendor"].dropna().unique().tolist():
+                if conn.execute("SELECT COUNT(*) FROM events WHERE vendor = ?", [v]).fetchone()[0] == 0:
+                    fresh_vendors.append(str(v))
         conn.execute(_upsert_sql(table, staging))
         n_after = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        if table == "events":
+            for v in fresh_vendors:
+                stamp_vendor_scheme(conn, v)
         return n_after - n_before, n_after
     finally:
         conn.unregister(staging)

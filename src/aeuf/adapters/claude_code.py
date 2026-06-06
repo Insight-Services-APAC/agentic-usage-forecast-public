@@ -14,11 +14,14 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import pandas as pd
 
 from aeuf.core.schema import column_names, pandas_dtypes, validate_dataframe
+
+if TYPE_CHECKING:
+    import duckdb
 
 VENDOR: Final[str] = "claude-code"
 PRODUCT: Final[str] = "claude-code"
@@ -164,6 +167,45 @@ def transform(
     out = out[list(column_names())]
     validate_dataframe(out)
     return out
+
+
+def rehash_canonical_rows(conn: duckdb.DuckDBPyConnection) -> int:
+    """Recompute v2 `source_row_hash` in place for existing claude-code events from their
+    canonical columns — so a legacy-scheme store adopts v2 WITHOUT re-uploading the
+    ccusage data (which is per-user and often unrecoverable).
+
+    Every hash input is retained on the canonical row except `project`, which is '' for
+    standard `ccusage --json` ingests (only non-empty under --group-by-project, not used
+    for per-user attribution). Deterministic + idempotent: a row already at v2 is skipped,
+    and the recomputed hash byte-matches what a fresh ingest of the same row produces.
+    Transactional (all-or-nothing). Returns the number of rows updated.
+    """
+    rows = conn.execute(
+        "SELECT source_row_hash, actor_id, event_date, model, input_tokens, output_tokens, "
+        "cache_creation_tokens, cache_read_tokens, native_cost_usd "
+        "FROM events WHERE vendor = ?",
+        [VENDOR],
+    ).fetchall()
+    updated = 0
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        for old_hash, actor_id, ev_date, model, inp, out, cc, cr, cost in rows:
+            new_hash = _row_hash([
+                VENDOR, actor_id or "", ev_date.strftime("%Y-%m-%d"), "", model or "",
+                str(int(inp or 0)), str(int(out or 0)), str(int(cc or 0)), str(int(cr or 0)),
+                f"{float(cost or 0.0):.10f}",
+            ])
+            if new_hash != old_hash:
+                conn.execute(
+                    "UPDATE events SET source_row_hash = ? WHERE source_row_hash = ?",
+                    [new_hash, old_hash],
+                )
+                updated += 1
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return updated
 
 
 def load_json(path: Path | str) -> dict:

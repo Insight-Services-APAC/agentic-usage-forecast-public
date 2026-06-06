@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from aeuf.adapters import claude_code
+from aeuf.adapters.claude_code import ingest as cc_ingest
 from aeuf.adapters.copilot import ingest as cp_ingest
 from aeuf.adapters.copilot import load_csv as cp_load
 from aeuf.adapters.copilot import transform as cp_transform
@@ -13,14 +15,17 @@ from aeuf.core.schema import CANONICAL_EVENT_COLUMNS
 from aeuf.core.store import (
     EVENTS_HASH_SCHEME_VERSION,
     SchemaMigrationError,
+    _stale_vendors,
     check_events_hash_scheme,
     connect,
     ensure_events_schema,
     insert_events,
+    stamp_vendor_scheme,
 )
 
 FIXTURE = Path(__file__).parent / "fixtures" / "copilot_minimal.csv"
 AIUSAGE_FIXTURE = Path(__file__).parent / "fixtures" / "copilot_aiusage_minimal.csv"
+CC_FIXTURE = Path(__file__).parent / "fixtures" / "claude_code_minimal.json"
 
 
 def _columns(conn, table: str = "events") -> set[str]:
@@ -82,7 +87,7 @@ def test_hash_scheme_warns_on_legacy_rows(tmp_path: Path, caplog):
     conn = connect(tmp_path / "e.duckdb")
     ensure_events_schema(conn)
     insert_events(conn, cp_ingest(FIXTURE, source="x"))
-    conn.execute("DELETE FROM _aeuf_meta WHERE key = 'events_hash_scheme'")  # pre-versioning DB
+    conn.execute("DELETE FROM _aeuf_meta")  # simulate a pre-versioning DB (no scheme stamps)  # pre-versioning DB
     with caplog.at_level(logging.WARNING, logger="aeuf.core.store"):
         ensure_events_schema(conn)
     assert any("hash scheme" in r.message.lower() for r in caplog.records)
@@ -103,7 +108,7 @@ def test_check_events_hash_scheme_stale_returns_message(tmp_path: Path):
     conn = connect(tmp_path / "e.duckdb")
     ensure_events_schema(conn)
     insert_events(conn, cp_ingest(FIXTURE, source="x"))
-    conn.execute("DELETE FROM _aeuf_meta WHERE key = 'events_hash_scheme'")
+    conn.execute("DELETE FROM _aeuf_meta")  # simulate a pre-versioning DB (no scheme stamps)
     msg = check_events_hash_scheme(conn)
     assert msg is not None and "duplicate" in msg.lower()
     conn.close()
@@ -114,13 +119,76 @@ def test_hash_scheme_self_heals_after_rebuild(tmp_path: Path):
     conn = connect(tmp_path / "e.duckdb")
     ensure_events_schema(conn)
     insert_events(conn, cp_ingest(FIXTURE, source="x"))
-    conn.execute("DELETE FROM _aeuf_meta WHERE key = 'events_hash_scheme'")
+    conn.execute("DELETE FROM _aeuf_meta")  # simulate a pre-versioning DB (no scheme stamps)
     conn.execute("DELETE FROM events")  # operator rebuild step
     ensure_events_schema(conn)
     v = conn.execute(
         "SELECT value FROM _aeuf_meta WHERE key = 'events_hash_scheme'"
     ).fetchone()
     assert v is not None and int(v[0]) == EVENTS_HASH_SCHEME_VERSION
+    conn.close()
+
+
+def test_per_vendor_scheme_heals_independently(tmp_path: Path):
+    """copilot heals via delete+reingest; claude-code via in-place re-hash — each on its own."""
+    conn = connect(tmp_path / "e.duckdb")
+    ensure_events_schema(conn)
+    insert_events(conn, cp_ingest(FIXTURE, source="cp"))
+    insert_events(conn, cc_ingest(CC_FIXTURE, actor="alice", source="cc"))
+    # Simulate a pre-version DB: drop every scheme stamp → both vendors read as legacy.
+    conn.execute("DELETE FROM _aeuf_meta")
+    assert {v for v, _, _ in _stale_vendors(conn)} == {"copilot", "claude-code"}
+
+    # copilot: delete its rows + re-ingest → copilot heals to v2, claude-code still stale.
+    conn.execute("DELETE FROM events WHERE vendor = 'copilot'")
+    insert_events(conn, cp_ingest(FIXTURE, source="cp2"))
+    assert {v for v, _, _ in _stale_vendors(conn)} == {"claude-code"}
+
+    # claude-code: in-place re-hash + stamp → all clear, banner gone.
+    claude_code.rehash_canonical_rows(conn)
+    stamp_vendor_scheme(conn, "claude-code")
+    assert _stale_vendors(conn) == []
+    assert check_events_hash_scheme(conn) is None
+    conn.close()
+
+
+def test_insert_does_not_stamp_vendor_with_preexisting_rows(tmp_path: Path):
+    """Mixed-scheme protection: re-ingesting a vendor that already has rows must NOT
+    self-stamp v2 — those prior rows could be legacy-hashed, so the banner must persist."""
+    conn = connect(tmp_path / "e.duckdb")
+    ensure_events_schema(conn)
+    insert_events(conn, cp_ingest(FIXTURE, source="cp"))
+    conn.execute("DELETE FROM _aeuf_meta")  # simulate pre-version (legacy) rows present
+    # Re-ingest the same vendor WITHOUT clearing its rows → rows pre-exist → no v2 stamp.
+    insert_events(conn, cp_ingest(FIXTURE, source="cp2"))
+    assert "copilot" in {v for v, _, _ in _stale_vendors(conn)}
+    conn.close()
+
+
+def test_rehash_claude_is_exact_and_idempotent(tmp_path: Path):
+    """The in-place re-hash reproduces the EXACT v2 hashes a fresh ingest would write,
+    so preserved claude-code rows upsert (not duplicate) against future re-uploads."""
+    conn = connect(tmp_path / "e.duckdb")
+    ensure_events_schema(conn)
+    insert_events(conn, cc_ingest(CC_FIXTURE, actor="alice", source="x"))
+    before = {r[0] for r in conn.execute(
+        "SELECT source_row_hash FROM events WHERE vendor = 'claude-code'"
+    ).fetchall()}
+    assert before  # the fixture produced rows
+
+    # Already v2 → idempotent no-op.
+    assert claude_code.rehash_canonical_rows(conn) == 0
+
+    # Corrupt the hashes (simulate a legacy scheme), then re-hash → exact restoration.
+    conn.execute(
+        "UPDATE events SET source_row_hash = 'legacy_' || source_row_hash "
+        "WHERE vendor = 'claude-code'"
+    )
+    assert claude_code.rehash_canonical_rows(conn) == len(before)
+    after = {r[0] for r in conn.execute(
+        "SELECT source_row_hash FROM events WHERE vendor = 'claude-code'"
+    ).fetchall()}
+    assert after == before  # byte-exact match to a fresh ingest
     conn.close()
 
 

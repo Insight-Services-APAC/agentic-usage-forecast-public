@@ -1210,3 +1210,43 @@ def test_admin_copilot_billing_400_without_enterprise(app_with_isolated_db, monk
                        headers=_principal_header("admin@example.com", [ROLE_ADMIN]))
     assert resp.status_code == 400
     assert "enterprise" in resp.json().get("error", "")
+
+
+# ── Vendor-scoped wipe + claude-code re-hash migration ──────────────────────
+def test_danger_reset_accepts_vendor_scope(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    r = client.post(
+        "/api/admin/danger/reset",
+        headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
+        json={"confirm": "WIPE_ALL_DATA", "scope": "copilot"},
+    )
+    assert r.status_code == 200
+    assert "events:copilot" in r.json().get("deleted", {})
+
+
+def test_danger_reset_rejects_unknown_scope(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db, raise_server_exceptions=False)
+    r = client.post(
+        "/api/admin/danger/reset",
+        headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
+        json={"confirm": "WIPE_ALL_DATA", "scope": "bogus"},
+    )
+    assert r.status_code == 400
+
+
+def test_rehash_claude_requires_admin(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    r = client.post(
+        "/api/admin/migrate/rehash-claude",
+        headers=_principal_header("viewer@example.com", [ROLE_VIEWER]),
+    )
+    assert r.status_code == 403
+
+
+def test_rehash_claude_empty_ok(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    r = client.post(
+        "/api/admin/migrate/rehash-claude",
+        headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
+    )
+    assert r.status_code == 200 and r.json()["rehashed"] == 0

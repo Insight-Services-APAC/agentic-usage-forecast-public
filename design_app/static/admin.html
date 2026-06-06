@@ -175,8 +175,10 @@
               touched. Type the exact phrase to enable the button.
             </p>
             <div class="admin-toolbar">
-              <select class="input" id="danger-scope" style="max-width: 220px;">
+              <select class="input" id="danger-scope" style="max-width: 240px;">
                 <option value="events">events only (keep users + mappings)</option>
+                <option value="copilot">copilot rows only (keep Claude + config)</option>
+                <option value="claude-code">claude-code rows only (keep Copilot + config)</option>
                 <option value="users">users + events (keep mappings)</option>
                 <option value="ingest_log">ingest_runs + sync_log only</option>
                 <option value="all">ALL: events + users + ingest_log + uploads</option>
@@ -187,6 +189,24 @@
             <div id="danger-result" class="text-xs" style="margin-top: 10px;"></div>
           </div>
         </details>
+      </div>
+
+      <div class="card mt-4">
+        <div class="card-head">
+          <div>
+            <h2>Re-hash Claude Code to v2 (migration)</h2>
+            <div class="text-xs text-muted mt-2">
+              If the hash-scheme banner flags <code>claude-code</code>, run this to
+              re-hash existing Claude Code rows to the current scheme <strong>in place</strong>
+              — it preserves the per-user data (no re-upload of ccusage needed) and is
+              deterministic + idempotent. Copilot uses delete + re-ingest instead.
+            </div>
+          </div>
+          <div class="right">
+            <button class="btn btn-primary" id="rehash-claude-btn">Re-hash Claude Code</button>
+          </div>
+        </div>
+        <div id="rehash-claude-result" class="text-xs text-muted" style="margin-top: 10px;"></div>
       </div>
     </section>
 
@@ -805,6 +825,31 @@
           if (dangerInput.value.trim() === DANGER_PHRASE) {
             dangerBtn.disabled = false;
           }
+        }
+      });
+    }
+
+    const rehashBtn = document.getElementById('rehash-claude-btn');
+    if (rehashBtn) {
+      rehashBtn.addEventListener('click', async () => {
+        const out = document.getElementById('rehash-claude-result');
+        rehashBtn.disabled = true;
+        out.innerHTML = '<span style="color:var(--t-muted);">Re-hashing Claude Code rows…</span>';
+        try {
+          const r = await fetch('/api/admin/migrate/rehash-claude', { method: 'POST' });
+          const j = await r.json();
+          if (r.ok && j.status === 'success') {
+            const tail = j.hash_scheme_warning ? ' (banner still flags other vendors)' : ' — banner clear';
+            out.innerHTML = `<span style="color:var(--success);">✓ Re-hashed ${j.rehashed} Claude Code rows to v2${tail}</span>`;
+            toast('Claude Code re-hashed');
+          } else {
+            out.innerHTML = `<span style="color:var(--error);">✗ ${esc((j && j.detail) || 'migration failed')}</span>`;
+            toast('Re-hash failed', 'error');
+          }
+        } catch (e) {
+          out.innerHTML = `<span style="color:var(--error);">✗ ${esc(String(e))}</span>`;
+        } finally {
+          rehashBtn.disabled = false;
         }
       });
     }
