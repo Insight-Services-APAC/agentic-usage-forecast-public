@@ -286,8 +286,11 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">my</sp
 
     // Claude usage is attributed to ONE person — the signed-in user by default. Admins can
     // override (upload on a teammate's behalf). Normal users never see or set this.
-    const ME = (A.user && A.user.email) || "";
-    const IS_ADMIN = !!(A.user && A.user.is_admin);
+    // NB: identity lives in window.AEUF_BOOT.user, NOT in `A` (= window.AEUF, the data helper,
+    // which carries no `user`) — reading A.user here silently disabled the admin UI.
+    const BOOT = window.AEUF_BOOT || {};
+    const ME = (BOOT.user && BOOT.user.email) || "";
+    const IS_ADMIN = !!(BOOT.user && BOOT.user.is_admin);
     let claudeEmail = ME;
 
     function addCopilotFile(file) {
