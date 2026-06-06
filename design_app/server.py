@@ -1566,9 +1566,13 @@ def admin_delete_claude_label(request: Request, req: ClaudeLabelDelete) -> JSONR
             "SELECT COUNT(*) FROM events WHERE vendor='claude-code' AND actor_id=?", [actor_id]
         ).fetchone()[0]
         conn.execute("DELETE FROM events WHERE vendor='claude-code' AND actor_id=?", [actor_id])
-        if n:
-            pricing_refresh(conn)
-            normalise(conn)
+        # No pricing_refresh / normalise: a delete creates no rows that need pricing, and the
+        # surviving rows keep their normalised cost (the dashboard re-aggregates from `events`
+        # each load). The existing per-user delete omits them too — and pricing_refresh does a
+        # LiteLLM *network* fetch that can blip and 500 a delete that should never need the net.
+    except Exception as e:  # surface the real cause instead of a bare "internal error"
+        log.exception("claude-label delete failed for %s", actor_id)
+        raise HTTPException(500, f"delete failed: {e}") from e
     finally:
         conn.close()
     log.warning("CLAUDE LABEL DELETE by admin=%s: %s (%d events)",
