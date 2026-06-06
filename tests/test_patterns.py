@@ -19,6 +19,7 @@ import duckdb
 import pandas as pd
 import pytest
 
+from aeuf.core.forecast import OPTIMISATIONS, PracticeGroup
 from aeuf.core.patterns import (
     CACHE_HIT_MIN_PROMPT_TOKENS,
     Finding,
@@ -29,7 +30,6 @@ from aeuf.core.patterns import (
 )
 from aeuf.core.schema import column_names
 from aeuf.core.store import connect, ensure_events_schema, insert_events
-from aeuf.dashboard.lib.forecast import OPTIMISATIONS, PracticeGroup
 
 # Derived from the Literal type — single source of truth. If PracticeGroup
 # narrows or expands, this and every assertion using it follow automatically.

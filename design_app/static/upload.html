@@ -103,6 +103,12 @@
       </div>
     </section>
 
+    <!-- Stale hash-scheme warning (re-homed from the retired Streamlit upload page) -->
+    <section id="hash-scheme-warning" class="card mb-6" style="display:none; border-color: var(--warning); background: var(--warning-lite);">
+      <strong style="color: var(--warning);">⚠️ Events store needs a rebuild.</strong>
+      <span id="hash-scheme-warning-text" class="text-sm"></span>
+    </section>
+
     <!-- ───────── Self-service instructions for ccusage ───────── -->
     <section class="card mb-6" style="background: linear-gradient(180deg, var(--harmony-sheer), transparent);">
       <h2 style="margin-bottom: 8px;">Upload your own Claude Code usage (anyone)</h2>
@@ -243,6 +249,16 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">your-n
   <script>
     AEUFShell.mount({ page: "upload" });
     const A = window.AEUF;
+
+    // Surface the stale hash-scheme warning (events store predates the current
+    // identity scheme → re-ingesting an already-loaded period would duplicate).
+    (function () {
+      const warn = window.AEUF_BOOT && window.AEUF_BOOT.hash_scheme_warning;
+      if (warn) {
+        document.getElementById("hash-scheme-warning-text").textContent = " " + warn;
+        document.getElementById("hash-scheme-warning").style.display = "";
+      }
+    })();
 
     // ─── XSS-safe HTML escape (CSP keeps 'unsafe-inline'; admin self-pwn risk
     //     for the staged-list render, which interpolates filenames).

@@ -18,18 +18,41 @@ log = logging.getLogger(__name__)
 
 VENDOR: Final[str] = "copilot"
 
-EXPECTED_SOURCE_COLUMNS: Final[frozenset[str]] = frozenset({
-    "date", "username", "product", "sku", "model", "quantity", "unit_type",
-    "applied_cost_per_quantity", "gross_amount", "discount_amount", "net_amount",
-    "exceeds_quota", "total_monthly_quota", "organization", "cost_center_name",
-    "aic_quantity", "aic_gross_amount",
+# Columns the canonical projection actually consumes. Their absence means the
+# file is not a usable Copilot export, so we hard-fail. Kept deliberately tight
+# so the adapter rides out GitHub's format drift (it has dropped and added
+# columns more than once — see _detect_format).
+REQUIRED_SOURCE_COLUMNS: Final[frozenset[str]] = frozenset({
+    "date", "username", "product", "sku", "model", "quantity",
+    "organization", "cost_center_name", "aic_quantity", "aic_gross_amount",
 })
 
-# Columns hashed to form the per-row idempotency key. Order is part of the contract —
-# changing it invalidates every previously-ingested hash.
+# Columns GitHub has carried at various times but which the canonical row can
+# survive without. Tolerated whether present or absent. Known drift:
+#   - premiumRequestUsageReport (≤ Apr 2026): had `exceeds_quota`, no `repository`.
+#   - AIUsageReport (May 2026+): dropped `exceeds_quota`, added `repository`,
+#     and `total_monthly_quota` went to 0 (per-seat quota retired).
+#   - AIUsageReport (Jun 2026+, all-credit billing): `total_monthly_quota`
+#     returned as a pooled allowance; `sku`/`unit_type` flipped from
+#     premium-request to ai-credit (see module docstring & AGENTS.md).
+OPTIONAL_SOURCE_COLUMNS: Final[frozenset[str]] = frozenset({
+    "unit_type", "applied_cost_per_quantity", "gross_amount",
+    "discount_amount", "net_amount", "total_monthly_quota",
+    "exceeds_quota", "repository",
+})
+
+# Columns hashed to form the per-row idempotency key. This is the row's IDENTITY
+# (the bucket the usage belongs to) — deliberately NOT the measures (`quantity`,
+# `aic_quantity`, cost). That makes re-ingesting a partial-month export upsert
+# correctly: when GitHub revises a still-open day, the row keeps the same hash and
+# `INSERT OR REPLACE` overwrites the prior measures instead of inserting a twin.
+# Order is part of the contract — changing it invalidates every previously-stored
+# hash, so the events table must be rebuilt (re-ingest the cumulative export).
+# `repository` is absent from pre-AIUsageReport files; _row_hash treats a missing
+# source column as empty so the digest stays stable across formats.
 HASH_COLUMNS: Final[tuple[str, ...]] = (
     "date", "username", "organization", "cost_center_name",
-    "product", "sku", "model", "quantity", "aic_quantity",
+    "product", "sku", "model", "repository",
 )
 
 
@@ -62,8 +85,17 @@ def _to_nullable_bool(s: pd.Series) -> pd.Series:
 
 
 def _row_hash(df: pd.DataFrame) -> pd.Series:
-    """Stable blake2s-128 hex digest of HASH_COLUMNS, joined by ASCII unit separator."""
-    parts = [df[c].astype("string").fillna("") for c in HASH_COLUMNS]
+    """Stable blake2s-128 hex digest of HASH_COLUMNS, joined by ASCII unit separator.
+
+    A HASH_COLUMN absent from the source (e.g. `repository` in pre-AIUsageReport
+    files) contributes an empty string, so the digest is stable as GitHub's
+    export shape drifts.
+    """
+    empty = pd.Series("", index=df.index, dtype="string")
+    parts = [
+        (df[c].astype("string").fillna("") if c in df.columns else empty)
+        for c in HASH_COLUMNS
+    ]
     joined = parts[0].copy()
     for p in parts[1:]:
         joined = joined.str.cat(p, sep="\x1f")
@@ -125,11 +157,33 @@ def _drop_sidecar_rows(df: pd.DataFrame) -> pd.DataFrame:
     return df.loc[~drop_mask].reset_index(drop=True)
 
 
+def _detect_format(columns: set[str]) -> str:
+    """Best-effort label for the source export shape (for logging/provenance only)."""
+    if "exceeds_quota" in columns:
+        return "premiumRequestUsageReport"  # ≤ Apr 2026
+    if "repository" in columns:
+        return "AIUsageReport"               # May 2026+
+    return "unknown"
+
+
 def transform(raw: pd.DataFrame, *, source: str) -> pd.DataFrame:
-    """Project a Copilot DataFrame onto the canonical schema."""
-    missing = EXPECTED_SOURCE_COLUMNS - set(raw.columns)
+    """Project a Copilot DataFrame onto the canonical schema.
+
+    Tolerant of GitHub's export drift: only REQUIRED_SOURCE_COLUMNS must be
+    present. Optional columns (`exceeds_quota`, `total_monthly_quota`,
+    `repository`) are filled with NA when GitHub omits them in a given export.
+    """
+    missing = REQUIRED_SOURCE_COLUMNS - set(raw.columns)
     if missing:
-        raise CopilotSchemaError(f"Copilot export missing columns: {sorted(missing)}")
+        raise CopilotSchemaError(f"Copilot export missing required columns: {sorted(missing)}")
+
+    cols = set(raw.columns)
+    log.info(
+        "copilot adapter: detected %s format (%d source columns; "
+        "exceeds_quota=%s, repository=%s, total_monthly_quota=%s)",
+        _detect_format(cols), len(cols),
+        "exceeds_quota" in cols, "repository" in cols, "total_monthly_quota" in cols,
+    )
 
     df = _drop_sidecar_rows(raw)
     for c in ("username", "product", "sku", "model", "organization", "cost_center_name"):
@@ -141,12 +195,24 @@ def transform(raw: pd.DataFrame, *, source: str) -> pd.DataFrame:
     out["actor_id"] = (VENDOR + ":" + org_for_id + ":" + df["username"]).astype("string")
     out["org"] = df["organization"]
     out["cost_center"] = df["cost_center_name"]
+    # repository: new per-repo attribution dimension (AIUsageReport, May 2026+).
+    # NA when the export predates it (premiumRequestUsageReport) or leaves it blank.
+    if "repository" in df.columns:
+        out["repository"] = df["repository"].astype("string")
+    else:
+        out["repository"] = pd.Series(pd.NA, index=df.index, dtype="string")
     out["vendor"] = pd.Series(VENDOR, index=df.index, dtype="string")
     out["product"] = df["product"]
     out["agent_kind"] = _derive_agent_kind(df["sku"], df["model"])
     out["model"] = df["model"]
     out["sku"] = df["sku"]
     out["quantity_requests"] = df["quantity"].astype("Float64")
+    # unit_type qualifies quantity_requests: 'requests' (≤May) vs 'ai-credits'
+    # (Jun+ all-credit billing). Captured so downstream never sums across units.
+    if "unit_type" in df.columns:
+        out["unit_type"] = df["unit_type"].astype("string")
+    else:
+        out["unit_type"] = pd.Series(pd.NA, index=df.index, dtype="string")
     out["input_tokens"] = pd.Series(pd.NA, index=df.index, dtype="Int64")
     out["output_tokens"] = pd.Series(pd.NA, index=df.index, dtype="Int64")
     out["cache_read_tokens"] = pd.Series(pd.NA, index=df.index, dtype="Int64")
@@ -156,14 +222,67 @@ def transform(raw: pd.DataFrame, *, source: str) -> pd.DataFrame:
     # detail is intentionally not on the canonical row — recover from raw if needed.
     out["native_cost_usd"] = df["aic_gross_amount"].astype("Float64")
     out["normalised_cost_usd"] = pd.Series(pd.NA, index=df.index, dtype="Float64")
-    out["quota_tier"] = df["total_monthly_quota"].astype("Int32")
-    out["exceeds_quota"] = _to_nullable_bool(df["exceeds_quota"])
+    # quota_tier / exceeds_quota: GitHub stopped emitting these in the May 2026
+    # AIUsageReport (quota went to 0, exceeds_quota dropped) and partially
+    # restored a pooled total_monthly_quota in June. Fill NA when absent rather
+    # than failing — nothing downstream treats them as required.
+    if "total_monthly_quota" in df.columns:
+        out["quota_tier"] = df["total_monthly_quota"].astype("Int32")
+    else:
+        out["quota_tier"] = pd.Series(pd.NA, index=df.index, dtype="Int32")
+    if "exceeds_quota" in df.columns:
+        out["exceeds_quota"] = _to_nullable_bool(df["exceeds_quota"])
+    else:
+        out["exceeds_quota"] = pd.Series(pd.NA, index=df.index, dtype="boolean")
     out["source"] = pd.Series(source, index=df.index, dtype="string")
     out["source_row_hash"] = _row_hash(df)
 
+    out = _aggregate_to_identity(out)
     out = out[list(column_names())]
     validate_dataframe(out)
     return out
+
+
+# How each non-identity column folds when source lines share one identity.
+# Measures are additive; the quota signals take the strongest line (a bucket
+# exceeded quota if ANY line did); everything else is constant within the
+# identity (it IS the identity, or derives from it) so "first" is exact.
+_AGG_OVERRIDES: Final[dict[str, str]] = {
+    "quantity_requests": "sum",
+    "native_cost_usd": "sum",
+    "exceeds_quota": "max",   # any True wins
+    "quota_tier": "max",
+}
+
+
+def _aggregate_to_identity(out: pd.DataFrame) -> pd.DataFrame:
+    """Collapse source lines sharing one identity into a single canonical row.
+
+    The canonical grain is one row per `(date, actor, product, sku, model,
+    repository)` — exactly the identity in `source_row_hash`. Real GitHub exports
+    already arrive at that grain, so the common path returns unchanged after a
+    single O(n) duplicate scan (no groupby). Line-level inputs (the synthetic
+    generator emits many lines per bucket) are folded per `_AGG_OVERRIDES`, which
+    preserves totals while enforcing the grain so the identity stays a valid
+    upsert key.
+    """
+    if not out["source_row_hash"].duplicated().any():
+        return out
+    n_lines, n_ident = len(out), out["source_row_hash"].nunique()
+    dtypes = out.dtypes
+    agg = {c: _AGG_OVERRIDES.get(c, "first") for c in out.columns
+           if c != "source_row_hash"}
+    grouped = out.groupby("source_row_hash", sort=False, as_index=False).agg(agg)
+    # groupby can widen/relax extension dtypes (e.g. Int32→Int64); restore them so
+    # the DuckDB load and schema validation stay exact.
+    for c in grouped.columns:
+        if grouped[c].dtype != dtypes[c]:
+            grouped[c] = grouped[c].astype(dtypes[c])
+    log.info(
+        "copilot adapter: collapsed %d source lines into %d identity rows "
+        "(summed measures to the canonical grain).", n_lines, n_ident,
+    )
+    return grouped
 
 
 def load_csv(path: Path | str) -> pd.DataFrame:
@@ -178,6 +297,7 @@ def load_csv(path: Path | str) -> pd.DataFrame:
             "unit_type": "string",
             "organization": "string",
             "cost_center_name": "string",
+            "repository": "string",
         },
         parse_dates=["date"],
     )

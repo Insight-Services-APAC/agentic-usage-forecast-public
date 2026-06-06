@@ -40,6 +40,12 @@ CANONICAL_EVENT_COLUMNS: Final[tuple[Column, ...]] = (
         "Vendor-provided cost centre name. Nullable.",
     ),
     Column(
+        "repository", "VARCHAR", "string", True,
+        "Vendor-provided repository attribution. Nullable. Present from the "
+        "GitHub Copilot AIUsageReport (May 2026+); absent from the older "
+        "premiumRequestUsageReport export, and empty in early AIUsageReport files.",
+    ),
+    Column(
         "vendor", "VARCHAR", "string", False,
         "Lowercase short code: 'copilot' | 'claude-code' | ...",
     ),
@@ -62,7 +68,15 @@ CANONICAL_EVENT_COLUMNS: Final[tuple[Column, ...]] = (
     ),
     Column(
         "quantity_requests", "DOUBLE", "Float64", True,
-        "Premium-request equivalents (Copilot). Fractional. Null for token-native sources.",
+        "Vendor billing-unit quantity (Copilot). Fractional. Unit given by "
+        "`unit_type` — premium-request equivalents ('requests') pre-Jun-2026, "
+        "AI credits ('ai-credits') after. Null for token-native sources.",
+    ),
+    Column(
+        "unit_type", "VARCHAR", "string", True,
+        "Unit of `quantity_requests`: 'requests' (≤May 2026) or 'ai-credits' "
+        "(Jun 2026+ all-credit billing). Null for token-native sources. Do not "
+        "sum `quantity_requests` across rows with differing `unit_type`.",
     ),
     Column(
         "input_tokens", "BIGINT", "Int64", True,

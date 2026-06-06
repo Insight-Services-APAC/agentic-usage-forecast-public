@@ -27,6 +27,15 @@ def test_round_trip_shape():
     assert len(events) == 3
 
 
+def test_copilot_only_columns_are_null():
+    """repository and unit_type are Copilot dimensions; null (as string dtype)
+    for token-native Claude Code rows."""
+    events = ingest(FIXTURE, actor="alice", source="test")
+    for col in ("repository", "unit_type"):
+        assert events[col].dtype.name == "string", col
+        assert events[col].isna().all(), col
+
+
 def test_actor_id_format_without_org():
     events = ingest(FIXTURE, actor="alice", source="test")
     assert (events["actor_id"] == "claude-code:_:alice").all()

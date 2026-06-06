@@ -36,6 +36,7 @@ from aeuf.core import department_to_practice as dept_practice_store
 from aeuf.core.billing import (
     compute_bill,
     ensure_licenses_seed,
+    forecast_overage,
     list_periods,
     period_bounds,
 )
@@ -53,6 +54,7 @@ from aeuf.core.capabilities import (
     blended_cost_per_turn_usd,
     find_best_swap,
 )
+from aeuf.core.forecast import OPTIMISATIONS
 from aeuf.core.github_identity import (
     sync_github_identities,
     sync_identities_from_file,
@@ -67,8 +69,12 @@ from aeuf.core.identity import (
 from aeuf.core.normalise import normalise
 from aeuf.core.patterns import Severity, detect_patterns
 from aeuf.core.pricing import refresh as pricing_refresh
-from aeuf.core.store import connect, ensure_events_schema, insert_events
-from aeuf.dashboard.lib.forecast import OPTIMISATIONS
+from aeuf.core.store import (
+    check_events_hash_scheme,
+    connect,
+    ensure_events_schema,
+    insert_events,
+)
 from design_app.auth import (  # noqa: E402
     auth_middleware,
     get_user,
@@ -569,6 +575,44 @@ def build_bootstrap_data(
         # (e.g. consumed_aics_override) apply.
         billing = billing_to_dict(compute_bill(conn, period_start=p_start, period_end=p_end))
 
+        # Overage forecast — run-rate projection of billable ai-credit
+        # consumption vs the pooled allowance. Always the LATEST (in-progress)
+        # month, independent of the page period filter: "are we heading into
+        # overage THIS month?" is the question, not "did a closed month breach".
+        # The org/pool-level signal + per-user drivers; no-pool vendors excluded.
+        from dataclasses import asdict as _asdict
+        _ov = forecast_overage(conn, period=None)
+        _ov_period = _ov[0].period if _ov else (period or None)
+        _drivers = []
+        _cp_fc = next((f for f in _ov if f.vendor == "copilot"), None)
+        if _cp_fc is not None:
+            _os, _oe = period_bounds(_ov_period)
+            _factor = _cp_fc.days_in_month / _cp_fc.days_elapsed if _cp_fc.days_elapsed else 1.0
+            _per_seat = _cp_fc.per_seat_aics or 0.0
+            for r in conn.execute(
+                """
+                SELECT COALESCE(u.display_name, e.actor_id) AS who, e.org,
+                       SUM(CASE WHEN e.unit_type = 'ai-credits' THEN e.quantity_requests ELSE 0 END) AS credits
+                FROM events e
+                LEFT JOIN users u ON u.actor_id = e.actor_id AND u.vendor = e.vendor
+                WHERE e.vendor = 'copilot' AND e.event_date BETWEEN ? AND ?
+                GROUP BY 1, 2 HAVING credits > 0
+                ORDER BY credits DESC LIMIT 25
+                """,
+                [_os, _oe],
+            ).fetchall():
+                _credits = float(r[2] or 0.0)
+                _proj = _credits * _factor
+                _drivers.append({
+                    "who": r[0], "org": r[1], "credits": _credits, "projected": _proj,
+                    "pct_of_seat": (_proj / _per_seat * 100.0) if _per_seat else None,
+                })
+        overage = {
+            "period": _ov_period,
+            "forecasts": [_asdict(f) for f in _ov],
+            "drivers": _drivers,
+        }
+
         # Per-vendor data freshness — max event_date per vendor. Surfaces in
         # the UI as a "Copilot @ date · Claude @ date" provenance row so the
         # admin can see which vendor is behind. Copilot CSV typically lags
@@ -838,6 +882,10 @@ def build_bootstrap_data(
                 "cc_users":       cc_users,
             },
             "billing":          billing,
+            "overage":          overage,
+            # Re-homed from the retired Streamlit upload page: warn (in the UI)
+            # when the events store predates the current identity hash scheme.
+            "hash_scheme_warning": check_events_hash_scheme(conn),
             "vendor_split":     vendor_split,
             "plan_mix":         plan_mix,
             "models":           models,

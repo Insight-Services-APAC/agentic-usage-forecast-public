@@ -9,7 +9,7 @@ MIT License (`LICENSE.txt` in this directory; full text retained verbatim).
 
 | AEUF file                                    | Upstream concept                       | Notes |
 |----------------------------------------------|----------------------------------------|-------|
-| `src/aeuf/dashboard/lib/forecast.py`         | Practice-group taxonomy                | Five-bucket grouping originating in Coach's `src/core/rules/*.md` frontmatter `group:` field (`prompt-quality`, `session-hygiene`, `code-review`, `tool-mastery`, `context-management`). AEUF currently uses only the three buckets R1–R6 land in; see the `PracticeGroup` Literal in `forecast.py` for the narrowed surface. |
+| `src/aeuf/core/forecast.py`                  | Practice-group taxonomy                | Five-bucket grouping originating in Coach's `src/core/rules/*.md` frontmatter `group:` field (`prompt-quality`, `session-hygiene`, `code-review`, `tool-mastery`, `context-management`). AEUF currently uses only the three buckets R1–R6 land in; see the `PracticeGroup` Literal in `forecast.py` for the narrowed surface. |
 | `src/aeuf/core/patterns.py`                  | Detector naming + per-finding shape    | One direct name lift (`cache-hit-starvation` exists in Coach's rules dir verbatim); one rename of a Coach rule (`model-concentration` is our name for Coach's `model-overreliance.md`); one original coinage in the same vein (`frontier-overreliance` has no Coach counterpart, but uses Coach's naming idiom). Per-finding fields (`group`, `severity`, `related_codes`, `headline`, `evidence`) mirror the spirit of Coach's rule frontmatter + emit shape, but the dataclass and JSON schema are ours. |
 
 We did NOT lift any of Coach's rule DSL, interpreter, parser, or rule

@@ -11,17 +11,130 @@ from aeuf.adapters.copilot import (
     _derive_agent_kind,
     _drop_sidecar_rows,
     ingest,
+    load_csv,
     transform,
 )
 from aeuf.core.schema import column_names
 
 FIXTURE = Path(__file__).parent / "fixtures" / "copilot_minimal.csv"
+# v2 AIUsageReport shape: no `exceeds_quota`, has `repository`, quota all-zero.
+AIUSAGE_FIXTURE = Path(__file__).parent / "fixtures" / "copilot_aiusage_minimal.csv"
 
 
 def test_fixture_round_trip_shape():
     events = ingest(FIXTURE, source="test")
     assert list(events.columns) == list(column_names())
     assert len(events) == 7
+
+
+def test_v1_repository_is_null_when_absent():
+    """Pre-AIUsageReport exports have no repository column → canonical NA."""
+    events = ingest(FIXTURE, source="test")
+    assert events["repository"].dtype.name == "string"
+    assert events["repository"].isna().all()
+
+
+def test_aiusage_v2_ingests_without_exceeds_quota():
+    """The May-2026 AIUsageReport dropped exceeds_quota; ingest must not fail."""
+    events = ingest(AIUSAGE_FIXTURE, source="test")
+    assert list(events.columns) == list(column_names())
+    assert len(events) == 5
+
+
+def test_aiusage_v2_exceeds_quota_filled_na():
+    events = ingest(AIUSAGE_FIXTURE, source="test")
+    assert events["exceeds_quota"].dtype.name == "boolean"
+    assert events["exceeds_quota"].isna().all()
+
+
+def test_aiusage_v2_repository_captured():
+    events = ingest(AIUSAGE_FIXTURE, source="test")
+    assert events["repository"].dtype.name == "string"
+    # Three rows carry a repo; two are blank → NA-or-empty.
+    populated = events["repository"].dropna()
+    assert (populated == "synth-org-alpha/web").sum() == 2
+    assert (populated == "synth-org-beta/api").sum() == 1
+
+
+def test_aiusage_v2_agent_kind_still_maps():
+    """SKU/model-driven agent_kind rules survive the format change."""
+    events = ingest(AIUSAGE_FIXTURE, source="test")
+    kinds = events.set_index("model")["agent_kind"].to_dict()
+    assert kinds["Coding Agent model"] == "coding-agent"
+    assert kinds["Code Review model"] == "code-review"
+    assert kinds["Auto: Claude Sonnet 4.6"] == "auto-routed"
+    assert kinds["GPT-4.1"] == "interactive"
+
+
+def test_missing_required_column_still_raises():
+    """Dropping a REQUIRED column (not an optional one) must still fail loudly."""
+    df = pd.read_csv(AIUSAGE_FIXTURE).drop(columns=["aic_gross_amount"])
+    with pytest.raises(CopilotSchemaError, match="required"):
+        transform(df, source="test")
+
+
+def test_unit_type_captured():
+    """unit_type rides through so downstream can tell requests from ai-credits."""
+    events = ingest(AIUSAGE_FIXTURE, source="test")
+    assert events["unit_type"].dtype.name == "string"
+    assert set(events["unit_type"].dropna().unique()) == {"requests"}
+
+
+def test_hash_is_identity_not_measures():
+    """source_row_hash keys on identity, so revised measures keep the same hash
+    (the property that makes partial-month re-uploads upsert instead of duplicate)."""
+    raw = load_csv(AIUSAGE_FIXTURE)
+    base = transform(raw, source="a")
+    bumped_raw = raw.copy()
+    bumped_raw.loc[0, "quantity"] = bumped_raw.loc[0, "quantity"] + 99.0
+    bumped_raw.loc[0, "aic_quantity"] = bumped_raw.loc[0, "aic_quantity"] + 99.0
+    bumped_raw.loc[0, "aic_gross_amount"] = bumped_raw.loc[0, "aic_gross_amount"] + 9.9
+    bumped = transform(bumped_raw, source="b")
+    # Identity hashes identical despite changed measures …
+    pd.testing.assert_series_equal(
+        base["source_row_hash"].reset_index(drop=True),
+        bumped["source_row_hash"].reset_index(drop=True),
+        check_names=False,
+    )
+    # … but the measure actually changed.
+    assert base.loc[0, "native_cost_usd"] != bumped.loc[0, "native_cost_usd"]
+
+
+def test_line_level_rows_aggregate_to_identity():
+    """Multiple source lines for one identity collapse into a single canonical row
+    with SUMMED measures (the synthetic generator's grain) — totals preserved."""
+    raw = load_csv(AIUSAGE_FIXTURE)
+    line = raw.iloc[[0]].copy()  # alice / GPT-4.1 — qty 2.5, aic_gross 0.08
+    three = pd.concat([line, line, line], ignore_index=True)
+    three["quantity"] = [2.5, 1.5, 1.0]
+    three["aic_gross_amount"] = [0.08, 0.05, 0.02]
+    out = transform(three, source="test")
+    assert len(out) == 1, "three lines for one identity must collapse to one row"
+    assert round(float(out.iloc[0]["quantity_requests"]), 4) == 5.0  # 2.5+1.5+1.0
+    assert round(float(out.iloc[0]["native_cost_usd"]), 4) == 0.15   # 0.08+0.05+0.02
+
+
+def test_aggregation_exceeds_quota_takes_any_true():
+    """When line-level rows collapse, the bucket exceeded quota if ANY line did."""
+    raw = load_csv(FIXTURE)  # v1 shape: has exceeds_quota + total_monthly_quota
+    line = raw.iloc[[0]].copy()
+    two = pd.concat([line, line], ignore_index=True)
+    two["exceeds_quota"] = [False, True]
+    two["quantity"] = [1.0, 2.0]
+    two["total_monthly_quota"] = [1000, 1000]  # non-zero so neither is a sidecar
+    out = transform(two, source="test")
+    assert len(out) == 1
+    assert bool(out.iloc[0]["exceeds_quota"]) is True
+
+
+def test_hash_distinguishes_repository():
+    """Two rows identical but for repository are distinct identities."""
+    raw = load_csv(AIUSAGE_FIXTURE)
+    two = raw.iloc[[0]].copy()
+    two = pd.concat([two, two], ignore_index=True)
+    two.loc[1, "repository"] = "synth-org-alpha/other"
+    out = transform(two, source="test")
+    assert out["source_row_hash"].nunique() == 2
 
 
 def test_actor_id_disambiguates_orgs():

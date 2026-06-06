@@ -17,7 +17,7 @@ This file is a thin overlay for Claude Code. It assumes you already have:
   It documents the JSONL schema, dedup invariant, cost modes, and the LiteLLM pricing source.
 - **"the canonical event"** — the unified row in `src/aeuf/core/schema.py`. Both adapters target it.
 - **"the pricebook"** — LiteLLM-derived `(vendor, model, date) → rates` table. See `src/aeuf/core/pricing.py`.
-- **"the simulator"** — `src/aeuf/forecast/simulator.py` plus its Streamlit page.
+- **"the simulator"** — the forecaster: `src/aeuf/core/forecast.py` (tool-mix + R1–R6 projection), mirrored as `design_app/static/assets/forecast.js` and surfaced on `design_app/static/forecaster.html`. (The UI is `design_app/` only — the old Streamlit dashboard was retired Jun 2026.)
 
 ## Known caveats (do not rediscover)
 

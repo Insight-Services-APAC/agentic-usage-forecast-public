@@ -38,7 +38,7 @@ from typing import Literal
 import duckdb
 import yaml
 
-from aeuf.dashboard.lib.forecast import PracticeGroup
+from aeuf.core.forecast import PracticeGroup
 
 log = logging.getLogger("aeuf.patterns")
 

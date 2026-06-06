@@ -52,41 +52,53 @@ data/*.json (ccusage) ─┴─► adapters ──► canonical events (DuckDB: 
 | Pricing | `src/aeuf/core/pricing.py` | LiteLLM-sourced rates + manual overrides + vendor discounts |
 | Normalise | `src/aeuf/core/normalise.py` | SQL UPDATE: events × pricing → `normalised_cost_usd` |
 | Billing | `src/aeuf/core/billing.py` | Current vs usage-based bill, per-period overrides |
-| Forecast | `src/aeuf/dashboard/lib/forecast.py` | Tool-mix + R1–R6 optimisation projection (ported to JS in `static/`) |
-| UI | `design_app/server.py` + `design_app/static/` | FastAPI + vanilla JS (no build step) — the **canonical UI** |
+| Forecast | `src/aeuf/core/forecast.py` | Tool-mix + R1–R6 optimisation projection (ported to JS in `static/`) |
+| UI | `design_app/server.py` + `design_app/static/` | FastAPI + vanilla JS (no build step) — the **only** UI |
 | Infra | `infra/*.bicep`, `infra/deploy.sh`, `.github/workflows/deploy.yml` | Azure Container Apps |
 
 The static UI gets its data from `window.AEUF_BOOT`, a JSON payload `server.py` injects
 into each page above `assets/data.js`. There is no SPA framework and no client build.
 
-> **Legacy:** an earlier Streamlit dashboard lives under `src/aeuf/dashboard/`
-> (`Enterprise.py` + `pages/`). It has been **superseded** by `design_app/`. Only
-> `src/aeuf/dashboard/lib/forecast.py` is still live — the FastAPI server imports it.
+> **There is only one UI: `design_app/`.** An earlier Streamlit dashboard was retired in
+> Jun 2026 (its one reusable module moved to `src/aeuf/core/forecast.py`). Do not add new
+> views as Streamlit pages — add a `design_app/static/<page>.html` + wire it into the
+> `AEUF_BOOT` payload in `design_app/server.py`.
 
 ## Data sources
 
 ### 1. GitHub Copilot enterprise billing CSV
 
-GitHub's "Premium Request Usage Report". One row per `(date, username, product, sku, model)`.
+GitHub's enterprise usage export. One row per `(date, username, product, sku, model[, repository])`.
 
-**Columns** (17):
+**The export shape has drifted — the adapter is tolerant of all three (see `_detect_format` and `REQUIRED_/OPTIONAL_SOURCE_COLUMNS` in `copilot.py`):**
+
+| Shape | Window | Header changes |
+|---|---|---|
+| `premiumRequestUsageReport` | ≤ Apr 2026 | Has `exceeds_quota`; no `repository`. Carries GitHub's quota=0 *sidecar duplicate* rows (see `_drop_sidecar_rows`). |
+| `AIUsageReport` | May 2026+ | **Dropped `exceeds_quota`**, **added `repository`**; `total_monthly_quota` went to `0` (per-seat quota retired); no sidecar duplicates. |
+| `AIUsageReport` (all-credit) | Jun 2026+ | Same 17-column header, but **billing semantics flipped**: `sku` `*_premium_request → *_ai_credit`, `unit_type` `requests → ai-credits`, per-unit rate `$0.04 → $0.01`, and `total_monthly_quota` returns as a **pooled** allowance (e.g. `3900`), not a per-seat tier. |
+
+Only `REQUIRED_SOURCE_COLUMNS` (`date, username, product, sku, model, quantity, organization, cost_center_name, aic_quantity, aic_gross_amount`) must be present; everything else is filled `NA` when absent. **`native_cost_usd = aic_gross_amount` is stable across all three shapes** — the inference-cost view is the durable cross-format/cross-vendor number.
+
+**Columns** (`AIUsageReport`, 17):
 
 | Column | Notes |
 |---|---|
 | `date` | ISO date, UTC. |
 | `username` | Vendor-native ID. Not unique across `organization` — always group by both. |
 | `product` | `copilot`, `spark` (rare). |
-| `sku` | `copilot_premium_request`, `coding_agent_premium_request`, `coding_agent_ai_credit`, `spark_premium_request`. |
+| `sku` | `copilot_premium_request` / `copilot_ai_credit`, `coding_agent_premium_request` / `coding_agent_ai_credit`, `spark_premium_request`. The `_ai_credit` family arrived with Jun-2026 all-credit billing. `agent_kind` keys off the `coding_agent_` prefix, which survives the rename. |
 | `model` | Vendor-native name. Includes meta-models (`Code Review model`, `Coding Agent model`) and auto-routed (`Auto: …`). |
-| `quantity` | Premium-request equivalents. **Fractional** — never round. |
-| `unit_type` | Always `requests` in this export. |
-| `applied_cost_per_quantity` | Effectively constant at the overage rate (~$0.04). |
+| `quantity` | **Unit depends on `unit_type`**: premium-request equivalents (`requests`, ≤May) or AI credits (`ai-credits`, Jun+). **Fractional** — never round. ⚠️ Do not sum `quantity` across the May/Jun boundary without checking `unit_type` — the units differ. |
+| `unit_type` | `requests` (≤May) or `ai-credits` (Jun+). |
+| `applied_cost_per_quantity` | ~$0.04/request (≤May), ~$0.01/credit (Jun+). |
 | `gross_amount` | `quantity × applied_cost_per_quantity` — the **retail** cost view. |
 | `discount_amount` | Entitlement coverage. |
 | `net_amount` | What the enterprise pays for that row (overage). |
-| `exceeds_quota` | Boolean. |
-| `total_monthly_quota` | License tier: 0, 300, or 1000. |
+| `exceeds_quota` | Boolean. **Removed in `AIUsageReport`** → canonical `NA`. |
+| `total_monthly_quota` | ≤Apr: per-seat tier (0/300/1000). May: `0`. Jun+: **pooled** allowance (e.g. 3900). ⚠️ Same column, shifting meaning. |
 | `organization` | Often null. |
+| `repository` | **New in `AIUsageReport`** (per-repo attribution). Empty in early exports → canonical `NA`. Absent entirely from `premiumRequestUsageReport`. |
 | `cost_center_name` | Often null. |
 | `aic_quantity`, `aic_gross_amount` | **Second cost view** — see below. |
 
@@ -101,13 +113,19 @@ The Copilot adapter takes **`aic_gross_amount` as `native_cost_usd`** — the in
 view, the apples-to-apples number for cross-vendor comparison. Retail / net / discount
 detail is intentionally *not* on the canonical row; recover it from the raw CSV if needed.
 
-**`aic_*` semantics are unverified.** Two interpretations to keep in mind until confirmed
-against real data:
+**`aic_*` semantics — RESOLVED (Jun 2026) against a real export + GitHub's billing UI.**
+Under post-Jun UBB, GitHub bills the **`quantity` (ai-credits)** column against the pooled
+allowance: our June `SUM(quantity)` (121,666) matched GitHub's "included credits consumed"
+(121,599) to **0.06%**. `aic_quantity` (= `aic_gross_amount`/0.01) runs **~22% higher**
+(148,138) — it is the **compute view**, NOT the billable number. So:
 
-- **A. Wholesale view.** `aic_*` is what GitHub pays the model provider; `gross − aic` ≈ Copilot margin.
-- **B. Compute-credit view.** `aic_quantity` is an internal "AI compute" unit; the relationship to provider invoices is indirect.
+- **Billing / overage** (`billing.compute_bill`, `forecast_overage`): use `quantity`
+  on `unit_type='ai-credits'` rows. This is what reconciles with the invoice.
+- **`native_cost_usd` = `aic_gross_amount`** stays the cross-vendor inference-cost
+  diagnostic on the canonical row. Do not use it as the billable-credit count.
 
-Tag any forecast output that uses these columns with the active interpretation.
+(Pre-Jun premium-request rows have no ai-credit `quantity`; their consumption is the
+`native_cost / cost_per_aic` basis. Token-native Claude Code likewise.)
 
 ### 2. Claude Code via `ccusage --json` (per user)
 
@@ -138,26 +156,39 @@ event_date            DATE      NOT NULL   UTC calendar date.
 actor_id              VARCHAR   NOT NULL   '<vendor>:<org-or-_>:<vendor-native-username>'.
 org                   VARCHAR   nullable   Vendor-provided org name.
 cost_center           VARCHAR   nullable   Vendor-provided cost centre.
+repository            VARCHAR   nullable   Vendor-provided repo (Copilot AIUsageReport, May 2026+). Null otherwise.
 vendor                VARCHAR   NOT NULL   'copilot' | 'claude-code' | ...
 product               VARCHAR   NOT NULL   Vendor-native product label.
 agent_kind            VARCHAR   NOT NULL   'interactive' | 'coding-agent' | 'code-review' | 'auto-routed'.
 model                 VARCHAR   NOT NULL   Vendor-native model name — NEVER renamed.
 sku                   VARCHAR   nullable   Vendor-native SKU (Copilot only).
-quantity_requests     DOUBLE    nullable   Premium-request equivalents (Copilot). Fractional.
+quantity_requests     DOUBLE    nullable   Copilot billing-unit quantity (unit = unit_type). Fractional.
+unit_type             VARCHAR   nullable   Unit of quantity_requests: 'requests' (≤May 2026) or 'ai-credits' (Jun+). Don't sum across differing units.
 input_tokens          BIGINT    nullable   Claude Code.
 output_tokens         BIGINT    nullable   Claude Code.
 cache_read_tokens     BIGINT    nullable   Claude Code.
 cache_creation_tokens BIGINT    nullable   Claude Code.
 native_cost_usd       DOUBLE    NOT NULL   Vendor-reported cost (Copilot aic_gross_amount / ccusage cost).
 normalised_cost_usd   DOUBLE    nullable   Recomputed from the pricebook by the normalise step.
-quota_tier            INTEGER   nullable   Copilot quota tier (0/300/1000).
+quota_tier            INTEGER   nullable   Copilot total_monthly_quota: per-seat tier (≤Apr), 0 (May), or pooled allowance (Jun+). NA if absent.
 exceeds_quota         BOOLEAN   nullable   Source-reported quota breach.
 source                VARCHAR   NOT NULL   Ingestion run identifier.
-source_row_hash       VARCHAR   NOT NULL   blake2s-128 hex digest — PRIMARY KEY, idempotent re-ingest.
+source_row_hash       VARCHAR   NOT NULL   blake2s-128 IDENTITY digest — PRIMARY KEY, upsert key.
 ```
 
 Token columns are null for Copilot rows; `quantity_requests` is null for Claude Code rows.
-`PRIMARY KEY (source_row_hash)` + `INSERT OR IGNORE` make re-ingestion of the same file a no-op.
+
+**Idempotency / partial-month re-uploads.** `source_row_hash` is the row's **identity**
+(date, actor, product, sku, model, repository — *not* the measures), and the store uses
+`INSERT OR REPLACE` (see `store._upsert_sql`). Re-uploading a month-to-date export
+therefore **upserts**: a still-open day whose numbers grew between exports overwrites its
+prior row instead of inserting a duplicate; an unchanged re-upload is a no-op. ⚠️ The
+Copilot identity scheme changed in Jun 2026 (was a content hash incl. quantity) — a DB
+populated under the old scheme must be **rebuilt once** (clear `events`, re-ingest the
+cumulative exports) or old+new rows for the same month will coexist. `store.ensure_events_schema`
+stamps a `_aeuf_meta.events_hash_scheme` version and warns when a populated DB predates the
+current scheme. The Claude Code adapter still hashes content (tokens+cost), so it is NOT yet
+upsert-safe on revised re-uploads (see §Open questions — the two adapters are asymmetric).
 
 ## Identity layer
 
@@ -234,7 +265,7 @@ via **Admin → Licences**) makes the dashboard match the invoice exactly.
 
 ## Forecast model
 
-`src/aeuf/dashboard/lib/forecast.py` (Python; mirrored as `design_app/static/assets/forecast.js`).
+`src/aeuf/core/forecast.py` (Python; mirrored as `design_app/static/assets/forecast.js`).
 
 The conceptual driver model is `users × agents/user × interactions × per-interaction cost`.
 The **v1 implementation** is deliberately simpler:
@@ -268,10 +299,9 @@ docs/                     # research notes, session reports, screenshots
 infra/                    # Azure Container Apps — Bicep + deploy.sh + entra-setup.md
 src/aeuf/
   ├── adapters/           # copilot.py, claude_code.py
-  ├── core/               # schema, store, identity, github_identity, pricing, normalise, billing
-  ├── dashboard/          # legacy Streamlit app; lib/forecast.py still live
+  ├── core/               # schema, store, identity, github_identity, pricing, normalise, billing, forecast
   └── tools/              # bulk_setup.py, synthesise_claude_code.py
-tests/                    # pytest suite (120 tests) + fixtures/
+tests/                    # pytest suite + fixtures/
 pyproject.toml
 AGENTS.md / CLAUDE.md / README.md
 ```
@@ -357,7 +387,10 @@ Before any PR:
 
 ## Open questions (track in `docs/decisions/`)
 
-- `aic_*` semantics: confirm wholesale vs compute-credit interpretation against a real Copilot export.
+- ~~`aic_*` semantics~~ **RESOLVED Jun 2026**: GitHub bills `quantity` (ai-credits); `aic_quantity` is the ~22%-higher compute view. See §Data sources. (Remaining: confirm the 129-seat / 7,000-promo allotment against the actual GitHub invoice.)
 - Anthropic Claude Enterprise rates / pool tiers in `data/licenses.yaml` — replace placeholders once the CSM confirms.
 - Pricebook policy: pin LiteLLM by commit (reproducible) or fetch live (current). `refresh` currently fetches live by default.
 - Forecast: whether to evolve the v1 run-rate model toward the full `users × agents × interactions` driver model.
+- **Claude Code re-key to identity.** `claude_code.py` still hashes content (tokens+cost), so its re-uploads can duplicate on revised numbers (the Copilot adapter was re-keyed to identity in Jun 2026; the two are asymmetric until this is done).
+- **Unit-mixing guard.** `unit_type` is captured but only documentation prevents summing `quantity_requests` across `requests` vs `ai-credits`. A `normalise`/query-layer guard (or a unit-aware helper) should enforce it. Pairs with the overage-proximity view.
+- **Overage-proximity view.** Jun 2026 restored a pooled `total_monthly_quota` (e.g. 3900); reconstruct "who is near the pooled cap" from consumption vs that allowance (the per-row `exceeds_quota` signal is gone from AIUsageReport).

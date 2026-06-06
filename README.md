@@ -93,10 +93,10 @@ The deploy is **phased** (infra without auth → image build → infra with auth
 ```
 src/aeuf/                 Python package (importable, tested)
   ├─ adapters/            vendor ingest
-  ├─ core/                schema, identity, pricing, billing, store
-  ├─ dashboard/lib/       forecast logic (Python-side; ported to JS in static/)
+  ├─ core/                schema, identity, pricing, billing, store, forecast
+  │                       (forecast.py = Python-side projection; ported to JS in static/)
   └─ tools/bulk_setup.py  one-shot seed for fresh installs
-design_app/               FastAPI server + static UI (canonical UI)
+design_app/               FastAPI server + static UI (the only UI)
   ├─ server.py            bootstrap + all API endpoints
   ├─ auth.py              Entra Easy Auth middleware
   └─ static/              HTML + JS + CSS (no build step)

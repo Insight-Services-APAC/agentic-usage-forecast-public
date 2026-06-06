@@ -16,7 +16,9 @@ vendors:
     plan_label: "GitHub Copilot Enterprise"
     monthly_fee_per_seat_usd: 39.00
     # Defaults — used for any month without a periods entry.
-    licence_count: 78
+    # 129 reconciles to GitHub's billing UI: 129 seats × 7,000 promo credits =
+    # 903,000 included credits (the pool shown for Jun 2026). Was 78 (stale).
+    licence_count: 129
     usage_model:
       cost_per_aic_overage_usd: 0.01
       pool_per_seat:

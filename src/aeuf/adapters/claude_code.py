@@ -124,12 +124,14 @@ def transform(
                 "actor_id": actor_id,
                 "org": org,
                 "cost_center": cost_center,
+                "repository": None,  # no repository concept in ccusage
                 "vendor": VENDOR,
                 "product": PRODUCT,
                 "agent_kind": DEFAULT_AGENT_KIND,
                 "model": model,
                 "sku": None,
                 "quantity_requests": None,
+                "unit_type": None,  # token-native; quantity_requests is null
                 "input_tokens": inp,
                 "output_tokens": out,
                 "cache_read_tokens": cr,
@@ -149,8 +151,8 @@ def transform(
 
     out = pd.DataFrame(rows)
     out["event_date"] = pd.to_datetime(out["event_date"])
-    for col in ("actor_id", "org", "cost_center", "vendor", "product",
-                "agent_kind", "model", "sku", "source", "source_row_hash"):
+    for col in ("actor_id", "org", "cost_center", "repository", "vendor", "product",
+                "agent_kind", "model", "sku", "unit_type", "source", "source_row_hash"):
         out[col] = out[col].astype("string")
     for col in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens"):
         out[col] = out[col].astype("Int64")

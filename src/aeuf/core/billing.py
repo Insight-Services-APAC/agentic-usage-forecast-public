@@ -99,7 +99,8 @@ class VendorBill:
     months: float
     licence_fee_usd: float
     aics_consumed: float           # the number used for the bill (may be overridden)
-    aics_consumed_raw: float       # what summing events.native_cost_usd implies
+    aics_consumed_raw: float       # billable ai-credits (quantity on ai-credit rows;
+                                   # native_cost/cost_per_aic for non-credit rows)
     aics_included: float
     overage_aics: float
     overage_cost_usd: float
@@ -130,6 +131,28 @@ class BillingBreakdown:
     @property
     def inference_total_usd(self) -> float:
         return sum(v.inference_cost_usd for v in self.vendors.values())
+
+
+@dataclass(frozen=True)
+class OverageForecast:
+    """Run-rate projection of pooled-credit consumption vs the included pool for
+    an in-progress month. 'Overage' is the org/pool-level signal (projected
+    consumption > pool), not a per-user flag."""
+    vendor: str
+    plan_label: str
+    period: str               # YYYY-MM
+    licence_count: int
+    days_elapsed: int
+    days_in_month: int
+    mtd_aics: float           # billable credits consumed so far
+    projected_aics: float     # run-rate projection to month-end
+    pool_aics: float          # included credits for the full month
+    per_seat_aics: float      # pool / licence_count
+    projected_overage_aics: float
+    projected_overage_usd: float
+    cost_per_aic_usd: float
+    pool_utilisation_pct: float   # projected / pool × 100 (pool>0 guaranteed; no-pool vendors are excluded)
+    will_overage: bool
 
 
 # ── Config loading ──────────────────────────────────────────────────────────
@@ -252,11 +275,33 @@ def compute_bill(
     )
 
     # Per-vendor aggregates straight from events (in-period filter).
+    # `credit_quantity` is the billable ai-credit consumption GitHub counts
+    # against the pool (the `quantity` column on unit_type='ai-credits' rows).
+    # Guarded so older/minimal event tables without the canonical columns fall
+    # back to the native_cost basis.
+    event_cols = {
+        r[0] for r in conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = 'events' AND table_schema = current_schema()"
+        ).fetchall()
+    }
+    # Split consumption into billable ai-credits (post-Jun rows) and the
+    # native-cost basis (pre-Jun premium-request rows, token-native Claude Code).
+    # They are ADDED, not either/or: a window spanning both must count both, or a
+    # multi-month bill silently drops the premium-request side.
+    if {"unit_type", "quantity_requests"} <= event_cols:
+        credit_expr = "COALESCE(SUM(CASE WHEN unit_type = 'ai-credits' THEN quantity_requests END), 0)"
+        noncredit_expr = "COALESCE(SUM(CASE WHEN unit_type IS DISTINCT FROM 'ai-credits' THEN native_cost_usd END), 0)"
+    else:
+        credit_expr = "0"
+        noncredit_expr = "COALESCE(SUM(native_cost_usd), 0)"
     per_vendor_rows = conn.execute(
-        """
+        f"""
         SELECT vendor,
                COUNT(DISTINCT actor_id)            AS actors,
-               COALESCE(SUM(native_cost_usd), 0)   AS inference_usd
+               COALESCE(SUM(native_cost_usd), 0)   AS inference_usd,
+               {credit_expr}                       AS credit_quantity,
+               {noncredit_expr}                    AS noncredit_inference_usd
         FROM events
         WHERE (? IS NULL OR event_date >= ?)
           AND (? IS NULL OR event_date <= ?)
@@ -269,7 +314,7 @@ def compute_bill(
     # determines the key; for arbitrary windows fall back to the start month.
     period_key = period_key_for(period_start)
 
-    for vendor, actors, inference_usd in per_vendor_rows:
+    for vendor, actors, inference_usd, credit_quantity, noncredit_inference_usd in per_vendor_rows:
         raw_v_cfg = vendors_cfg.get(vendor, {}) or {}
         v_cfg = resolve_vendor_config(raw_v_cfg, period_key)
         plan_label = v_cfg.get("plan_label", vendor.title())
@@ -290,10 +335,15 @@ def compute_bill(
         pool_promo    = int(pools.get("promo_through_2026_09_01")  or 0)
         pool_standard = int(pools.get("standard_after_2026_09_01") or 0)
 
-        # AICs consumed in period (Copilot: inference_usd / 0.01; CC: also
-        # stored at $-cost so reusing the same formula is a reasonable bridge
-        # until Anthropic publishes their AIC equivalent).
-        aics_consumed_raw = float(inference_usd) / cost_per_aic if cost_per_aic else 0.0
+        # AICs consumed in period = billable ai-credits + native-cost-basis aics,
+        # ADDED (not either/or) so a window covering both eras counts both.
+        # Post-Jun-2026 UBB: GitHub bills the `quantity` (ai-credits) column,
+        # verified to 0.06% against GitHub's billing UI; `native_cost_usd`
+        # (= aic_gross_amount) is ~22% higher (the inference/compute view).
+        # Pre-Jun premium-request rows and token-native Claude Code have no
+        # ai-credit quantity, so they contribute via native_cost / cost_per_aic.
+        noncredit_aics = float(noncredit_inference_usd) / cost_per_aic if cost_per_aic else 0.0
+        aics_consumed_raw = float(credit_quantity) + noncredit_aics
 
         # Allow admin to override the consumed AICs used for the bill. Vendor
         # billing engines apply filters (suspended seats, internal SKUs,
@@ -377,6 +427,83 @@ def _parse_date(value, default: date) -> date:
         return date.fromisoformat(str(value))
     except ValueError:
         return default
+
+
+def forecast_overage(
+    conn,
+    period: str | None = None,
+    *,
+    as_of: date | None = None,
+    config: dict | None = None,
+) -> list[OverageForecast]:
+    """Project month-end pooled-credit consumption vs the included pool, per vendor.
+
+    Run-rate projection: month-to-date billable consumption scaled by
+    days_in_month / days_elapsed. Pool and consumption both come from
+    `compute_bill` (so this agrees with the bill cards). Defaults to the most
+    recent month present in events; `as_of` defaults to the last event date in
+    that month (the MTD cut).
+    """
+    cfg = config or load_config()
+    if period is None:
+        periods = list_periods(conn)
+        period = periods[0]["period"] if periods else None
+    if period is None:
+        return []
+    start, end_full = period_bounds(period)
+    if start is None or end_full is None:
+        return []
+    if as_of is None:
+        row = conn.execute(
+            "SELECT MAX(event_date) FROM events WHERE event_date BETWEEN ? AND ?",
+            [start, end_full],
+        ).fetchone()
+        as_of = row[0] if row else None
+    if as_of is None:
+        return []
+
+    days_in_month = (end_full - start).days + 1
+    days_elapsed = max(1, (as_of - start).days + 1)
+    factor = days_in_month / days_elapsed
+
+    bill = compute_bill(conn, start, end_full, config=cfg)
+    period_key = period_key_for(start)
+    vendors_cfg = cfg.get("vendors", {})
+
+    forecasts: list[OverageForecast] = []
+    for vendor, vb in bill.vendors.items():
+        pool = float(vb.aics_included)
+        if pool <= 0:
+            # No pooled allowance (e.g. an all-credit UBB vendor with
+            # pool_per_seat=0): every credit is billable, so "overage vs pool"
+            # is not a meaningful signal. Skip rather than report a 0-pool
+            # vendor as perpetually in overage (and avoid an inf utilisation).
+            continue
+        v_cfg = resolve_vendor_config(vendors_cfg.get(vendor, {}) or {}, period_key)
+        cost_per_aic = float((v_cfg.get("usage_model") or {}).get("cost_per_aic_overage_usd") or 0.0)
+
+        mtd = float(vb.aics_consumed_raw)
+        projected = mtd * factor
+        per_seat = pool / vb.licence_count if vb.licence_count else 0.0
+        over_aics = max(0.0, projected - pool)
+        forecasts.append(OverageForecast(
+            vendor=vendor,
+            plan_label=vb.plan_label,
+            period=period,
+            licence_count=vb.licence_count,
+            days_elapsed=days_elapsed,
+            days_in_month=days_in_month,
+            mtd_aics=mtd,
+            projected_aics=projected,
+            pool_aics=pool,
+            per_seat_aics=per_seat,
+            projected_overage_aics=over_aics,
+            projected_overage_usd=over_aics * cost_per_aic,
+            cost_per_aic_usd=cost_per_aic,
+            pool_utilisation_pct=projected / pool * 100.0,
+            will_overage=projected > pool,
+        ))
+    return forecasts
 
 
 # ── Serialisation for the bootstrap payload ─────────────────────────────────

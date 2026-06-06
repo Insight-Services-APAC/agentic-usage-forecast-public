@@ -15,6 +15,7 @@ import pytest
 from aeuf.core.billing import (
     POOL_TIER_CUTOFF,
     compute_bill,
+    forecast_overage,
     included_aics_for_period,
     months_between,
     to_dict,
@@ -54,18 +55,25 @@ def fake_config():
     }
 
 
-def _seed(conn, vendor: str, day: date, count: int, inference_per_row: float):
-    """Insert `count` synthetic events for a vendor on a given date."""
+def _seed(conn, vendor: str, day: date, count: int, inference_per_row: float,
+          *, unit_type: str | None = None, quantity_per_row: float | None = None):
+    """Insert `count` synthetic events for a vendor on a given date.
+
+    `unit_type`/`quantity_per_row` populate the canonical billable-credit columns
+    (default NULL → the bill falls back to the native_cost basis, as pre-Jun rows
+    and Claude Code do)."""
     conn.execute("""
         CREATE TABLE IF NOT EXISTS events (
             event_date DATE, vendor VARCHAR, actor_id VARCHAR,
-            native_cost_usd DOUBLE, source_row_hash VARCHAR
+            native_cost_usd DOUBLE, quantity_requests DOUBLE, unit_type VARCHAR,
+            source_row_hash VARCHAR
         )
     """)
-    rows = [(day, vendor, f"{vendor}::user{i}", inference_per_row, f"hash-{vendor}-{day}-{i}")
+    rows = [(day, vendor, f"{vendor}::user{i}", inference_per_row,
+             quantity_per_row, unit_type, f"hash-{vendor}-{day}-{i}")
             for i in range(count)]
     conn.executemany(
-        "INSERT INTO events VALUES (?, ?, ?, ?, ?)", rows,
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)", rows,
     )
 
 
@@ -111,7 +119,88 @@ def test_included_aics_zero_when_no_licences():
     assert included_aics_for_period(0, date(2026, 4, 1), date(2026, 4, 30), 7000, 3900) == 0.0
 
 
+# ── Overage forecast (run-rate projection) ──────────────────────────────────
+def test_forecast_overage_projects_into_overage(fake_config):
+    """3 days of June consumption run-rated to month-end exceeds the pool."""
+    conn = duckdb.connect(":memory:")
+    for d in (1, 2, 3):  # 3 days × 20,000 credits = 60,000 MTD
+        _seed(conn, "copilot", date(2026, 6, d), count=10, inference_per_row=999.0,
+              unit_type="ai-credits", quantity_per_row=2_000.0)
+    [cp] = [f for f in forecast_overage(conn, "2026-06", as_of=date(2026, 6, 3),
+                                        config=fake_config) if f.vendor == "copilot"]
+    assert cp.mtd_aics == pytest.approx(60_000)
+    assert cp.days_elapsed == 3 and cp.days_in_month == 30
+    assert cp.projected_aics == pytest.approx(600_000)   # 60,000 × 30/3
+    assert cp.pool_aics == pytest.approx(546_000)        # 78 × 7,000 promo
+    assert cp.will_overage is True
+    assert cp.projected_overage_aics == pytest.approx(54_000)
+    assert cp.projected_overage_usd == pytest.approx(540.0)  # × $0.01
+
+
+def test_compute_bill_mixed_window_counts_both_eras(fake_config):
+    """A window spanning premium-request (Apr) AND ai-credit (Jun) rows must
+    count BOTH eras, not drop the premium-request side (the either/or bug)."""
+    conn = duckdb.connect(":memory:")
+    # April premium-request: $100 native → 10,000 aics (native / $0.01); unit NULL.
+    _seed(conn, "copilot", date(2026, 4, 15), count=1, inference_per_row=100.0)
+    # June ai-credits: 5,000 billable credits.
+    _seed(conn, "copilot", date(2026, 6, 15), count=1, inference_per_row=999.0,
+          unit_type="ai-credits", quantity_per_row=5_000.0)
+    b = compute_bill(conn, date(2026, 4, 1), date(2026, 6, 30), config=fake_config)
+    cp = b.vendors["copilot"]
+    assert cp.aics_consumed_raw == pytest.approx(15_000)  # 10,000 + 5,000, not 5,000
+
+
+def test_forecast_overage_skips_no_pool_vendors(fake_config):
+    """A vendor with pool_per_seat=0 (all-credit UBB) has no pool to breach and
+    is excluded from the overage forecast — no inf utilisation, no false overage."""
+    cfg = {**fake_config, "vendors": {**fake_config["vendors"]}}
+    cfg["vendors"]["copilot"] = {
+        **fake_config["vendors"]["copilot"],
+        "usage_model": {
+            **fake_config["vendors"]["copilot"]["usage_model"],
+            "pool_per_seat": {"promo_through_2026_09_01": 0, "standard_after_2026_09_01": 0},
+        },
+    }
+    conn = duckdb.connect(":memory:")
+    _seed(conn, "copilot", date(2026, 6, 1), count=5, inference_per_row=999.0,
+          unit_type="ai-credits", quantity_per_row=1_000.0)
+    out = forecast_overage(conn, "2026-06", as_of=date(2026, 6, 1), config=cfg)
+    assert all(f.vendor != "copilot" for f in out)
+
+
+def test_forecast_overage_within_budget(fake_config):
+    """Light consumption run-rates to under the pool: no projected overage."""
+    conn = duckdb.connect(":memory:")
+    _seed(conn, "copilot", date(2026, 6, 1), count=10, inference_per_row=999.0,
+          unit_type="ai-credits", quantity_per_row=100.0)  # 1,000 MTD on day 1
+    [cp] = [f for f in forecast_overage(conn, "2026-06", as_of=date(2026, 6, 1),
+                                        config=fake_config) if f.vendor == "copilot"]
+    assert cp.projected_aics == pytest.approx(30_000)    # 1,000 × 30
+    assert cp.will_overage is False
+    assert cp.projected_overage_usd == 0.0
+
+
 # ── End-to-end bill computation ─────────────────────────────────────────────
+def test_compute_bill_uses_billable_quantity_for_ai_credit_rows(fake_config):
+    """Post-Jun UBB: GitHub bills the `quantity` (ai-credits) column, not the
+    higher aic-based native_cost. The bill must consume the billable quantity."""
+    conn = duckdb.connect(":memory:")
+    # native_cost implies 200,000 aic credits (10 × $200 / $0.01); but the
+    # billable quantity is only 120,000 ai-credits (10 × 12,000). GitHub bills
+    # the latter.
+    _seed(conn, "copilot", date(2026, 6, 3), count=10, inference_per_row=200.0,
+          unit_type="ai-credits", quantity_per_row=12_000.0)
+    b = compute_bill(conn, period_start=date(2026, 6, 1),
+                     period_end=date(2026, 6, 30), config=fake_config)
+    cp = b.vendors["copilot"]
+    assert cp.aics_consumed_raw == pytest.approx(120_000)        # billable quantity
+    assert cp.aics_consumed_raw != pytest.approx(200_000)        # NOT the aic number
+    assert cp.inference_cost_usd == pytest.approx(2_000.0)       # native_cost still surfaced
+    # Pool = 78 × 7,000 promo = 546,000 → 120,000 well within → no overage.
+    assert cp.overage_aics == 0
+
+
 def test_compute_bill_matches_github_for_apr_2026_real_scenario(fake_config):
     """The worked example: seats × $39 = $3,042
     current. Usage-based = $3,042 + (consumed_AICs - 546,000) × $0.01."""

@@ -48,8 +48,6 @@ select = ["E", "F", "W", "I", "B", "UP"]
 [tool.ruff.lint.per-file-ignores]
 # Synth profile data tables are more readable on one line.
 "src/aeuf/tools/synthesise_claude_code.py" = ["E501"]
-# Streamlit pages contain dense one-line HTML/markdown literals; the wrap helps no one.
-"src/aeuf/dashboard/**/*.py" = ["E501"]
 # FastAPI's idiomatic Depends/File-in-defaults + intentional discards on row counts.
 "design_app/server.py" = ["E501", "B008", "F841"]
 # Pricing migration SQL has long aligned column lists.
