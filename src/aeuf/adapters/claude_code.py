@@ -169,33 +169,32 @@ def transform(
     return out
 
 
-def consolidate_ccusage(payloads: list[dict], *, email: str, source: str) -> pd.DataFrame:
+def consolidate_ccusage(
+    payloads: list[dict], *, email: str, source: str, merge: str = "max"
+) -> pd.DataFrame:
     """Merge one-or-more plain ``ccusage daily --json`` payloads into ONE canonical frame
     attributed to ``email`` (actor ``claude-code:_:<email>``).
 
-    Merge rule, per (date, model): an **identical** daily row appearing in more than one file
-    is counted ONCE; genuinely different rows for the same (date, model) are SUMMED. This makes
-    the upload safe for the two realistic patterns at the same time:
+    ``merge`` controls how multiple files combine, per (date, model):
 
-    - **Same machine, overlapping exports** (e.g. a Feb-May export plus a May-June export, both
-      covering May): the overlapping days are byte-identical daily aggregates, so they dedupe to
-      one — no double-count.
-    - **Different machines** (laptop + desktop) used on the same day: their daily rows differ
-      (different token counts), so they sum — correct, additive across machines.
+    - ``"max"`` (SAME machine — re-exports/snapshots of one computer): keep the **most-complete**
+      copy of each day (the variant with the most tokens); never sum. ccusage daily for a
+      completed day is fixed, but ccusage **prunes old session logs over time**, so a later
+      export can report *fewer* tokens for an old day than an earlier one (and an early export's
+      capture-day is partial). Taking the max recovers the fullest observation of each day and
+      cannot double-count overlaps. Right for "I have an old and a new export of the same machine".
+    - ``"sum"`` (DIFFERENT machines — laptop + desktop): **add** across files per (date, model)
+      so independent machines are additive. Byte-identical rows are de-duplicated first, so an
+      accidental same-file-twice still doesn't double.
 
-    (The only blind spot is two *different* machines that produced an exactly-identical daily
-    aggregate for a (date, model) — astronomically unlikely with real token counts; that one
-    pair would dedupe to one. Recoverable: the endpoint range-replaces the identity, so a
-    corrected re-upload overwrites it.)
-
-    Rejects ``--group-by-project`` exports (a non-empty ``project`` field) — mixing a combined
-    export with per-project exports double-counts the same usage. Re-uses ``transform`` for the
-    canonical mapping + hashing.
+    Rejects ``--group-by-project`` exports (a non-empty ``project`` field). Re-uses ``transform``
+    for the canonical mapping + hashing.
     """
-    agg: dict[tuple[str, str], dict[str, float]] = {}
-    # Full-row identity per (date, model, tokens, cost). A row already seen (the same machine's
-    # day re-exported in another file) is skipped so overlapping exports don't double-count.
-    seen_rows: set[tuple[str, str, int, int, int, int, str]] = set()
+    if merge not in ("max", "sum"):
+        raise ValueError(f"merge must be 'max' or 'sum', got {merge!r}")
+    # (date, model) -> { rowid: (i, o, cc, cr, cost) }. Keying by rowid de-dupes byte-identical
+    # rows (same machine's day in two files); distinct variants are then max'd or summed.
+    variants: dict[tuple[str, str], dict[tuple, tuple[int, int, int, int, float]]] = {}
     for pi, payload in enumerate(payloads):
         if not isinstance(payload, dict):
             raise CcusageSchemaError(f"file {pi}: expected a JSON object at top level")
@@ -228,22 +227,23 @@ def consolidate_ccusage(payloads: list[dict], *, email: str, source: str) -> pd.
                 v_cc = _coerce_int(mb.get("cacheCreationTokens"), where=f"{where}.cacheCreationTokens")
                 v_cr = _coerce_int(mb.get("cacheReadTokens"), where=f"{where}.cacheReadTokens")
                 v_cost = _coerce_float(mb.get("cost"), where=f"{where}.cost")
-                row_id = (date_str, model, v_i, v_o, v_cc, v_cr, f"{v_cost:.10f}")
-                if row_id in seen_rows:
-                    continue  # identical daily row already counted (same machine re-exported)
-                seen_rows.add(row_id)
-                a = agg.setdefault((date_str, model), {"i": 0, "o": 0, "cc": 0, "cr": 0, "cost": 0.0})
-                a["i"] += v_i
-                a["o"] += v_o
-                a["cc"] += v_cc
-                a["cr"] += v_cr
-                a["cost"] += v_cost
+                rowid = (v_i, v_o, v_cc, v_cr, f"{v_cost:.10f}")
+                variants.setdefault((date_str, model), {})[rowid] = (v_i, v_o, v_cc, v_cr, v_cost)
 
     by_date: dict[str, list[dict]] = {}
-    for (date_str, model), a in agg.items():
+    for (date_str, model), vs in variants.items():
+        rows = list(vs.values())
+        if merge == "max":  # same machine: most-complete copy of the day (recovers pruned)
+            v_i, v_o, v_cc, v_cr, v_cost = max(rows, key=lambda r: r[0] + r[1] + r[2] + r[3])
+        else:  # different machines: additive across distinct rows
+            v_i = sum(r[0] for r in rows)
+            v_o = sum(r[1] for r in rows)
+            v_cc = sum(r[2] for r in rows)
+            v_cr = sum(r[3] for r in rows)
+            v_cost = sum(r[4] for r in rows)
         by_date.setdefault(date_str, []).append({
-            "modelName": model, "inputTokens": int(a["i"]), "outputTokens": int(a["o"]),
-            "cacheCreationTokens": int(a["cc"]), "cacheReadTokens": int(a["cr"]), "cost": a["cost"],
+            "modelName": model, "inputTokens": v_i, "outputTokens": v_o,
+            "cacheCreationTokens": v_cc, "cacheReadTokens": v_cr, "cost": v_cost,
         })
     merged = {"daily": [{"date": dt, "modelBreakdowns": mbs} for dt, mbs in sorted(by_date.items())]}
     return transform(merged, actor=email, source=source)

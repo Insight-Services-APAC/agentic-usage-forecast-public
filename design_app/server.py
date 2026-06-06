@@ -1343,6 +1343,7 @@ async def ingest_ccusage_consolidated(
     absorb: str = Form(""),
     plan_type: str | None = Form(None),  # None → preserve existing (or default 'max' for new)
     practice: str | None = Form(None),
+    same_machine: bool = Form(True),  # True → most-complete merge; False → sum (diff machines)
 ) -> JSONResponse:
     """Consolidate a person's Claude usage from one-or-more `ccusage daily --json` files into
     a single email-attributed identity (`claude-code:_:<email>`), summing across files (one
@@ -1375,7 +1376,10 @@ async def ingest_ccusage_consolidated(
             raise HTTPException(400, f"{f.filename}: not valid JSON ({e})") from e
         names.append(f.filename)
     try:
-        df = consolidate_ccusage(payloads, email=email, source=f"claude-code-consolidated:{email}")
+        df = consolidate_ccusage(
+            payloads, email=email, source=f"claude-code-consolidated:{email}",
+            merge="max" if same_machine else "sum",
+        )
     except CcusageSchemaError as e:
         raise HTTPException(400, f"consolidation rejected: {e}") from e
 

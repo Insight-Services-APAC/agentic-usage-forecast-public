@@ -293,6 +293,7 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">my</sp
     const ME = (BOOT.user && BOOT.user.email) || "";
     const IS_ADMIN = !!(BOOT.user && BOOT.user.is_admin);
     let claudeEmail = ME;
+    let sameMachine = true;  // 2+ Claude files: same computer (most-complete merge) vs different (sum)
 
     function addCopilotFile(file) {
       // Copilot takes ONE file per ingest call — replace any existing copilot entry.
@@ -364,13 +365,25 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">my</sp
 
       // One "who is this for" control for the whole Claude batch — no per-file fields.
       const attrib = document.getElementById("cc-attribution");
+      const ccCount = staged.filter(s => s.vendor === 'claude-code').length;
       if (hasCc) {
         attrib.style.display = "";
-        attrib.innerHTML = IS_ADMIN
+        const who = IS_ADMIN
           ? `<label style="display:block; font-weight:600; font-size:0.82rem; margin-bottom:4px;">Whose Claude usage is this?</label>
              <input class="input" id="cc-email" type="email" value="${esc(claudeEmail)}" placeholder="you@example.com" style="max-width:340px;">
              <div class="text-xs text-muted mt-2">Defaults to you. Change it only if you're uploading on a teammate's behalf. Re-uploading refreshes their data — it never double-counts.</div>`
           : `<div class="text-sm">These files are added to <strong>your</strong> Claude usage${ME ? ` (<code>${esc(ME)}</code>)` : ""}. Re-uploading just refreshes it — it never double-counts.</div>`;
+        // With 2+ files, ask same-vs-different machine — it decides whether overlapping days
+        // are de-duplicated (same machine) or added together (different machines).
+        const machine = ccCount >= 2
+          ? `<div style="margin-top:12px; padding-top:10px; border-top:1px dashed var(--b-light);">
+               <label style="display:block; font-weight:600; font-size:0.82rem; margin-bottom:4px;">These ${ccCount} files are from…</label>
+               <label class="text-sm" style="margin-right:18px; cursor:pointer;"><input type="radio" name="cc-machine" value="same" ${sameMachine ? "checked" : ""}> the same computer (re-exports of one machine)</label>
+               <label class="text-sm" style="cursor:pointer;"><input type="radio" name="cc-machine" value="diff" ${sameMachine ? "" : "checked"}> different computers</label>
+               <div class="text-xs text-muted mt-2"><strong>Same computer</strong> → we keep the most-complete copy of each day (recovers usage ccusage may have pruned) and never double-count. <strong>Different computers</strong> → each day's usage adds together.</div>
+             </div>`
+          : "";
+        attrib.innerHTML = who + machine;
       } else {
         attrib.style.display = "none";
         attrib.innerHTML = "";
@@ -398,6 +411,8 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">my</sp
       });
       const emailInput = document.getElementById("cc-email");
       if (emailInput) emailInput.addEventListener("input", () => { claudeEmail = emailInput.value.trim(); });
+      document.querySelectorAll('input[name="cc-machine"]').forEach(r =>
+        r.addEventListener("change", () => { sameMachine = r.value === "same"; }));
     }
 
     document.getElementById("clear-staged").addEventListener("click", () => {
@@ -464,6 +479,7 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">my</sp
             const fd = new FormData();
             for (const e of t.entries) fd.append("files", e.file);
             if (IS_ADMIN && claudeEmail) fd.append("email", claudeEmail);
+            fd.append("same_machine", sameMachine ? "true" : "false");
             body = await postIngest("/api/ingest/ccusage-consolidated", fd);
           }
           row.classList.remove("run"); row.classList.add("done");

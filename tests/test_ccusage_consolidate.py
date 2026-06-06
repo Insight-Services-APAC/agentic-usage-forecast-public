@@ -32,11 +32,11 @@ def test_consolidate_attributes_everything_to_email():
     assert set(df["vendor"]) == {"claude-code"}
 
 
-def test_consolidate_sums_across_files_same_day_model():
-    """Two machines, same (date, model) → summed (one row), not duplicated."""
+def test_consolidate_different_machines_sum():
+    """merge='sum' (different machines): same (date, model) with different tokens → summed."""
     a = _payload([("2026-05-01", [("sonnet-4-6", 10, 20, 30, 40, 1.0)])])
     b = _payload([("2026-05-01", [("sonnet-4-6", 1, 2, 3, 4, 0.25)])])
-    df = consolidate_ccusage([a, b], email="x@y.com", source="t")
+    df = consolidate_ccusage([a, b], email="x@y.com", source="t", merge="sum")
     assert len(df) == 1
     row = df.iloc[0]
     assert int(row["input_tokens"]) == 11 and int(row["output_tokens"]) == 22
@@ -45,19 +45,36 @@ def test_consolidate_sums_across_files_same_day_model():
 
 
 def test_consolidate_dedupes_identical_overlap_same_machine():
-    """Same machine, two overlapping exports (identical daily rows) → counted ONCE, not doubled.
-    The real failure: a Feb-May export + a May-June export both carry byte-identical May days."""
+    """Same machine (merge='max', default): identical overlapping rows counted ONCE, not doubled."""
     a = _payload([
         ("2026-04-30", [("sonnet", 100, 50, 10, 5, 2.0)]),
         ("2026-05-01", [("sonnet", 200, 80, 20, 8, 6.0)]),   # overlap day
     ])
     b = _payload([
-        ("2026-05-01", [("sonnet", 200, 80, 20, 8, 6.0)]),   # identical overlap → dedupe
+        ("2026-05-01", [("sonnet", 200, 80, 20, 8, 6.0)]),   # identical overlap → kept once
         ("2026-06-01", [("sonnet", 300, 90, 30, 9, 3.0)]),
     ])
     df = consolidate_ccusage([a, b], email="x@y.com", source="t")
     assert len(df) == 3                                        # Apr, May, Jun — May not duplicated
-    assert round(float(df["native_cost_usd"].sum()), 4) == 11.0  # 2 + 6 + 3, NOT 17 (2 + 12 + 3)
+    assert round(float(df["native_cost_usd"].sum()), 4) == 11.0  # 2 + 6 + 3, NOT 17
+
+
+def test_consolidate_same_machine_takes_most_complete_day():
+    """merge='max' (default): when a day differs across same-machine exports (ccusage pruned the
+    older logs, or an export's capture-day was partial), keep the MOST-COMPLETE copy, never sum."""
+    may24_export = _payload([
+        ("2026-05-05", [("opus", 9000, 1800000, 8000000, 411000000, 60.0)]),  # full: logs intact
+        ("2026-05-24", [("opus", 21000, 400000, 1600000, 101000000, 10.0)]),  # partial capture-day
+    ])
+    jun06_export = _payload([
+        ("2026-05-05", [("opus", 467, 107123, 487422, 17392864, 4.0)]),       # pruned: fewer tokens
+        ("2026-05-24", [("opus", 25000, 2200000, 9500000, 1288000000, 25.0)]),  # now complete
+    ])
+    df = consolidate_ccusage([may24_export, jun06_export], email="x@y.com", source="t")
+    assert len(df) == 2
+    # May 5 → the fuller May-24 export ($60, not $4 and not summed $64); May 24 → the complete
+    # June export ($25, not the partial $10). Total = 60 + 25 = 85.
+    assert round(float(df["native_cost_usd"].sum()), 4) == 85.0
 
 
 def test_consolidate_distinct_days_kept_separate():

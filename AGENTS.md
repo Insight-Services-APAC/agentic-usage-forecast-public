@@ -156,15 +156,23 @@ token classes and `cost`). The adapter emits **one canonical row per `(date, mod
 - **Four billable token classes**: input, output, `cache_creation`, `cache_read` — priced separately.
 - **No `username` field.** Identity is supplied at upload — so the **Upload page** drives it,
   not the user. Dropping ccusage file(s) posts to `POST /api/ingest/ccusage-consolidated`
-  (`claude_code.consolidate_ccusage`): the files are **summed** (one export per machine) and
-  attributed to **one email** — the caller's own (non-admins can't attribute elsewhere); admins
-  may set `email` (teammate) + `absorb` (old actor_ids to delete). It **range-replaces** under
-  `claude-code:_:<email>` (re-uploads refresh, never accumulate; mistakes recoverable) and
-  **rejects `--group-by-project`**. ⚠️ The double-count trap it closes: the same person uploaded
-  under different free-text labels (or combined + per-project exports) stacked additively
-  (different label/project → different `source_row_hash` → no dedup). Cleanup of pre-existing
-  duplicate labels: Upload page → "Admin · Tidy duplicate Claude labels" (`/api/admin/claude-labels`),
-  a vendor-scoped per-label delete that never touches Copilot.
+  (`claude_code.consolidate_ccusage`), attributed to **one email** — the caller's own (non-admins
+  can't attribute elsewhere); admins may set `email` (teammate) + `absorb` (old actor_ids to
+  delete). It **range-replaces** under `claude-code:_:<email>` (re-uploads refresh, never
+  accumulate) and **rejects `--group-by-project`**.
+- **Merging multiple files (`merge`/`same_machine`):** per (date, model), `merge="max"` (SAME
+  machine, the UI default) keeps the **most-complete** copy of each day; `merge="sum"` (DIFFERENT
+  machines) adds. ⚠️ Why max, not sum: **ccusage prunes old session logs over time**, so a later
+  export reports *fewer* tokens for an old day than an earlier one (verified on real data: a
+  May-24 export had May-5 Opus at 411M cache-read tokens / $304; the June-6 export had only 17M /
+  $14 for the same day — the rest pruned). Summing overlapping same-machine exports double-counts;
+  taking the per-day max recovers the fullest observation and is the system's value over a bare
+  `ccusage` run. A consolidated total can therefore legitimately exceed a fresh `ccusage` (it
+  preserves usage ccusage has since deleted).
+- ⚠️ The double-count trap closed earlier: the same person uploaded under different free-text
+  labels (or combined + per-project exports) stacked additively. Cleanup of pre-existing duplicate
+  labels: Upload page → "Admin · Tidy duplicate Claude labels" (`/api/admin/claude-labels`), a
+  vendor-scoped per-label delete that never touches Copilot.
 - **`totalCost` is synthetic API-equivalent**, not what a Max/Pro user actually paid Anthropic. Disclose this in dashboards.
 - Model names are Anthropic-native (`claude-sonnet-4-20250514`) — different from the human-readable Copilot forms (`Claude Sonnet 4.6`). The pricebook bridges both.
 
