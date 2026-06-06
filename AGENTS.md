@@ -127,6 +127,16 @@ allowance: our June `SUM(quantity)` (121,666) matched GitHub's "included credits
 (Pre-Jun premium-request rows have no ai-credit `quantity`; their consumption is the
 `native_cost / cost_per_aic` basis. Token-native Claude Code likewise.)
 
+**Primary ingest going forward = the GitHub billing API (not the CSV).** `src/aeuf/core/github_billing.py`
+fetches per-user AI-credit usage from `GET /enterprises/{ent}/settings/billing/ai_credit/usage`
+(per `?user=` per day) and feeds it through `copilot.transform()` — so API rows map to the
+canonical schema and dedupe against CSV rows identically. Triggers: a nightly GitHub Actions
+workflow → the secret-gated `POST /internal/cron/copilot-billing` (the **app** writes; never a
+separate process, DuckDB is single-writer over SMB), and on-demand from Admin → Identity sync.
+Token: classic `manage_billing:enterprise` PAT (enterprise-scope, reads all orgs), stored in
+Key Vault (`useKeyVault=true`). The **CSV upload stays as a backfill/fallback**. Full design:
+`docs/specs/copilot-billing-api-ingestion.md`; validated facts in the `copilot-billing-api` note.
+
 ### 2. Claude Code via `ccusage --json` (per user)
 
 Source: `https://github.com/ryoppippi/ccusage`. ccusage is an **offline reader** of

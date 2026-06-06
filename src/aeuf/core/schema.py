@@ -96,7 +96,8 @@ CANONICAL_EVENT_COLUMNS: Final[tuple[Column, ...]] = (
     ),
     Column(
         "native_cost_usd", "DOUBLE", "Float64", False,
-        "Vendor-reported cost. Copilot adapter = aic_gross_amount (inference-cost view). "
+        "Vendor-reported cost. Copilot CSV adapter = aic_gross_amount (inference-cost view); "
+        "Copilot billing-API adapter = grossAmount (the billable UBB $). "
         "Claude Code adapter = ccusage totalCost (synthetic API-equivalent for Max users).",
     ),
     Column(

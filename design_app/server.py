@@ -8,6 +8,7 @@ data.js consumes AEUF_BOOT instead of generating fake data.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
@@ -15,7 +16,7 @@ import re
 import statistics
 import time
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, get_args
 
@@ -55,6 +56,10 @@ from aeuf.core.capabilities import (
     find_best_swap,
 )
 from aeuf.core.forecast import OPTIMISATIONS
+from aeuf.core.github_billing import (
+    ingest_copilot_billing_day,
+    sync_copilot_licence_count,
+)
 from aeuf.core.github_identity import (
     sync_github_identities,
     sync_identities_from_file,
@@ -1941,6 +1946,91 @@ def admin_sync_github_identities(request: Request, req: IdentitySyncRequest) -> 
         conn.close()
     status = 200 if result.get("status") == "success" else 500
     return JSONResponse(result, status_code=status)
+
+
+class CopilotBillingSyncRequest(BaseModel):
+    enterprise: str | None = None          # falls back to AEUF_GITHUB_ENTERPRISE_SLUG
+    day:        str | None = None          # 'YYYY-MM-DD'; default = yesterday
+    token:      str | None = None          # admin endpoint only; falls back to AEUF_GITHUB_ADMIN_TOKEN
+    sync_licence_count: bool = False        # opt-in: rewrites licenses.yaml (drops comments)
+
+
+def _resolve_sync_day(day_str: str | None) -> date:
+    """'YYYY-MM-DD' or None (= yesterday). Raises ValueError on a bad string."""
+    return date.fromisoformat(day_str) if day_str else (date.today() - timedelta(days=1))
+
+
+def _run_copilot_billing_sync(
+    *, token: str, enterprise: str, day: date, sync_licence_count: bool = False,
+) -> dict:
+    """Shared by the admin + cron endpoints: ingest a day of Copilot AI-credit usage
+    via the API, optionally refresh the seat count, then pricing + normalise.
+
+    The APP is the sole DuckDB writer: the store is on an SMB-mounted Azure File, so
+    a separate job process must NEVER open it for writing (advisory locks aren't
+    reliable over SMB). Both triggers therefore run this in-process."""
+    conn = _get_rw_conn()
+    try:
+        result = ingest_copilot_billing_day(conn, token, enterprise=enterprise, day=day)
+        ok = result.get("status") in ("success", "partial")
+        if sync_licence_count and ok:
+            result["licence_count"] = sync_copilot_licence_count(conn, token, enterprise=enterprise)
+        if ok and result.get("new_rows", 0) > 0:
+            try:
+                pricing_refresh(conn)
+                normalise(conn)
+            except Exception as e:  # noqa: BLE001 — rows already committed
+                result["normalise_warning"] = str(e)
+    finally:
+        conn.close()
+    return result
+
+
+@app.post("/api/admin/sync/copilot-billing", dependencies=[Depends(require_admin)])
+@limiter.limit("3/minute")
+def admin_sync_copilot_billing(request: Request, req: CopilotBillingSyncRequest) -> JSONResponse:
+    """On-demand (admin UI): pull a day of per-user Copilot AI-credit usage from the
+    GitHub enterprise billing API and upsert it. Token reads from
+    AEUF_GITHUB_ADMIN_TOKEN (Key-Vault-backed) unless supplied in the body."""
+    enterprise = req.enterprise or os.environ.get("AEUF_GITHUB_ENTERPRISE_SLUG")
+    token = req.token or os.environ.get("AEUF_GITHUB_ADMIN_TOKEN")
+    if not enterprise:
+        return JSONResponse({"error": "no enterprise: supply 'enterprise' or set AEUF_GITHUB_ENTERPRISE_SLUG"}, status_code=400)
+    if not token:
+        return JSONResponse({"error": "no token: supply 'token' or set AEUF_GITHUB_ADMIN_TOKEN"}, status_code=400)
+    try:
+        day = _resolve_sync_day(req.day)
+    except ValueError:
+        return JSONResponse({"error": f"bad day {req.day!r}; expected YYYY-MM-DD"}, status_code=400)
+    result = _run_copilot_billing_sync(
+        token=token, enterprise=enterprise, day=day, sync_licence_count=req.sync_licence_count,
+    )
+    return JSONResponse(result, status_code=200 if result.get("status") in ("success", "partial") else 500)
+
+
+@app.post("/internal/cron/copilot-billing")
+@limiter.limit("6/hour")
+def cron_sync_copilot_billing(request: Request, req: CopilotBillingSyncRequest) -> JSONResponse:
+    """Nightly cron entrypoint. Excluded from Easy Auth (infra `excludedPaths`) and
+    gated by a shared secret in the `X-Cron-Secret` header (must equal AEUF_CRON_SECRET;
+    fails closed if the secret is unset). Keeps the app as the sole DB writer — the
+    scheduler just triggers; the app does the fetch + write. Never accepts a body token."""
+    expected = os.environ.get("AEUF_CRON_SECRET")
+    provided = request.headers.get("X-Cron-Secret", "")
+    if not expected or not hmac.compare_digest(provided, expected):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    enterprise = req.enterprise or os.environ.get("AEUF_GITHUB_ENTERPRISE_SLUG")
+    token = os.environ.get("AEUF_GITHUB_ADMIN_TOKEN")
+    if not enterprise or not token:
+        return JSONResponse({"error": "server not configured (need AEUF_GITHUB_ENTERPRISE_SLUG + AEUF_GITHUB_ADMIN_TOKEN)"}, status_code=500)
+    try:
+        day = _resolve_sync_day(req.day)
+    except ValueError:
+        return JSONResponse({"error": f"bad day {req.day!r}"}, status_code=400)
+    result = _run_copilot_billing_sync(
+        token=token, enterprise=enterprise, day=day, sync_licence_count=req.sync_licence_count,
+    )
+    return JSONResponse(result, status_code=200 if result.get("status") in ("success", "partial") else 500)
 
 
 @app.get("/api/admin/sync/github-identities/log", dependencies=[Depends(require_admin)])

@@ -45,9 +45,19 @@ param forceAdminEmails string = 'ada.lovelace@example.com'
 @description('Use Managed Identity for ACR pull + storage blob writes. REQUIRES the deploying account to have Owner or User Access Administrator (so it can create role assignments). Default false uses ACR admin credentials + storage account key — works with plain Contributor.')
 param useManagedIdentity bool = false
 
-@description('GitHub PAT or App token for the SAML identity sync. Needs admin:org for org-scope sync OR read:enterprise for enterprise-scope sync. Leave empty to disable the sync — admin can paste a one-off token in the UI instead.')
+@description('GitHub PAT or App token for the SAML identity sync. Needs admin:org for org-scope sync OR read:enterprise for enterprise-scope sync. Leave empty to disable the sync — admin can paste a one-off token in the UI instead. Also used (as manage_billing:enterprise) by the Copilot billing-API ingestion.')
 @secure()
 param githubAdminToken string = ''
+
+@description('Store github-admin-token in Key Vault and read it via a live KV reference (system identity → Key Vault Secrets User). Default false keeps the token as an inline Container App secret. When true, the first deploy seeds the KV secret from githubAdminToken (if provided); rotate by updating the KV secret directly.')
+param useKeyVault bool = false
+
+@description('GitHub enterprise slug for the Copilot billing-API ingestion (e.g. acme-enterprise). Empty disables the API sync endpoints/cron (they return "not configured").')
+param githubEnterpriseSlug string = ''
+
+@description('Shared secret for the nightly /internal/cron/copilot-billing endpoint (the scheduler passes it as X-Cron-Secret). Empty disables the cron endpoint (it returns 403).')
+@secure()
+param cronSecret string = ''
 
 @description('Environment suffix baked into globally-unique ACR / storage resource names (e.g. aeuf<envName><hash>). Default keeps existing prod deploys stable; override to "dev" / "staging" for non-prod environments. Capped at 8 chars: storage account names cap at 24 (prefix=4 + uniqueString=13 leaves 7 effective; 8 here gives one byte of headroom for short prefixes only).')
 @allowed(['prod', 'dev', 'staging', 'test', 'sbx'])
@@ -55,6 +65,7 @@ param envName string = 'prod'
 
 var prefix = projectName
 var tags = { project: projectName, managedBy: 'bicep' }
+var kvName = 'aeuf-kv-${uniqueString(resourceGroup().id)}'
 
 // ────────────────────────────────────────────────────────────────────────────
 // Storage
@@ -131,6 +142,32 @@ resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
+// Key Vault for the github-admin-token (opt-in via useKeyVault). The Container
+// App reads it via a live KV reference using its system-assigned identity
+// (Key Vault Secrets User, granted below). Default off keeps the inline secret.
+// ────────────────────────────────────────────────────────────────────────────
+resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = if (useKeyVault) {
+  name: kvName
+  location: location
+  tags: tags
+  properties: {
+    sku: { family: 'A', name: 'standard' }
+    tenantId: subscription().tenantId
+    enableRbacAuthorization: true
+    enableSoftDelete: true
+    softDeleteRetentionInDays: 7
+  }
+}
+
+// Seed the secret from the param on first deploy (if provided). Rotate by updating
+// this secret directly in Key Vault — no redeploy needed (the app reads it live).
+resource kvGithubToken 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (useKeyVault && !empty(githubAdminToken)) {
+  parent: keyVault
+  name: 'github-admin-token'
+  properties: { value: githubAdminToken }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
 // Container Apps Environment + Files storage
 // ────────────────────────────────────────────────────────────────────────────
 resource caEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
@@ -183,10 +220,27 @@ var acrPwdSecret     = useManagedIdentity ? [] : [
 var storageKeySecret = useManagedIdentity ? [] : [
   { name: 'storage-account-key', value: listKeys(storage.id, '2023-05-01').keys[0].value }
 ]
-var githubTokenSecret = empty(githubAdminToken) ? [] : [
+var githubTokenSecret = useKeyVault ? [
+  { name: 'github-admin-token', keyVaultUrl: 'https://${kvName}${environment().suffixes.keyvaultDns}/secrets/github-admin-token', identity: 'system' }
+] : (empty(githubAdminToken) ? [] : [
   { name: 'github-admin-token', value: githubAdminToken }
+])
+var cronSecretEntry = empty(cronSecret) ? [] : [
+  { name: 'aeuf-cron-secret', value: cronSecret }
 ]
-var allSecrets = concat(entraSecret, acrPwdSecret, storageKeySecret, githubTokenSecret)
+var allSecrets = concat(entraSecret, acrPwdSecret, storageKeySecret, githubTokenSecret, cronSecretEntry)
+
+// Copilot billing-API ingestion env (all inert when their inputs are empty).
+var ghTokenEnv = (useKeyVault || !empty(githubAdminToken)) ? [
+  { name: 'AEUF_GITHUB_ADMIN_TOKEN', secretRef: 'github-admin-token' }
+] : []
+var entSlugEnv = empty(githubEnterpriseSlug) ? [] : [
+  { name: 'AEUF_GITHUB_ENTERPRISE_SLUG', value: githubEnterpriseSlug }
+]
+var cronSecretEnv = empty(cronSecret) ? [] : [
+  { name: 'AEUF_CRON_SECRET', secretRef: 'aeuf-cron-secret' }
+]
+var billingExtraEnv = concat(ghTokenEnv, entSlugEnv, cronSecretEnv)
 
 var registryConfig = useManagedIdentity ? [
   { server: acr.properties.loginServer, identity: 'system' }
@@ -270,9 +324,7 @@ resource caApp 'Microsoft.App/containerApps@2024-03-01' = {
             // CSV at the named path (the migration only seeds when the
             // corresponding table is empty, so it's a no-op on re-deploy).
             { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING',  value: appInsights.properties.ConnectionString }
-          ], empty(githubAdminToken) ? [] : [
-            { name: 'AEUF_GITHUB_ADMIN_TOKEN', secretRef: 'github-admin-token' }
-          ])
+          ], billingExtraEnv)
           probes: enableAuth ? probesPhase2 : probesPhase1
           volumeMounts: [ { volumeName: 'data', mountPath: '/data' } ]
         }
@@ -308,6 +360,22 @@ resource acrPullForApp 'Microsoft.Authorization/roleAssignments@2022-04-01' = if
   }
 }
 
+// Key Vault Secrets User for the Container App identity (opt-in via useKeyVault).
+// No ARM circular dependency: the app's secret block only embeds the KV URL string;
+// the role (which references the app principal) is applied after the app is created,
+// and the revision reads the secret at container start. If the first revision starts
+// before the role propagates, restart it.
+var kvSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
+resource caKvAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (useKeyVault) {
+  scope: keyVault
+  name: guid(keyVault.id, caApp.id, kvSecretsUserRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', kvSecretsUserRoleId)
+    principalId: caApp.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Easy Auth (only when enableAuth=true)
 // ────────────────────────────────────────────────────────────────────────────
@@ -323,7 +391,7 @@ resource caAppAuth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = if (en
       // an Entra cookie. Without this, the probe gets a 302 to the login page
       // and the revision never goes Ready. Restrict to the exact path so we
       // don't accidentally surface any unauthenticated subpath.
-      excludedPaths: [ '/health' ]
+      excludedPaths: [ '/health', '/internal/cron/copilot-billing' ]
     }
     identityProviders: {
       azureActiveDirectory: {

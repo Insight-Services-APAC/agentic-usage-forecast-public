@@ -1164,3 +1164,49 @@ def test_bootstrap_emits_severities_matches_python_literal(app_with_isolated_db)
         "boot.severities must mirror the Severity Literal exactly; "
         f"got {boot.get('severities')!r}, expected {list(get_args(Severity))!r}"
     )
+
+
+# ── Copilot billing-API sync endpoints ──────────────────────────────────────
+def test_cron_copilot_billing_403_without_secret(app_with_isolated_db, monkeypatch):
+    """Fail closed: no AEUF_CRON_SECRET configured → 403, never runs."""
+    monkeypatch.delenv("AEUF_CRON_SECRET", raising=False)
+    client = TestClient(app_with_isolated_db)
+    resp = client.post("/internal/cron/copilot-billing", json={})
+    assert resp.status_code == 403
+
+
+def test_cron_copilot_billing_403_wrong_secret(app_with_isolated_db, monkeypatch):
+    monkeypatch.setenv("AEUF_CRON_SECRET", "right-secret")
+    client = TestClient(app_with_isolated_db)
+    resp = client.post("/internal/cron/copilot-billing", json={},
+                       headers={"X-Cron-Secret": "wrong-secret"})
+    assert resp.status_code == 403
+
+
+def test_cron_copilot_billing_secret_ok_but_unconfigured(app_with_isolated_db, monkeypatch):
+    """Correct secret but no enterprise/token → 500 'not configured' (never a real fetch)."""
+    monkeypatch.setenv("AEUF_CRON_SECRET", "s3cret")
+    monkeypatch.delenv("AEUF_GITHUB_ENTERPRISE_SLUG", raising=False)
+    monkeypatch.delenv("AEUF_GITHUB_ADMIN_TOKEN", raising=False)
+    client = TestClient(app_with_isolated_db, raise_server_exceptions=False)
+    resp = client.post("/internal/cron/copilot-billing", json={},
+                       headers={"X-Cron-Secret": "s3cret"})
+    assert resp.status_code == 500
+    assert "not configured" in resp.json().get("error", "")
+
+
+def test_admin_copilot_billing_requires_admin(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    resp = client.post("/api/admin/sync/copilot-billing", json={},
+                       headers=_principal_header("viewer@example.com", [ROLE_VIEWER]))
+    assert resp.status_code == 403
+
+
+def test_admin_copilot_billing_400_without_enterprise(app_with_isolated_db, monkeypatch):
+    monkeypatch.delenv("AEUF_GITHUB_ENTERPRISE_SLUG", raising=False)
+    monkeypatch.setenv("AEUF_GITHUB_ADMIN_TOKEN", "tok")
+    client = TestClient(app_with_isolated_db)
+    resp = client.post("/api/admin/sync/copilot-billing", json={},
+                       headers=_principal_header("admin@example.com", [ROLE_ADMIN]))
+    assert resp.status_code == 400
+    assert "enterprise" in resp.json().get("error", "")

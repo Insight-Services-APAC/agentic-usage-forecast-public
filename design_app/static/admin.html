@@ -312,6 +312,31 @@
       <div class="card mb-4">
         <div class="card-head">
           <div>
+            <h2>Copilot billing API sync</h2>
+            <div class="text-xs text-muted mt-2">
+              Pull per-user Copilot AI-credit usage straight from the GitHub
+              <strong>enterprise</strong> billing API and upsert it — the same
+              path the nightly job runs, replacing the manual CSV upload.
+              Requires a classic <code>manage_billing:enterprise</code> PAT
+              (set as the <code>AEUF_GITHUB_ADMIN_TOKEN</code> secret, or paste
+              below). Defaults to yesterday.
+            </div>
+          </div>
+        </div>
+        <div class="admin-toolbar" style="margin-top: 12px;">
+          <input class="input" id="cb-ent" placeholder="enterprise slug (else env)" value="acme-enterprise" style="min-width: 280px;">
+          <input class="input" id="cb-day" type="date" style="max-width: 180px;" title="Day to fetch (default: yesterday)">
+          <input class="input" id="cb-token" type="password" placeholder="optional: paste PAT (else uses env var)" style="min-width: 300px;">
+          <div class="right">
+            <button class="btn btn-primary" id="cb-sync-btn">Run billing sync</button>
+          </div>
+        </div>
+        <div id="cb-sync-result" class="text-xs text-muted" style="margin-top: 10px;"></div>
+      </div>
+
+      <div class="card mb-4">
+        <div class="card-head">
+          <div>
             <h2>Member-CSV identity import (no PAT)</h2>
             <div class="text-xs text-muted mt-2">
               Upload the CSV exported from GitHub
@@ -1081,6 +1106,38 @@
           <td class="text-xs text-muted">${r.error_msg ? esc(r.error_msg.slice(0, 80)) : ''}</td>
         </tr>`).join('') || `<tr><td colspan="9" class="text-muted text-sm" style="padding:18px; text-align:center;">No syncs run yet.</td></tr>`;
     }
+
+    document.getElementById('cb-sync-btn').addEventListener('click', async () => {
+      const btn = document.getElementById('cb-sync-btn');
+      const out = document.getElementById('cb-sync-result');
+      const body = {};
+      const ent = document.getElementById('cb-ent').value.trim();
+      const day = document.getElementById('cb-day').value.trim();
+      const tok = document.getElementById('cb-token').value.trim();
+      if (ent) body.enterprise = ent;
+      if (day) body.day = day;
+      if (tok) body.token = tok;
+      btn.disabled = true;
+      out.innerHTML = '<span style="color:var(--t-muted);">Fetching from the GitHub billing API…</span>';
+      try {
+        const r = await fetch('/api/admin/sync/copilot-billing', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const j = await r.json();
+        if (r.ok && j.status === 'success') {
+          out.innerHTML = `<span style="color:var(--success);">✓ ${esc(j.day)} · ${j.users} users · +${j.new_rows} new rows (${j.rows} fetched)</span>`;
+          toast('Copilot billing sync complete');
+        } else {
+          out.innerHTML = `<span style="color:var(--error);">✗ ${esc(j.error || 'sync failed')}</span>`;
+          toast('Billing sync failed', 'error');
+        }
+      } catch (e) {
+        out.innerHTML = `<span style="color:var(--error);">✗ ${esc(String(e))}</span>`;
+      } finally {
+        btn.disabled = false;
+      }
+    });
 
     document.getElementById('gh-sync-btn').addEventListener('click', async () => {
       const btn = document.getElementById('gh-sync-btn');
