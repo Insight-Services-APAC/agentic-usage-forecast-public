@@ -107,7 +107,7 @@
   <script src="assets/charts.js"></script>
   <script src="assets/shell.js"></script>
   <script>
-    AEUFShell.mount({ page: "enterprise" });
+    AEUFShell.mount({ page: "enterprise", periodPicker: false });
 
     const A = window.AEUF;
 
@@ -121,7 +121,7 @@
       const meta = (window.AEUF_BOOT && window.AEUF_BOOT.period) || { options: [], current: "all" };
       const current = AEUFShell.getPeriodFromUrl();
       const monthFmt = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" });
-      const opts = [`<option value="all">All periods</option>`].concat(
+      const opts = [`<option value="last30">Last 30 days</option>`].concat(
         (meta.options || []).map(p => {
           const [y, m] = (p.period || "").split("-");
           const label = y && m
@@ -129,7 +129,7 @@
             : p.period;
           return `<option value="${p.period}">${label}</option>`;
         })
-      );
+      ).concat([`<option value="all">All periods</option>`]);
       sel.innerHTML = opts.join("");
       sel.value = current;
       sel.addEventListener("change", () => AEUFShell.setPeriod(sel.value));
@@ -304,9 +304,12 @@
       const wkSub = document.getElementById("weekly-trend-sub");
       if (wkSub) {
         const periodCur = (A.BOOT && A.BOOT.period && A.BOOT.period.current) || "all";
-        // AU-format the period when scoped to a month (e.g. "April 2026").
+        // AU-format the period when scoped to a month (e.g. "April 2026"); friendly text for
+        // the rolling default.
         let label = periodCur;
-        if (periodCur && periodCur !== "all") {
+        if (periodCur === "last30") {
+          label = "last 30 days";
+        } else if (periodCur && periodCur !== "all") {
           const [y, m] = periodCur.split("-");
           if (y && m) {
             label = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" })

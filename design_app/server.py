@@ -254,7 +254,22 @@ def build_bootstrap_data(
     try:
         # Resolve the period filter once; every query then reuses it. Empty
         # bounds (full window) → SQL predicates fall back to no-op.
-        p_start, p_end = period_bounds(period) if period and period != "all" else (None, None)
+        #
+        # Default (no param) and explicit "last30" = a ROLLING 30-day window anchored on the
+        # latest day WITH data (not calendar today — the nightly sync lags, so "today" is all
+        # zeros). "all" → full window. "YYYY-MM" → that calendar month.
+        if period in (None, "", "last30"):
+            period = "last30"
+            _maxd = conn.execute("SELECT MAX(event_date) FROM events").fetchone()[0]
+            if _maxd is not None:
+                _anchor = _maxd if isinstance(_maxd, date) else date.fromisoformat(str(_maxd)[:10])
+                p_start, p_end = _anchor - timedelta(days=29), _anchor
+            else:
+                p_start, p_end = None, None
+        elif period == "all":
+            p_start, p_end = None, None
+        else:
+            p_start, p_end = period_bounds(period)
         period_clause   = "(? IS NULL OR event_date >= ?) AND (? IS NULL OR event_date <= ?)"
         period_params   = [p_start, p_start, p_end, p_end]
         # Resolve practice once. None / "all" / "" all mean org-wide.
@@ -585,7 +600,15 @@ def build_bootstrap_data(
         # cost numbers. native/normalised stay available as diagnostics. The
         # bill is computed for the selected period so per-period overrides
         # (e.g. consumed_aics_override) apply.
-        billing = billing_to_dict(compute_bill(conn, period_start=p_start, period_end=p_end))
+        # The bill tracks the MONTHLY pool, not the rolling usage window. A specific month uses
+        # that month; last30/all use the current (in-flight) month anchored on the latest data —
+        # so pool/overage stay monthly even when the usage charts show a 30-day window.
+        if period not in ("last30", "all"):
+            bill_start, bill_end = p_start, p_end
+        else:
+            _ba = p_end or (today or date.today())
+            bill_start, bill_end = period_bounds(_ba.strftime("%Y-%m"))
+        billing = billing_to_dict(compute_bill(conn, period_start=bill_start, period_end=bill_end))
 
         # Overage forecast — run-rate projection of billable ai-credit
         # consumption vs the pooled allowance. Always the LATEST (in-progress)
@@ -907,6 +930,7 @@ def build_bootstrap_data(
             "uploads":          uploads,
             "period":           {
                 "current":         period or "all",
+                "default":         "last30",
                 "options":         all_periods,
                 "last_complete":   last_complete_period,
             },

@@ -219,7 +219,7 @@
   <script src="assets/charts.js"></script>
   <script src="assets/shell.js"></script>
   <script>
-    AEUFShell.mount({ page: "users" });
+    AEUFShell.mount({ page: "users", periodPicker: false });
     const A = window.AEUF, C = window.AEUFCharts;
 
     // ─── User picker (autocomplete) ───
@@ -498,13 +498,13 @@
       const pSel = document.getElementById("hero-period-scope");
       const meta = (window.AEUF_BOOT && window.AEUF_BOOT.period) || { options: [], current: "all" };
       const monthFmt = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" });
-      pSel.innerHTML = [`<option value="all">All periods</option>`].concat(
-        (meta.options || []).map(p => {
-          const [y, m] = (p.period || "").split("-");
-          const label = y && m ? monthFmt.format(new Date(Number(y), Number(m) - 1, 1)) : p.period;
-          return `<option value="${p.period}">${label}</option>`;
-        })
-      ).join("");
+      pSel.innerHTML = `<option value="last30">Last 30 days</option>`
+        + (meta.options || []).map(p => {
+            const [y, m] = (p.period || "").split("-");
+            const label = y && m ? monthFmt.format(new Date(Number(y), Number(m) - 1, 1)) : p.period;
+            return `<option value="${p.period}">${label}</option>`;
+          }).join("")
+        + `<option value="all">All periods</option>`;
       pSel.value = AEUFShell.getPeriodFromUrl();
       pSel.addEventListener("change", () => AEUFShell.setPeriod(pSel.value));
     }

@@ -25,7 +25,9 @@
   }
 
   function getPeriodFromUrl() {
-    return new URLSearchParams(location.search).get("period") || "all";
+    // No param → the server default, "last 30 days" (kept in sync with build_bootstrap_data).
+    // The server renders that window on first paint, so there's no client redirect.
+    return new URLSearchParams(location.search).get("period") || "last30";
   }
   function setPeriod(v) {
     const url = new URL(location.href);
@@ -40,27 +42,22 @@
     location.href = url.toString();
   }
 
-  // First-load anchor: when the URL has NO period param and the bootstrap
-  // exposes a `last_complete` period (most recent month for which the Copilot
-  // CSV is complete — Copilot exports exclude the current calendar month),
-  // redirect to that month so the default view always lands on a closed
-  // billing window instead of mid-month flux.
-  //
-  // Why the anchor fires every visit when the URL is param-less, not just
-  // once-per-session: the user wants the dashboard to default to the last
-  // completed month, period. If they want "all periods" they can pick it
-  // explicitly — that becomes `?period=all` in the URL and stays sticky.
-  // The bare `/` URL means "show me the sensible default", every time.
-  function anchorPeriodIfDefault() {
-    try {
-      const hasParam = new URLSearchParams(location.search).has("period");
-      if (hasParam) return;
-      const last = window.AEUF_BOOT && window.AEUF_BOOT.period && window.AEUF_BOOT.period.last_complete;
-      if (!last) return;
-      const url = new URL(location.href);
-      url.searchParams.set("period", last);
-      location.replace(url.toString());
-    } catch (_) { /* URL/sessionStorage can throw in private mode — fail open */ }
+  // Shared period picker options. "Last 30 days" (the rolling default the server renders on
+  // first paint — no client redirect) + each month with data + "All periods". The old
+  // first-load `location.replace()` anchor to last_complete is gone: it caused a flash-reload
+  // and forced "previous full month" (an April/UBB-era remediation that no longer applies).
+  function periodOptionsHtml() {
+    const meta = (window.AEUF_BOOT && window.AEUF_BOOT.period) || { options: [] };
+    const cur = getPeriodFromUrl();
+    const monthFmt = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" });
+    const sel = v => (v === cur ? " selected" : "");
+    const months = (meta.options || []).map(p => {
+      const [y, m] = (p.period || "").split("-");
+      const label = (y && m) ? monthFmt.format(new Date(Number(y), Number(m) - 1, 1)) : p.period;
+      return `<option value="${p.period}"${sel(p.period)}>${label}</option>`;
+    }).join("");
+    return `<option value="last30"${sel("last30")}>Last 30 days</option>${months}`
+         + `<option value="all"${sel("all")}>All periods</option>`;
   }
 
   const LS_PRACTICE = "aeuf.practice";
@@ -111,7 +108,7 @@
       : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>`;
   }
 
-  function renderNav(activePage) {
+  function renderNav(activePage, showPeriod) {
     // Practice scope is no longer a global nav widget — each page that cares
     // owns its own scope UI (Cost Analysis hero dropdown, Business Units +
     // Forecaster chip rows, Users page filter). The localStorage state still
@@ -131,6 +128,7 @@
       </div>
       <nav class="nav-links">${links}</nav>
       <div class="nav-right">
+        ${showPeriod ? `<select class="input nav-period" id="nav-period" aria-label="Period scope" title="Period scope" style="font-size:0.82rem; padding:5px 8px; max-width:160px;">${periodOptionsHtml()}</select>` : ""}
         <button class="theme-toggle" aria-label="Toggle theme">${themeIcon(getTheme())}</button>
         <button class="theme-toggle" id="tweaks-btn" aria-label="Tweaks" title="Tweaks">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1A2 2 0 1 1 4.3 17l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1A2 2 0 1 1 7 4.3l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1A2 2 0 1 1 19.7 7l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
@@ -297,9 +295,9 @@
 
   function mount(opts) {
     const { page } = opts;
-    // Period anchor must run before nav-paint — it can `location.replace()`,
-    // and there's no point rendering nav state we're about to discard.
-    anchorPeriodIfDefault();
+    // Pages opt out of the period picker when their content is month-fixed (e.g. Overage is
+    // always the latest pool month) or period-comparison (Comparison owns its own UI).
+    const showPeriod = opts.periodPicker !== false;
     // Set theme on root before paint
     document.documentElement.setAttribute("data-theme", getTheme());
     injectDensityCSS();
@@ -308,7 +306,9 @@
     const nav = document.getElementById("app-nav");
     if (nav) {
       nav.className = "app-nav";
-      nav.innerHTML = renderNav(page);
+      nav.innerHTML = renderNav(page, showPeriod);
+      const periodSel = nav.querySelector("#nav-period");
+      if (periodSel) periodSel.addEventListener("change", () => setPeriod(periodSel.value));
       // Practice scope is page-owned now (chip rows on Forecaster + Business
       // Units, dropdown on Cost Analysis, built-in filter on Users).
       nav.querySelector(".theme-toggle").addEventListener("click", () => {

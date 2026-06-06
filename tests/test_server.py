@@ -1432,3 +1432,36 @@ def test_consolidated_inherits_bu_from_sso_email(app_with_isolated_db):
     ).fetchone()
     conn.close()
     assert row[0] == "cto"  # BU inherited from the Copilot key via SSO email — not left NULL
+
+
+def test_default_period_is_last30_window(app_with_isolated_db):
+    """No period param → the boot defaults to a rolling 30-day window anchored on the latest
+    day WITH data (not 'previous full month'), and exposes default=last30 so the client never
+    redirects. Data outside the window (older months) is excluded."""
+    from aeuf.adapters import claude_code
+    from aeuf.core.identity import ensure_identity_schema, upsert_user
+    from aeuf.core.store import connect, ensure_events_schema, insert_events
+    from design_app import server as server_mod
+    conn = connect(server_mod.DB_PATH)
+    ensure_events_schema(conn)
+    ensure_identity_schema(conn)
+    for d, c in [("2026-04-10", 50.0), ("2026-05-10", 70.0), ("2026-06-06", 40.0)]:
+        pl = {"daily": [{"date": d, "modelBreakdowns": [
+            {"modelName": "m", "inputTokens": 1, "outputTokens": 1,
+             "cacheCreationTokens": 1, "cacheReadTokens": 1, "cost": c}]}]}
+        insert_events(conn, claude_code.transform(pl, actor="vv", source="s"))
+    upsert_user(conn, user_key="claude-code:_:vv", display_name="VV", vendor="claude-code",
+                actor_id="claude-code:_:vv", plan_type="max", practice=None, email="vv@x.com")
+    conn.close()
+
+    boot = server_mod.build_bootstrap_data(period=None)
+    assert boot["period"]["current"] == "last30"   # default is the rolling window, not a month
+    assert boot["period"]["default"] == "last30"
+    # The window actually filters: last30 (anchored Jun 6 → May 8..Jun 6) excludes the Apr 10
+    # event, so its cost total is less than the all-time total.
+    last30_cost = float(boot["totals"]["native_usd"])
+    all_cost = float(server_mod.build_bootstrap_data(period="all")["totals"]["native_usd"])
+    assert round(all_cost, 2) == 160.0      # 50 + 70 + 40, full window
+    assert round(last30_cost, 2) == 110.0   # 70 + 40 — April 10 dropped out of the rolling window
+    # explicit month + all are preserved end-to-end (plumbing intact)
+    assert server_mod.build_bootstrap_data(period="2026-05")["period"]["current"] == "2026-05"
