@@ -44,6 +44,22 @@ def test_consolidate_sums_across_files_same_day_model():
     assert round(float(row["native_cost_usd"]), 4) == 1.25
 
 
+def test_consolidate_dedupes_identical_overlap_same_machine():
+    """Same machine, two overlapping exports (identical daily rows) → counted ONCE, not doubled.
+    The real failure: a Feb-May export + a May-June export both carry byte-identical May days."""
+    a = _payload([
+        ("2026-04-30", [("sonnet", 100, 50, 10, 5, 2.0)]),
+        ("2026-05-01", [("sonnet", 200, 80, 20, 8, 6.0)]),   # overlap day
+    ])
+    b = _payload([
+        ("2026-05-01", [("sonnet", 200, 80, 20, 8, 6.0)]),   # identical overlap → dedupe
+        ("2026-06-01", [("sonnet", 300, 90, 30, 9, 3.0)]),
+    ])
+    df = consolidate_ccusage([a, b], email="x@y.com", source="t")
+    assert len(df) == 3                                        # Apr, May, Jun — May not duplicated
+    assert round(float(df["native_cost_usd"].sum()), 4) == 11.0  # 2 + 6 + 3, NOT 17 (2 + 12 + 3)
+
+
 def test_consolidate_distinct_days_kept_separate():
     a = _payload([("2026-05-01", [("m", 1, 1, 1, 1, 0.1)])])
     b = _payload([("2026-05-02", [("m", 2, 2, 2, 2, 0.2)])])

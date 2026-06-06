@@ -121,8 +121,9 @@
 npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">my</span>-claude-usage-<span style="color: var(--harmony);">laptop</span>.json</pre>
       <p class="text-xs text-muted mt-2">
         The <code>claude daily --json</code> part matters — other variants make a different shape
-        we can't read (we'll tell you if so, and you just re-run it). One file per computer; they
-        add together.
+        we can't read (we'll tell you if so, and you just re-run it). Drop as many files as you
+        like: different computers add together, and overlapping exports of the <em>same</em>
+        computer are de-duplicated — so you can't double-count.
       </p>
       <p class="text-xs text-muted mt-2">
         <strong>Safe to re-upload:</strong> uploading again just refreshes your usage for those

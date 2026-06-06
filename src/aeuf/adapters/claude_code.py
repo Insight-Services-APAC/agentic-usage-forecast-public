@@ -171,20 +171,31 @@ def transform(
 
 def consolidate_ccusage(payloads: list[dict], *, email: str, source: str) -> pd.DataFrame:
     """Merge one-or-more plain ``ccusage daily --json`` payloads into ONE canonical frame
-    attributed to ``email`` (actor ``claude-code:_:<email>``), summing across files by
-    (date, model). Designed for multi-machine consolidation: drop in **one export per
-    machine** and they sum. Do NOT include two snapshots of the SAME machine in one upload —
-    they would sum and double-count (the daily aggregate has no session IDs to dedupe on).
-    That mistake is recoverable: the endpoint replaces the identity's range, so re-uploading
-    the correct one-per-machine set overwrites it.
+    attributed to ``email`` (actor ``claude-code:_:<email>``).
 
-    Rejects ``--group-by-project`` exports (a non-empty ``project`` field) — mixing a
-    combined export with per-project exports double-counts the same usage, which is exactly
-    the failure this consolidation prevents. Re-uses ``transform`` for the canonical mapping
-    + hashing, so a consolidated row is byte-identical to a single-file ``transform`` of the
-    same summed data (idempotent across re-uploads).
+    Merge rule, per (date, model): an **identical** daily row appearing in more than one file
+    is counted ONCE; genuinely different rows for the same (date, model) are SUMMED. This makes
+    the upload safe for the two realistic patterns at the same time:
+
+    - **Same machine, overlapping exports** (e.g. a Feb-May export plus a May-June export, both
+      covering May): the overlapping days are byte-identical daily aggregates, so they dedupe to
+      one — no double-count.
+    - **Different machines** (laptop + desktop) used on the same day: their daily rows differ
+      (different token counts), so they sum — correct, additive across machines.
+
+    (The only blind spot is two *different* machines that produced an exactly-identical daily
+    aggregate for a (date, model) — astronomically unlikely with real token counts; that one
+    pair would dedupe to one. Recoverable: the endpoint range-replaces the identity, so a
+    corrected re-upload overwrites it.)
+
+    Rejects ``--group-by-project`` exports (a non-empty ``project`` field) — mixing a combined
+    export with per-project exports double-counts the same usage. Re-uses ``transform`` for the
+    canonical mapping + hashing.
     """
     agg: dict[tuple[str, str], dict[str, float]] = {}
+    # Full-row identity per (date, model, tokens, cost). A row already seen (the same machine's
+    # day re-exported in another file) is skipped so overlapping exports don't double-count.
+    seen_rows: set[tuple[str, str, int, int, int, int, str]] = set()
     for pi, payload in enumerate(payloads):
         if not isinstance(payload, dict):
             raise CcusageSchemaError(f"file {pi}: expected a JSON object at top level")
@@ -212,12 +223,21 @@ def consolidate_ccusage(payloads: list[dict], *, email: str, source: str) -> pd.
                 if not isinstance(model, str) or not model:
                     raise CcusageSchemaError(f"file {pi}.daily[{i}].modelBreakdowns[{j}] missing 'modelName'")
                 where = f"file{pi}.daily[{i}].mb[{j}]"
+                v_i = _coerce_int(mb.get("inputTokens"), where=f"{where}.inputTokens")
+                v_o = _coerce_int(mb.get("outputTokens"), where=f"{where}.outputTokens")
+                v_cc = _coerce_int(mb.get("cacheCreationTokens"), where=f"{where}.cacheCreationTokens")
+                v_cr = _coerce_int(mb.get("cacheReadTokens"), where=f"{where}.cacheReadTokens")
+                v_cost = _coerce_float(mb.get("cost"), where=f"{where}.cost")
+                row_id = (date_str, model, v_i, v_o, v_cc, v_cr, f"{v_cost:.10f}")
+                if row_id in seen_rows:
+                    continue  # identical daily row already counted (same machine re-exported)
+                seen_rows.add(row_id)
                 a = agg.setdefault((date_str, model), {"i": 0, "o": 0, "cc": 0, "cr": 0, "cost": 0.0})
-                a["i"] += _coerce_int(mb.get("inputTokens"), where=f"{where}.inputTokens")
-                a["o"] += _coerce_int(mb.get("outputTokens"), where=f"{where}.outputTokens")
-                a["cc"] += _coerce_int(mb.get("cacheCreationTokens"), where=f"{where}.cacheCreationTokens")
-                a["cr"] += _coerce_int(mb.get("cacheReadTokens"), where=f"{where}.cacheReadTokens")
-                a["cost"] += _coerce_float(mb.get("cost"), where=f"{where}.cost")
+                a["i"] += v_i
+                a["o"] += v_o
+                a["cc"] += v_cc
+                a["cr"] += v_cr
+                a["cost"] += v_cost
 
     by_date: dict[str, list[dict]] = {}
     for (date_str, model), a in agg.items():
