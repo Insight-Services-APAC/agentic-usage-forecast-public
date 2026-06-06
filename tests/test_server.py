@@ -1224,25 +1224,49 @@ def test_rehash_claude_empty_ok(app_with_isolated_db):
     assert r.status_code == 200 and r.json()["rehashed"] == 0
 
 
-# ── Consolidated ccusage upload ──────────────────────────────────────────────
-def test_consolidated_ccusage_requires_admin(app_with_isolated_db):
-    client = TestClient(app_with_isolated_db)
-    r = client.post(
-        "/api/admin/ingest/ccusage-consolidated",
-        headers=_principal_header("viewer@example.com", [ROLE_VIEWER]),
-        data={"email": "x@y.com"},
-        files=[("files", ("a.json", b'{"daily":[]}', "application/json"))],
-    )
-    assert r.status_code == 403
+_CC_ONE = (b'{"daily":[{"date":"2026-05-01","modelBreakdowns":[{"modelName":"m",'
+           b'"inputTokens":10,"outputTokens":10,"cacheCreationTokens":10,'
+           b'"cacheReadTokens":10,"cost":5.0}]}]}')
 
 
-def test_consolidated_ccusage_absorbs_and_replaces(app_with_isolated_db):
-    """Absorbs an old mislabelled actor, attributes to email, and REPLACES stale data in
-    range (so cost is the new value, not doubled)."""
+# ── Consolidated ccusage upload (role-aware: self-service + admin) ───────────
+def test_consolidated_self_service_forces_own_email_ignores_absorb(app_with_isolated_db):
+    """A non-admin's upload is attributed to THEIR own email; the body email + absorb are
+    ignored (a user cannot attribute to, or delete, anyone else)."""
     from aeuf.adapters import claude_code
     from aeuf.core.store import connect, ensure_events_schema, insert_events
     from design_app import server as server_mod
+    conn = connect(server_mod.DB_PATH)
+    ensure_events_schema(conn)
+    insert_events(conn, claude_code.transform(
+        {"daily": [{"date": "2026-05-01", "modelBreakdowns": [
+            {"modelName": "m", "inputTokens": 1, "outputTokens": 1,
+             "cacheCreationTokens": 1, "cacheReadTokens": 1, "cost": 1.0}]}]},
+        actor="victim", source="seed"))
+    conn.close()
 
+    client = TestClient(app_with_isolated_db)
+    r = client.post(
+        "/api/ingest/ccusage-consolidated",
+        headers=_principal_header("viewer@example.com", [ROLE_VIEWER]),
+        data={"email": "someone@else.com", "absorb": "claude-code:_:victim"},
+        files=[("files", ("v.json", _CC_ONE, "application/json"))],
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["attributed_to"] == "viewer@example.com"  # NOT someone@else.com
+    conn = connect(server_mod.DB_PATH)
+    actors = {a for (a,) in conn.execute(
+        "SELECT DISTINCT actor_id FROM events WHERE vendor='claude-code'").fetchall()}
+    conn.close()
+    assert "claude-code:_:victim" in actors          # absorb ignored for non-admin
+    assert "claude-code:_:viewer@example.com" in actors
+
+
+def test_consolidated_admin_absorbs_and_replaces(app_with_isolated_db):
+    """Admin: absorbs an old mislabelled actor, attributes to email, REPLACES stale in range."""
+    from aeuf.adapters import claude_code
+    from aeuf.core.store import connect, ensure_events_schema, insert_events
+    from design_app import server as server_mod
     p_old = {"daily": [{"date": "2026-05-01", "modelBreakdowns": [
         {"modelName": "m", "inputTokens": 1, "outputTokens": 1,
          "cacheCreationTokens": 1, "cacheReadTokens": 1, "cost": 99.0}]}]}
@@ -1252,36 +1276,32 @@ def test_consolidated_ccusage_absorbs_and_replaces(app_with_isolated_db):
     insert_events(conn, claude_code.transform(p_old, actor="x@y.com", source="stale"))
     conn.close()
 
-    new = (b'{"daily":[{"date":"2026-05-01","modelBreakdowns":[{"modelName":"m",'
-           b'"inputTokens":10,"outputTokens":10,"cacheCreationTokens":10,'
-           b'"cacheReadTokens":10,"cost":5.0}]}]}')
     client = TestClient(app_with_isolated_db)
     r = client.post(
-        "/api/admin/ingest/ccusage-consolidated",
+        "/api/ingest/ccusage-consolidated",
         headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
         data={"email": "x@y.com", "absorb": "claude-code:_:alovelace"},
-        files=[("files", ("ada.json", new, "application/json"))],
+        files=[("files", ("ada.json", _CC_ONE, "application/json"))],
     )
     assert r.status_code == 200, r.text
     assert r.json()["attributed_to"] == "x@y.com"
-
     conn = connect(server_mod.DB_PATH)
     actors = {a for (a,) in conn.execute(
         "SELECT DISTINCT actor_id FROM events WHERE vendor='claude-code'").fetchall()}
     cost = conn.execute(
         "SELECT ROUND(SUM(native_cost_usd),2) FROM events WHERE vendor='claude-code'").fetchone()[0]
     conn.close()
-    assert actors == {"claude-code:_:x@y.com"}        # alovelace absorbed, one identity
-    assert cost == 5.0                                 # stale $99 replaced (not 99, not 104)
+    assert actors == {"claude-code:_:x@y.com"}        # alovelace absorbed
+    assert cost == 5.0                                 # stale $99 replaced (not 104)
 
 
-def test_consolidated_ccusage_rejects_group_by_project(app_with_isolated_db):
+def test_consolidated_rejects_group_by_project(app_with_isolated_db):
     grouped = (b'{"daily":[{"date":"2026-05-01","project":"proj-a","modelBreakdowns":'
                b'[{"modelName":"m","inputTokens":1,"outputTokens":1,'
                b'"cacheCreationTokens":1,"cacheReadTokens":1,"cost":1.0}]}]}')
     client = TestClient(app_with_isolated_db, raise_server_exceptions=False)
     r = client.post(
-        "/api/admin/ingest/ccusage-consolidated",
+        "/api/ingest/ccusage-consolidated",
         headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
         data={"email": "x@y.com"},
         files=[("files", ("g.json", grouped, "application/json"))],
@@ -1290,9 +1310,8 @@ def test_consolidated_ccusage_rejects_group_by_project(app_with_isolated_db):
     assert "group-by-project" in r.json().get("detail", "")
 
 
-def test_consolidated_ccusage_reupload_corrects_not_accumulates(app_with_isolated_db):
-    """The 'once-off' safety net: a bad upload is recoverable — re-uploading the correct
-    file REPLACES the range (cost = latest), never accumulates."""
+def test_consolidated_reupload_corrects_not_accumulates(app_with_isolated_db):
+    """Re-uploading replaces the range (cost = latest), never accumulates."""
     client = TestClient(app_with_isolated_db)
     hdr = _principal_header("admin@example.com", [ROLE_ADMIN])
 
@@ -1301,13 +1320,13 @@ def test_consolidated_ccusage_reupload_corrects_not_accumulates(app_with_isolate
                 '"inputTokens":1,"outputTokens":1,"cacheCreationTokens":1,'
                 f'"cacheReadTokens":1,"cost":{cost}}}]}}]}}').encode()
         return client.post(
-            "/api/admin/ingest/ccusage-consolidated", headers=hdr,
+            "/api/ingest/ccusage-consolidated", headers=hdr,
             data={"email": "z@y.com"},
             files=[("files", ("z.json", body, "application/json"))],
         )
 
     assert upload(10.0).status_code == 200
-    assert upload(3.0).status_code == 200  # re-upload with corrected value
+    assert upload(3.0).status_code == 200
     from aeuf.core.store import connect
     from design_app import server as server_mod
     conn = connect(server_mod.DB_PATH)
@@ -1316,3 +1335,70 @@ def test_consolidated_ccusage_reupload_corrects_not_accumulates(app_with_isolate
     ).fetchone()[0]
     conn.close()
     assert cost == 3.0  # replaced, not 13.0
+
+
+def test_claude_labels_list_and_delete_is_vendor_scoped(app_with_isolated_db):
+    """The cleanup tool lists Claude labels and deletes one WITHOUT touching Copilot."""
+    from aeuf.adapters import claude_code
+    from aeuf.adapters.copilot import ingest as cp_ingest
+    from aeuf.core.store import connect, ensure_events_schema, insert_events
+    from design_app import server as server_mod
+    cc = {"daily": [{"date": "2026-05-01", "modelBreakdowns": [
+        {"modelName": "m", "inputTokens": 1, "outputTokens": 1,
+         "cacheCreationTokens": 1, "cacheReadTokens": 1, "cost": 2.0}]}]}
+    cp_fixture = Path(__file__).parent / "fixtures" / "copilot_minimal.csv"
+    conn = connect(server_mod.DB_PATH)
+    ensure_events_schema(conn)
+    insert_events(conn, claude_code.transform(cc, actor="alovelace", source="cc"))
+    insert_events(conn, cp_ingest(cp_fixture, source="cp"))  # copilot rows
+    conn.close()
+
+    client = TestClient(app_with_isolated_db)
+    hdr = _principal_header("admin@example.com", [ROLE_ADMIN])
+    labels = client.get("/api/admin/claude-labels", headers=hdr).json()["labels"]
+    assert any(x["actor_id"] == "claude-code:_:alovelace" for x in labels)
+    assert all(x["actor_id"].startswith("claude-code:") for x in labels)  # never copilot
+
+    r = client.post("/api/admin/claude-labels/delete", headers=hdr,
+                    json={"actor_id": "claude-code:_:alovelace"})
+    assert r.status_code == 200 and r.json()["events_deleted"] >= 1
+    conn = connect(server_mod.DB_PATH)
+    cc_left = conn.execute("SELECT COUNT(*) FROM events WHERE vendor='claude-code'").fetchone()[0]
+    cp_left = conn.execute("SELECT COUNT(*) FROM events WHERE vendor='copilot'").fetchone()[0]
+    conn.close()
+    assert cc_left == 0 and cp_left > 0  # claude label gone, copilot untouched
+
+
+def test_claude_labels_requires_admin(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    r = client.get("/api/admin/claude-labels", headers=_principal_header("v@x.com", [ROLE_VIEWER]))
+    assert r.status_code == 403
+
+
+def test_consolidated_reupload_preserves_practice_and_plan(app_with_isolated_db):
+    """A self-service re-upload must NOT wipe the user's BU/practice or plan (upsert_user is
+    DELETE+INSERT — the endpoint preserves prior values when the upload doesn't supply them)."""
+    from aeuf.core.identity import ensure_identity_schema, upsert_user
+    from aeuf.core.store import connect, ensure_events_schema
+    from design_app import server as server_mod
+    conn = connect(server_mod.DB_PATH)
+    ensure_events_schema(conn)
+    ensure_identity_schema(conn)
+    upsert_user(conn, user_key="viewer@example.com", display_name="Vee", vendor="claude-code",
+                actor_id="claude-code:_:viewer@example.com", plan_type="max20",
+                practice="ops", email="viewer@example.com")
+    conn.close()
+
+    client = TestClient(app_with_isolated_db)
+    r = client.post(
+        "/api/ingest/ccusage-consolidated",
+        headers=_principal_header("viewer@example.com", [ROLE_VIEWER]),
+        files=[("files", ("v.json", _CC_ONE, "application/json"))],
+    )
+    assert r.status_code == 200, r.text
+    conn = connect(server_mod.DB_PATH)
+    row = conn.execute(
+        "SELECT practice, plan_type FROM users WHERE user_key='viewer@example.com' AND vendor='claude-code'"
+    ).fetchone()
+    conn.close()
+    assert row == ("ops", "max20")  # both preserved, not wiped

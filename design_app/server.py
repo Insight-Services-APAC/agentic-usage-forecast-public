@@ -1334,27 +1334,37 @@ async def ingest_ccusage(
     }
 
 
-@app.post("/api/admin/ingest/ccusage-consolidated", dependencies=[Depends(require_admin)])
+@app.post("/api/ingest/ccusage-consolidated")
 @limiter.limit("10/minute")
 async def ingest_ccusage_consolidated(
     request: Request,
     files: list[UploadFile] = File(...),
-    email: str = Form(...),
+    email: str | None = Form(None),
     absorb: str = Form(""),
-    plan_type: str = Form("max"),
+    plan_type: str | None = Form(None),  # None → preserve existing (or default 'max' for new)
     practice: str | None = Form(None),
 ) -> JSONResponse:
-    """Consolidate ONE person's Claude usage from one-or-more `ccusage daily --json` files
-    into a single email-attributed identity (`claude-code:_:<email>`), summing across files
-    (one export per machine). It REPLACES that identity's data within the covered date range,
-    so re-uploads are idempotent and mistakes are recoverable — uploads never accumulate.
-    `absorb` is an optional comma-separated list of old/mislabelled actor_ids that were the
-    same person, deleted as part of the consolidation. Rejects `--group-by-project` exports."""
-    email = (email or "").strip().lower()
+    """Consolidate a person's Claude usage from one-or-more `ccusage daily --json` files into
+    a single email-attributed identity (`claude-code:_:<email>`), summing across files (one
+    export per machine) and REPLACING that identity's data in the covered date range — so
+    re-uploads never accumulate and mistakes are recoverable. Rejects `--group-by-project`.
+
+    Self-service (any authenticated user): attribution is FORCED to the caller's own email;
+    the `email`/`absorb` fields are ignored (a user cannot attribute to, or delete, anyone
+    else). Admins may set `email` (upload on a teammate's behalf) and `absorb` (comma-separated
+    old actor_ids to delete as part of a cleanup)."""
+    auth_user = get_user(request)
+    if auth_user.is_admin:
+        email = (email or auth_user.email or "").strip().lower()
+        absorb_actors = [a.strip() for a in (absorb or "").split(",") if a.strip()]
+    else:
+        if not auth_user.email:
+            raise HTTPException(401, "your sign-in has no email; cannot attribute your usage")
+        email = auth_user.email.strip().lower()
+        absorb_actors = []  # never honour for non-admins
     if not email or "@" not in email:
         raise HTTPException(400, "a valid email is required (the identity to attribute to)")
     actor_id = f"claude-code:_:{email}"
-    absorb_actors = [a.strip() for a in (absorb or "").split(",") if a.strip()]
 
     payloads, names = [], []
     for f in files:
@@ -1427,16 +1437,27 @@ async def ingest_ccusage_consolidated(
                     deleted[f"{actor_id} (replaced {lo}..{hi})"] = int(nrep)
                 new_rows, _ = insert_events(conn, df, staging=f"cons_{ingest_id.replace('-', '_')}")
                 cost = float(df["native_cost_usd"].sum())
+            # upsert_user is DELETE+INSERT (overwrites). PRESERVE the user's existing name /
+            # practice / plan so a re-upload never silently wipes their BU or display name.
+            prev = conn.execute(
+                "SELECT display_name, practice, plan_type FROM users "
+                "WHERE user_key = ? AND vendor = 'claude-code'", [email],
+            ).fetchone()
+            prev_name, prev_practice, prev_plan = prev if prev else (None, None, None)
+            own_name = auth_user.name if (auth_user.email and email == auth_user.email.strip().lower()) else None
+            eff_name = own_name or prev_name or email
+            eff_practice = practice or prev_practice
+            eff_plan = plan_type or prev_plan or "max"
             upsert_user(
-                conn, user_key=email, display_name=email, vendor="claude-code",
-                actor_id=actor_id, plan_type=plan_type, practice=practice, email=email,
+                conn, user_key=email, display_name=eff_name, vendor="claude-code",
+                actor_id=actor_id, plan_type=eff_plan, practice=eff_practice, email=email,
             )
             record_ingest_run(
                 conn, ingest_id=ingest_id, file_index=0,
                 started_at=started, completed_at=datetime.now(),
                 vendor="claude-code", file_name=", ".join(names) or "(none)",
                 file_path=f"(consolidated: {len(names)} file(s))",
-                user_key=email, display_name=email, plan_type=plan_type, practice=practice,
+                user_key=email, display_name=eff_name, plan_type=eff_plan, practice=eff_practice,
                 rows_ingested=rows_in, new_rows=new_rows, native_cost_usd=cost,
                 status="success", error_msg="; ".join(warnings) or None,
             )
@@ -1502,6 +1523,57 @@ from pydantic import BaseModel  # noqa: E402
 
 from aeuf.core.normalise import normalise as _normalise_events  # noqa: E402
 from aeuf.core.pricing import ensure_pricing_schema_migration  # noqa: E402
+
+
+@app.get("/api/admin/claude-labels", dependencies=[Depends(require_admin)])
+def admin_claude_labels() -> JSONResponse:
+    """List each Claude-Code label (actor) with a friendly name, events, spend, and date span —
+    powers the 'tidy duplicate Claude labels' cleanup. Deleting one removes ONLY that label's
+    Claude rows; Copilot is never touched (the delete is vendor-scoped)."""
+    conn = _get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT e.actor_id, COALESCE(MAX(u.display_name), e.actor_id) AS name, "
+            "       COUNT(*) AS events, ROUND(SUM(e.native_cost_usd), 2) AS spend, "
+            "       MIN(e.event_date) AS first_day, MAX(e.event_date) AS last_day, MAX(u.email) AS email "
+            "FROM events e LEFT JOIN users u ON u.actor_id = e.actor_id "
+            "WHERE e.vendor = 'claude-code' GROUP BY e.actor_id ORDER BY spend DESC NULLS LAST"
+        ).fetchall()
+        return JSONResponse({"labels": [
+            {"actor_id": r[0], "name": r[1], "events": int(r[2]),
+             "spend": float(r[3] or 0), "first_day": str(r[4]), "last_day": str(r[5]), "email": r[6]}
+            for r in rows
+        ]})
+    finally:
+        conn.close()
+
+
+class ClaudeLabelDelete(BaseModel):
+    actor_id: str
+
+
+@app.post("/api/admin/claude-labels/delete", dependencies=[Depends(require_admin)])
+@limiter.limit("10/minute")
+def admin_delete_claude_label(request: Request, req: ClaudeLabelDelete) -> JSONResponse:
+    """Delete ONE Claude-Code label's rows. Vendor-scoped: it can only ever touch
+    `vendor='claude-code'`, so Copilot data is physically unaffected."""
+    actor_id = (req.actor_id or "").strip()
+    if not actor_id:
+        raise HTTPException(400, "actor_id is required")
+    conn = _get_rw_conn()
+    try:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE vendor='claude-code' AND actor_id=?", [actor_id]
+        ).fetchone()[0]
+        conn.execute("DELETE FROM events WHERE vendor='claude-code' AND actor_id=?", [actor_id])
+        if n:
+            pricing_refresh(conn)
+            normalise(conn)
+    finally:
+        conn.close()
+    log.warning("CLAUDE LABEL DELETE by admin=%s: %s (%d events)",
+                get_user(request).email, actor_id, n)
+    return JSONResponse({"status": "success", "actor_id": actor_id, "events_deleted": int(n)})
 
 
 class UserPatch(BaseModel):

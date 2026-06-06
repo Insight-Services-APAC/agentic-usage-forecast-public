@@ -154,14 +154,17 @@ token classes and `cost`). The adapter emits **one canonical row per `(date, mod
 **Important properties**:
 
 - **Four billable token classes**: input, output, `cache_creation`, `cache_read` — priced separately.
-- **No `username` field.** Actor identity is supplied externally (upload form / filename).
-  ⚠️ **This is the double-count trap:** the same person uploaded under different free-text
-  actor labels (or a combined export *plus* per-project `--group-by-project` exports) stacks
-  additively — different label/project → different `source_row_hash` → no dedup. Use the
-  **consolidated upload** (`POST /api/admin/ingest/ccusage-consolidated`,
-  `claude_code.consolidate_ccusage`): one **email**, one-or-more plain `ccusage daily --json`
-  files (one per machine), summed and **range-replaced** under `claude-code:_:<email>` so
-  re-uploads are idempotent and mistakes recoverable; it **rejects `--group-by-project`**.
+- **No `username` field.** Identity is supplied at upload — so the **Upload page** drives it,
+  not the user. Dropping ccusage file(s) posts to `POST /api/ingest/ccusage-consolidated`
+  (`claude_code.consolidate_ccusage`): the files are **summed** (one export per machine) and
+  attributed to **one email** — the caller's own (non-admins can't attribute elsewhere); admins
+  may set `email` (teammate) + `absorb` (old actor_ids to delete). It **range-replaces** under
+  `claude-code:_:<email>` (re-uploads refresh, never accumulate; mistakes recoverable) and
+  **rejects `--group-by-project`**. ⚠️ The double-count trap it closes: the same person uploaded
+  under different free-text labels (or combined + per-project exports) stacked additively
+  (different label/project → different `source_row_hash` → no dedup). Cleanup of pre-existing
+  duplicate labels: Upload page → "Admin · Tidy duplicate Claude labels" (`/api/admin/claude-labels`),
+  a vendor-scoped per-label delete that never touches Copilot.
 - **`totalCost` is synthetic API-equivalent**, not what a Max/Pro user actually paid Anthropic. Disclose this in dashboards.
 - Model names are Anthropic-native (`claude-sonnet-4-20250514`) — different from the human-readable Copilot forms (`Claude Sonnet 4.6`). The pricebook bridges both.
 

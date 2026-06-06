@@ -379,31 +379,6 @@
       <div class="card mb-4">
         <div class="card-head">
           <div>
-            <h2>Consolidated Claude upload (one person, many machines)</h2>
-            <div class="text-xs text-muted mt-2">
-              Drop in <strong>every machine's</strong> plain <code>ccusage daily --json</code>
-              for one person. They're summed and attributed to the <strong>email</strong> you
-              give — one identity, deduped. This <strong>replaces</strong> that person's data in
-              the covered dates, so re-upload anytime to correct (uploads never accumulate).
-              <code>--group-by-project</code> exports are rejected (they double-count).
-              Optionally list old mislabelled actor IDs to absorb (delete) in the same step.
-            </div>
-          </div>
-        </div>
-        <div class="admin-toolbar" style="margin-top: 12px; flex-wrap: wrap;">
-          <input class="input" id="cons-email" type="email" placeholder="email to attribute to (e.g. you@example.com)" style="min-width: 300px;">
-          <input class="input" id="cons-files" type="file" accept=".json,application/json" multiple style="min-width: 300px;">
-          <input class="input" id="cons-absorb" placeholder="optional: absorb actor_ids, comma-sep" style="min-width: 320px;">
-          <div class="right">
-            <button class="btn btn-primary" id="cons-btn">Consolidate upload</button>
-          </div>
-        </div>
-        <div id="cons-result" class="text-xs text-muted" style="margin-top: 10px;"></div>
-      </div>
-
-      <div class="card mb-4">
-        <div class="card-head">
-          <div>
             <h2>Graph practices sync (Entra <code>department</code> → practice)</h2>
             <div class="text-xs text-muted mt-2">
               For every user with <code>users.email</code> set but
@@ -1264,37 +1239,6 @@
       } finally {
         btn.disabled = false;
         loadSyncLog();
-      }
-    });
-
-    document.getElementById('cons-btn').addEventListener('click', async () => {
-      const btn = document.getElementById('cons-btn');
-      const out = document.getElementById('cons-result');
-      const email = document.getElementById('cons-email').value.trim();
-      const files = document.getElementById('cons-files').files;
-      const absorb = document.getElementById('cons-absorb').value.trim();
-      if (!email) { toast('Email required', 'error'); return; }
-      if (!files.length) { toast('Pick at least one ccusage JSON', 'error'); return; }
-      const fd = new FormData();
-      fd.append('email', email);
-      if (absorb) fd.append('absorb', absorb);
-      for (const f of files) fd.append('files', f);
-      btn.disabled = true;
-      out.innerHTML = '<span style="color:var(--t-muted);">Consolidating…</span>';
-      try {
-        const r = await fetch('/api/admin/ingest/ccusage-consolidated', { method: 'POST', body: fd });
-        const j = await r.json();
-        if (r.ok && j.status === 'success') {
-          const nd = Object.keys(j.deleted || {}).length;
-          const del = nd ? ` · absorbed/replaced ${nd}` : '';
-          out.innerHTML = `<span style="color:var(--success);">✓ ${esc(j.attributed_to)} · ${j.rows} rows from ${(j.files||[]).length} file(s) · +${j.new_rows} new · $${j.cost}${del}</span>`;
-          toast('Consolidated');
-        } else {
-          out.innerHTML = `<span style="color:var(--error);">✗ ${esc(j.detail || j.error || 'failed')}</span>`;
-          toast('Consolidation failed', 'error');
-        }
-      } finally {
-        btn.disabled = false;
       }
     });
 

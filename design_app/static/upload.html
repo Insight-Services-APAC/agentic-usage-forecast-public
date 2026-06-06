@@ -111,28 +111,22 @@
 
     <!-- ───────── Self-service instructions for ccusage ───────── -->
     <section class="card mb-6" style="background: linear-gradient(180deg, var(--harmony-sheer), transparent);">
-      <h2 style="margin-bottom: 8px;">Upload your own Claude Code usage (anyone)</h2>
+      <h2 style="margin-bottom: 8px;">Upload your Claude Code usage</h2>
       <p class="text-sm" style="margin-bottom: 10px;">
-        Run this on your laptop to generate the JSON, then drop it in the
-        <strong>Claude Code JSON</strong> card below. Your name, email, and
-        practice (if known) auto-fill from your Entra login — you can't
-        impersonate someone else, and you don't have to retype your details.
+        On <strong>each computer</strong> you use Claude Code on, run the command below to make a
+        JSON file, then drop the file(s) into the <strong>Claude Code</strong> box below. It's
+        attributed to you automatically — there's nothing to fill in.
       </p>
-      <pre style="background: var(--s-overlay); padding: 12px 16px; border-radius: 8px; font-size: 0.86rem; font-family: 'Cascadia Code', monospace; overflow-x: auto; margin: 0;"><span style="color: var(--t-muted);"># on each machine you use Claude Code on (laptop, desktop, dev container)</span>
-npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">your-name</span>-ccusage-<span style="color: var(--harmony);">laptop</span>.json</pre>
+      <pre style="background: var(--s-overlay); padding: 12px 16px; border-radius: 8px; font-size: 0.86rem; font-family: 'Cascadia Code', monospace; overflow-x: auto; margin: 0;"><span style="color: var(--t-muted);"># run on each computer you use Claude Code on (laptop, desktop, dev container)</span>
+npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">my</span>-claude-usage-<span style="color: var(--harmony);">laptop</span>.json</pre>
       <p class="text-xs text-muted mt-2">
-        Then drop the JSON file(s) into the Claude Code card below. The exact
-        subcommand matters: <code>npx ccusage claude daily --json</code>.
-        Without <code>claude</code> ccusage outputs a different shape that
-        our adapter rejects.
+        The <code>claude daily --json</code> part matters — other variants make a different shape
+        we can't read (we'll tell you if so, and you just re-run it). One file per computer; they
+        add together.
       </p>
       <p class="text-xs text-muted mt-2">
-        <strong>Multiple machines:</strong> run the command on each computer
-        you use Claude Code on (laptop + desktop + dev container — wherever
-        ccusage has data). Upload each file separately; events merge into one
-        canonical user row keyed by your Entra email. Re-uploading the same
-        file (or an overlapping date window) is safe — events de-dup on
-        content hash so you can't double-count.
+        <strong>Safe to re-upload:</strong> uploading again just refreshes your usage for those
+        dates — it never double-counts.
       </p>
     </section>
 
@@ -173,17 +167,12 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">your-n
     <section class="card mb-6" id="staged-card" style="display: none;">
       <div class="card-head">
         <div>
-          <h2>Staged for ingest</h2>
+          <h2>Ready to upload</h2>
           <div class="text-xs text-muted mt-2" id="staged-meta">— files queued</div>
-          <div class="text-xs text-muted" style="margin-top: 4px;">
-            <strong>Non-admin uploaders</strong>: the ccusage attribution fields
-            below are ignored — your usage always gets attributed to your own
-            Entra identity. Fill them in only if you're an admin uploading on
-            behalf of a teammate.
-          </div>
         </div>
         <button class="btn btn-ghost" id="clear-staged">Clear all</button>
       </div>
+      <div id="cc-attribution" style="display:none; margin: 4px 0 14px;"></div>
       <div id="staged-list"></div>
       <div class="ingest-bar mt-3">
         <div class="flex gap-6">
@@ -212,6 +201,22 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">your-n
     <section class="result-card" id="result-card">
       <h3 id="result-title">Ingest complete</h3>
       <div class="body" id="result-body"></div>
+    </section>
+
+    <!-- Admin only: tidy duplicate Claude labels (auto-hidden for non-admins) -->
+    <section class="card mb-6" id="claude-cleanup" style="display:none;">
+      <div class="card-head">
+        <div>
+          <h2>Admin · Tidy duplicate Claude labels</h2>
+          <div class="text-xs text-muted mt-2">
+            One row per Claude usage label. If a person's usage is split across several labels
+            (from older uploads), delete the duplicates. This removes only that label's
+            <strong>Claude</strong> data — Copilot is never touched.
+          </div>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="refresh-labels">Refresh</button>
+      </div>
+      <div class="table-scroll" style="overflow-x: auto;"><div id="claude-labels"></div></div>
     </section>
 
     <!-- Uploads history -->
@@ -279,36 +284,23 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">your-n
     // Each entry: {id, file: File, vendor: 'copilot'|'claude-code', attribution?: {user_key, display_name, plan_type, practice, email}}
     const staged = [];
 
-    function defaultAttribution(file) {
-      // user_key default: filename without .json (e.g., "v.aaltonen.json" -> "v.aaltonen")
-      const base = file.name.replace(/\.(json|csv)$/i, "");
-      return {
-        user_key: base,
-        display_name: base,
-        plan_type: "max",
-        practice: (A.PRACTICES && A.PRACTICES[0]) ? (A.PRACTICES[0].slug || A.PRACTICES[0].id) : "",
-        email: "",
-      };
-    }
+    // Claude usage is attributed to ONE person — the signed-in user by default. Admins can
+    // override (upload on a teammate's behalf). Normal users never see or set this.
+    const ME = (A.user && A.user.email) || "";
+    const IS_ADMIN = !!(A.user && A.user.is_admin);
+    let claudeEmail = ME;
 
     function addCopilotFile(file) {
-      // Copilot only takes ONE file per ingest call — replace any existing copilot entry.
+      // Copilot takes ONE file per ingest call — replace any existing copilot entry.
       const existing = staged.findIndex(s => s.vendor === 'copilot');
       if (existing >= 0) staged.splice(existing, 1);
-      staged.push({
-        id: Math.random().toString(36).slice(2),
-        file, vendor: 'copilot', attribution: null,
-      });
+      staged.push({ id: Math.random().toString(36).slice(2), file, vendor: 'copilot' });
       renderStaged();
     }
 
     function addCcusageFiles(files) {
       for (const f of files) {
-        staged.push({
-          id: Math.random().toString(36).slice(2),
-          file: f, vendor: 'claude-code',
-          attribution: defaultAttribution(f),
-        });
+        staged.push({ id: Math.random().toString(36).slice(2), file: f, vendor: 'claude-code' });
       }
       renderStaged();
     }
@@ -359,72 +351,40 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">your-n
     function renderStaged() {
       const card = document.getElementById("staged-card");
       card.style.display = staged.length ? "" : "none";
+      const hasCc = staged.some(s => s.vendor === 'claude-code');
       document.getElementById("staged-meta").textContent =
-        `${staged.length} file${staged.length !== 1 ? 's' : ''} queued` +
-        (staged.some(s => s.vendor === 'claude-code') ? ' · review attribution below for ccusage files' : '');
+        `${staged.length} file${staged.length !== 1 ? 's' : ''} queued`;
       document.getElementById("file-count").textContent = staged.length;
       const totalSize = staged.reduce((s, f) => s + (f.file?.size || 0), 0);
       document.getElementById("size-total").textContent = staged.length ? fmtBytes(totalSize) : "—";
 
-      const list = document.getElementById("staged-list");
-      const practiceOpts = (A.PRACTICES || []).map(p =>
-        `<option value="${esc(p.slug || p.id)}">${esc(p.name)}</option>`
-      ).join("");
+      // One "who is this for" control for the whole Claude batch — no per-file fields.
+      const attrib = document.getElementById("cc-attribution");
+      if (hasCc) {
+        attrib.style.display = "";
+        attrib.innerHTML = IS_ADMIN
+          ? `<label style="display:block; font-weight:600; font-size:0.82rem; margin-bottom:4px;">Whose Claude usage is this?</label>
+             <input class="input" id="cc-email" type="email" value="${esc(claudeEmail)}" placeholder="you@example.com" style="max-width:340px;">
+             <div class="text-xs text-muted mt-2">Defaults to you. Change it only if you're uploading on a teammate's behalf. Re-uploading refreshes their data — it never double-counts.</div>`
+          : `<div class="text-sm">These files are added to <strong>your</strong> Claude usage${ME ? ` (<code>${esc(ME)}</code>)` : ""}. Re-uploading just refreshes it — it never double-counts.</div>`;
+      } else {
+        attrib.style.display = "none";
+        attrib.innerHTML = "";
+      }
 
-      list.innerHTML = staged.map(f => {
-        const attribution = f.vendor === "claude-code" ? `
-          <div class="attribution">
-            <div class="field">
-              <label>user_key</label>
-              <input class="input" data-attr="user_key" data-id="${esc(f.id)}" value="${esc(f.attribution.user_key)}">
-            </div>
-            <div class="field">
-              <label>Display name</label>
-              <input class="input" data-attr="display_name" data-id="${esc(f.id)}" value="${esc(f.attribution.display_name)}">
-            </div>
-            <div class="field">
-              <label>Plan tier</label>
-              <select class="input" data-attr="plan_type" data-id="${esc(f.id)}">
-                <option value="pro"   ${f.attribution.plan_type === 'pro'   ? 'selected' : ''}>Pro · $20/mo</option>
-                <option value="max"   ${f.attribution.plan_type === 'max'   ? 'selected' : ''}>Max · $100/mo</option>
-                <option value="max20" ${f.attribution.plan_type === 'max20' ? 'selected' : ''}>Max 20 · $200/mo</option>
-                <option value="api"   ${f.attribution.plan_type === 'api'   ? 'selected' : ''}>API · usage-based</option>
-              </select>
-            </div>
-            <div class="field">
-              <label>Practice</label>
-              <select class="input" data-attr="practice" data-id="${esc(f.id)}">${practiceOpts}</select>
-            </div>
-            <div class="field">
-              <label>SSO email <span style="color:var(--t-muted);font-weight:400;">(optional, for cross-vendor collapse)</span></label>
-              <input class="input" data-attr="email" data-id="${esc(f.id)}" type="email" value="${esc(f.attribution.email)}" placeholder="alice@example.com">
-            </div>
-          </div>` : "";
-        return `<div class="staged ${f.vendor === 'claude-code' ? 'cc' : ''}">
-          <div class="icon">
-            ${f.vendor === 'copilot'
-              ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>'
-              : '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>'}
-          </div>
+      const list = document.getElementById("staged-list");
+      list.innerHTML = staged.map(f => `
+        <div class="staged ${f.vendor === 'claude-code' ? 'cc' : ''}">
+          <div class="icon">${f.vendor === 'copilot'
+            ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>'
+            : '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>'}</div>
           <div>
             <div class="fname">${esc(f.file.name)}</div>
-            <div class="meta">
-              <span>${fmtBytes(f.file.size)}</span><span>·</span>
-              <span>${esc(f.vendor === 'copilot' ? 'Copilot CSV' : 'Claude Code JSON')}</span>
-            </div>
+            <div class="meta"><span>${fmtBytes(f.file.size)}</span><span>·</span><span>${esc(f.vendor === 'copilot' ? 'Copilot CSV' : 'Claude Code JSON')}</span></div>
           </div>
           <button class="remove" data-rem="${esc(f.id)}" title="Remove from queue"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
-          ${attribution}
-        </div>`;
-      }).join("");
+        </div>`).join("");
 
-      // Set the practice <select> values (innerHTML option re-render loses selectedness)
-      list.querySelectorAll('select[data-attr="practice"]').forEach(sel => {
-        const f = staged.find(s => s.id === sel.dataset.id);
-        if (f) sel.value = f.attribution.practice;
-      });
-
-      // Remove buttons
       list.querySelectorAll("[data-rem]").forEach(b => {
         b.addEventListener("click", () => {
           const idx = staged.findIndex(s => s.id === b.dataset.rem);
@@ -432,17 +392,8 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">your-n
           renderStaged();
         });
       });
-      // Attribution input/select changes
-      list.querySelectorAll("[data-attr]").forEach(el => {
-        el.addEventListener("change", () => {
-          const f = staged.find(s => s.id === el.dataset.id);
-          if (f && f.attribution) f.attribution[el.dataset.attr] = el.value;
-        });
-        el.addEventListener("input", () => {
-          const f = staged.find(s => s.id === el.dataset.id);
-          if (f && f.attribution) f.attribution[el.dataset.attr] = el.value;
-        });
-      });
+      const emailInput = document.getElementById("cc-email");
+      if (emailInput) emailInput.addEventListener("input", () => { claudeEmail = emailInput.value.trim(); });
     }
 
     document.getElementById("clear-staged").addEventListener("click", () => {
@@ -450,25 +401,8 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">your-n
     });
     document.getElementById("ingest-btn").addEventListener("click", runIngest);
 
-    // ─── Real ingest — POST each file to the appropriate endpoint ───
-    async function ingestOne(entry) {
-      const fd = new FormData();
-      fd.append("file", entry.file);
-      let url;
-      if (entry.vendor === "copilot") {
-        url = "/api/ingest/copilot";
-      } else {
-        url = "/api/ingest/ccusage";
-        const a = entry.attribution;
-        if (!a.user_key || !a.display_name || !a.practice) {
-          throw new Error("user_key, display_name, and practice are required for ccusage");
-        }
-        fd.append("user_key",     a.user_key);
-        fd.append("display_name", a.display_name);
-        fd.append("plan_type",    a.plan_type || "max");
-        fd.append("practice",     a.practice);
-        fd.append("email",        a.email || "");
-      }
+    // ─── Real ingest ───
+    async function postIngest(url, fd) {
       const res = await fetch(url, { method: "POST", body: fd });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -480,70 +414,85 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">your-n
 
     async function runIngest() {
       if (!staged.length) return;
+      const hasCc = staged.some(s => s.vendor === 'claude-code');
+      if (IS_ADMIN && hasCc && (!claudeEmail || !claudeEmail.includes("@"))) {
+        alert("Enter the email to attribute the Claude usage to (top of the queue).");
+        return;
+      }
       const ingestBtn = document.getElementById("ingest-btn");
       ingestBtn.disabled = true;
       const resultCard = document.getElementById("result-card");
       resultCard.classList.remove("active", "error");
 
+      // Tasks: each Copilot file is its own call; ALL Claude files go in ONE consolidated call
+      // (summed across machines, attributed to one email, replaces — never accumulates).
+      const cpEntries = staged.filter(s => s.vendor === 'copilot');
+      const ccEntries = staged.filter(s => s.vendor === 'claude-code');
+      const tasks = cpEntries.map(e => ({ kind: 'copilot', label: `${e.file.name} · Copilot CSV`, entries: [e] }));
+      if (ccEntries.length) {
+        const who = IS_ADMIN ? (claudeEmail || ME) : 'you';
+        tasks.push({ kind: 'claude', label: `Claude Code · ${ccEntries.length} file(s) → ${who}`, entries: ccEntries });
+      }
+
       const progressCard = document.getElementById("progress-card");
       progressCard.classList.add("active");
       const list = document.getElementById("progress-list");
-      list.innerHTML = staged.map((f, i) => `
+      list.innerHTML = tasks.map((t, i) => `
         <div class="row" data-i="${i}">
           <span class="dot"></span>
-          <span class="name"><code>${esc(f.file.name)}</code> <span class="text-muted text-xs">· ${esc(f.vendor)} · ${fmtBytes(f.file.size)}</span></span>
+          <span class="name"><code>${esc(t.label)}</code></span>
           <span class="ts">queued</span>
         </div>`).join("");
       const rows = list.querySelectorAll(".row");
 
-      const results = [];
-      const errors = [];
-      for (let i = 0; i < staged.length; i++) {
-        const entry = staged[i];
-        const row = rows[i];
+      const results = [], errors = [];
+      for (let i = 0; i < tasks.length; i++) {
+        const t = tasks[i], row = rows[i];
         row.classList.add("run");
         row.querySelector(".ts").textContent = "uploading";
         const t0 = Date.now();
         try {
-          const body = await ingestOne(entry);
-          row.classList.remove("run");
-          row.classList.add("done");
-          const dt = Date.now() - t0;
+          let body;
+          if (t.kind === 'copilot') {
+            const fd = new FormData(); fd.append("file", t.entries[0].file);
+            body = await postIngest("/api/ingest/copilot", fd);
+          } else {
+            const fd = new FormData();
+            for (const e of t.entries) fd.append("files", e.file);
+            if (IS_ADMIN && claudeEmail) fd.append("email", claudeEmail);
+            body = await postIngest("/api/ingest/ccusage-consolidated", fd);
+          }
+          row.classList.remove("run"); row.classList.add("done");
+          const dt = ((Date.now() - t0) / 1000).toFixed(1);
           row.querySelector(".ts").innerHTML =
-            `${(dt/1000).toFixed(1)}s · <b>${body.rows || 0}</b> rows · <b>${body.new_rows ?? body.rows ?? 0}</b> new`;
-          results.push({ entry, body });
+            `${dt}s · <b>${body.rows || 0}</b> rows · <b>${body.new_rows ?? body.rows ?? 0}</b> new`;
+          results.push({ t, body });
         } catch (e) {
-          row.classList.remove("run");
-          row.classList.add("fail");
+          row.classList.remove("run"); row.classList.add("fail");
           row.querySelector(".ts").innerHTML = `<span class="err">failed: ${esc(e.message)}</span>`;
-          errors.push({ entry, error: e.message });
+          errors.push({ t, error: e.message });
         }
       }
 
-      // Banner
       const totalRows = results.reduce((s, r) => s + (r.body.rows || 0), 0);
       const totalNew = results.reduce((s, r) => s + (r.body.new_rows ?? r.body.rows ?? 0), 0);
-      const newUsers = results.reduce((s, r) => s + (r.body.new_users || 0), 0);
-      const okCount = results.length, failCount = errors.length;
-
+      const failCount = errors.length;
       if (failCount === 0) {
         resultCard.classList.add("active");
-        document.getElementById("result-title").textContent = `✓ Ingest complete — ${okCount} file${okCount !== 1 ? 's' : ''}`;
+        document.getElementById("result-title").textContent = "✓ Upload complete";
         document.getElementById("result-body").innerHTML =
-          `<b>${totalRows.toLocaleString()}</b> events ingested (${totalNew.toLocaleString()} new) · ` +
-          `<b>${newUsers}</b> new users · pricing refreshed + normalisation re-run. ` +
+          `<b>${totalRows.toLocaleString()}</b> events added (${totalNew.toLocaleString()} new) · pricing + normalisation re-run. ` +
           `<a href="enterprise.html" style="color:var(--success); font-weight:700; text-decoration:underline;">Open Enterprise overview</a> to see updated numbers.`;
       } else {
         resultCard.classList.add("active", "error");
         document.getElementById("result-title").textContent =
-          `Ingest finished with errors — ${okCount} succeeded, ${failCount} failed`;
-        document.getElementById("result-body").innerHTML =
-          `<b>${totalRows.toLocaleString()}</b> events ingested across ${okCount} file${okCount !== 1 ? 's' : ''}. ` +
-          `${failCount} file${failCount !== 1 ? 's' : ''} failed — see per-file status above for details.`;
+          `Upload finished with errors — ${results.length} ok, ${failCount} failed`;
+        document.getElementById("result-body").innerHTML = "See the rows above for what failed.";
       }
 
-      // Only clear successes from the queue so user can retry failures
-      const failedIds = new Set(errors.map(e => e.entry.id));
+      // Clear successful tasks' files; keep failed ones queued for retry.
+      const failedIds = new Set();
+      for (const e of errors) for (const en of e.t.entries) failedIds.add(en.id);
       for (let i = staged.length - 1; i >= 0; i--) {
         if (!failedIds.has(staged[i].id)) staged.splice(i, 1);
       }
@@ -597,8 +546,46 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">your-n
 
     document.getElementById("refresh-history").addEventListener("click", loadHistory);
 
+    // ─── Admin: tidy duplicate Claude labels ───
+    async function loadClaudeLabels() {
+      if (!IS_ADMIN) return;  // endpoint is admin-only; don't even probe as a normal user
+      const section = document.getElementById("claude-cleanup");
+      const host = document.getElementById("claude-labels");
+      try {
+        const res = await fetch("/api/admin/claude-labels");
+        if (!res.ok) { section.style.display = "none"; return; }
+        const labels = (await res.json()).labels || [];
+        if (!labels.length) { section.style.display = "none"; return; }
+        section.style.display = "";
+        host.innerHTML =
+          `<table class="tbl"><thead><tr><th>Label</th><th>SSO email</th>` +
+          `<th class="right">Events</th><th class="right">Spend</th><th>Dates</th><th></th></tr></thead><tbody>` +
+          labels.map(l => `<tr>
+            <td><code style="font-size:0.8rem;">${esc(l.name)}</code></td>
+            <td class="text-xs text-muted">${esc(l.email || "—")}</td>
+            <td class="right tnum">${(l.events || 0).toLocaleString()}</td>
+            <td class="right tnum">${A.fmtUsd ? A.fmtUsd(l.spend || 0) : ("$" + (l.spend || 0))}</td>
+            <td class="text-xs text-muted">${esc(l.first_day)} → ${esc(l.last_day)}</td>
+            <td class="right"><button class="action-btn danger" data-del-label="${esc(l.actor_id)}">Delete</button></td>
+          </tr>`).join("") + `</tbody></table>`;
+        host.querySelectorAll("[data-del-label]").forEach(b => b.addEventListener("click", async () => {
+          const actor = b.dataset.delLabel;
+          if (!confirm(`Delete the Claude label "${actor}" and all its usage?\n\nCopilot data is NOT affected.`)) return;
+          const r = await fetch("/api/admin/claude-labels/delete", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ actor_id: actor }),
+          });
+          const j = await r.json().catch(() => ({}));
+          if (r.ok) { loadClaudeLabels(); loadHistory(); }
+          else alert("Delete failed: " + (j.detail || j.error || r.status));
+        }));
+      } catch { section.style.display = "none"; }
+    }
+    document.getElementById("refresh-labels").addEventListener("click", loadClaudeLabels);
+
     // Initial render
     loadHistory();
+    loadClaudeLabels();
     renderStaged();
   </script>
 </body>
