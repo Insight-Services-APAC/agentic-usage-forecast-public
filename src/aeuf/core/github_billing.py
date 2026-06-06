@@ -82,9 +82,16 @@ def fetch_ai_credit_usage(
 ) -> list[dict]:
     """Return `usageItems` for the enterprise AI-credit usage report.
 
-    Filter by `organization` and/or `user` (per-user requires both for clean
-    attribution). Raises RuntimeError on a GitHub error.
+    Filter by `organization` OR `user` — NOT both: GitHub rejects the combination with
+    HTTP 400 ("Cannot filter by both user and organization"). Per-user ingestion uses
+    `user=` alone (enterprise-wide for that user) and attributes the org from the seat
+    list. Raises ValueError on the forbidden combination, RuntimeError on a GitHub error.
     """
+    if organization and user:
+        raise ValueError(
+            "ai_credit/usage rejects filtering by both organization and user (HTTP 400); "
+            "pass only one"
+        )
     tx = transport or _default_get
     url = _build_url(
         f"/enterprises/{enterprise}/settings/billing/ai_credit/usage",
@@ -224,9 +231,13 @@ def ingest_copilot_billing_day(
         per_user_errors: list[str] = []
         for login, org in seats:
             try:
+                # GitHub forbids organization+user together (HTTP 400), so fetch by user
+                # only (enterprise-wide for that user) and attribute `org` from the seat
+                # mapping below. A user spanning multiple orgs is attributed to their
+                # mapped org (rare; per-user attribution does not split across orgs).
                 items = fetch_ai_credit_usage(
                     token, enterprise=enterprise, year=day.year, month=day.month, day=day.day,
-                    organization=org, user=login, transport=transport,
+                    user=login, transport=transport,
                 )
             except Exception as e:  # noqa: BLE001 — one user failing must not abort the night
                 per_user_errors.append(f"{login}: {e}")

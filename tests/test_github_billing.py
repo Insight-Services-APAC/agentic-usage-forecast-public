@@ -5,6 +5,8 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import pytest
+
 from aeuf.core.github_billing import (
     _items_to_raw_df,
     _merge_seats,
@@ -43,15 +45,39 @@ def test_fetch_ai_credit_usage_builds_url_and_returns_items():
     calls: list[str] = []
     tx = _stub(usage_by_user={"alice": [_item("Copilot AI Credits", "GPT-4.1", 10.0)]}, calls=calls)
     items = fetch_ai_credit_usage(
-        "tok", enterprise="ent", year=2026, month=6, day=5,
-        organization="org1", user="alice", transport=tx,
+        "tok", enterprise="ent", year=2026, month=6, day=5, user="alice", transport=tx,
     )
     assert len(items) == 1
     url = calls[0]
     assert "/enterprises/ent/settings/billing/ai_credit/usage" in url
     q = parse_qs(urlparse(url).query)
     assert q["year"] == ["2026"] and q["month"] == ["6"] and q["day"] == ["5"]
-    assert q["organization"] == ["org1"] and q["user"] == ["alice"]
+    assert q["user"] == ["alice"]
+    assert "organization" not in q  # per-user fetch must NOT also send organization
+
+
+def test_fetch_ai_credit_usage_rejects_org_and_user_combo():
+    """GitHub returns HTTP 400 for organization+user together — fail fast before the call."""
+    with pytest.raises(ValueError, match="both organization and user"):
+        fetch_ai_credit_usage("tok", enterprise="ent", year=2026, month=6, organization="o", user="u")
+
+
+def test_ingest_fetches_per_user_without_organization():
+    """Regression: ingest must fetch by user= alone (not organization+user, which 400s)."""
+    import tempfile
+    from pathlib import Path as _P
+    with tempfile.TemporaryDirectory() as d:
+        conn = connect(_P(d) / "e.duckdb")
+        ensure_events_schema(conn)
+        seats = [{"assignee": {"login": "alice"}, "organization": {"login": "apac"}}]
+        calls: list[str] = []
+        tx = _stub(seats, {"alice": [_item("Copilot AI Credits", "GPT-4.1", 10.0)]}, calls=calls)
+        ingest_copilot_billing_day(conn, "tok", enterprise="ent", day=date(2026, 6, 5), transport=tx)
+        usage_calls = [u for u in calls if "/ai_credit/usage" in u]
+        assert usage_calls, "no per-user usage calls were made"
+        assert all("organization=" not in u for u in usage_calls)
+        assert all("user=alice" in u for u in usage_calls)
+        conn.close()
 
 
 def test_fetch_copilot_seats_paginates_and_extracts_login_org():

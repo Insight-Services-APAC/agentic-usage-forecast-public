@@ -117,8 +117,10 @@ Kept as a backfill/fallback path (historical months, or if the API is unavailabl
 - **Seat enumeration** (live-verify the enterprise seats endpoint; DB fallback written).
 - **Rate limits:** N seat calls/night (≈ seat count). Enterprise install budget ~15k/hr — fine.
 - **`native_cost` cross-era semantics** (API=billable, old CSV=inference) — documented.
-- **Per-(user,org) attribution** when a user spans orgs — disambiguated by passing both
-  `?organization=&user=`.
+- **`organization`+`user` together is forbidden** — GitHub returns HTTP 400
+  ("Cannot filter by both user and organization"). Per-user ingestion fetches `?user=`
+  alone (enterprise-wide for that user) and attributes the org from the seat list; a user
+  spanning multiple orgs is attributed to their mapped org (rare; not split across orgs).
 - **Token is classic-PAT** (no App possible for enterprise billing) — service account + rotation.
 
 ## Implementation plan
