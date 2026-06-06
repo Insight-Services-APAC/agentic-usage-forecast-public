@@ -1402,3 +1402,33 @@ def test_consolidated_reupload_preserves_practice_and_plan(app_with_isolated_db)
     ).fetchone()
     conn.close()
     assert row == ("ops", "max20")  # both preserved, not wiped
+
+
+def test_consolidated_inherits_bu_from_sso_email(app_with_isolated_db):
+    """A brand-new Claude key inherits the person's BU + name from an existing same-email
+    user_key (e.g. their Copilot identity), so their Claude spend lands in the right business
+    unit without anyone re-setting it. (Attribution keys off the SSO email.)"""
+    from aeuf.core.identity import ensure_identity_schema, upsert_user
+    from aeuf.core.store import connect, ensure_events_schema
+    from design_app import server as server_mod
+    conn = connect(server_mod.DB_PATH)
+    ensure_events_schema(conn)
+    ensure_identity_schema(conn)
+    upsert_user(conn, user_key="copilot:_:vv", display_name="Ada", vendor="copilot",
+                actor_id="copilot:_:vv", plan_type="enterprise", practice="cto", email="vv@x.com")
+    conn.close()
+
+    client = TestClient(app_with_isolated_db)
+    r = client.post(
+        "/api/ingest/ccusage-consolidated",
+        headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
+        data={"email": "vv@x.com"},
+        files=[("files", ("v.json", _CC_ONE, "application/json"))],
+    )
+    assert r.status_code == 200, r.text
+    conn = connect(server_mod.DB_PATH)
+    row = conn.execute(
+        "SELECT practice, display_name FROM users WHERE user_key='vv@x.com' AND vendor='claude-code'"
+    ).fetchone()
+    conn.close()
+    assert row[0] == "cto"  # BU inherited from the Copilot key via SSO email — not left NULL

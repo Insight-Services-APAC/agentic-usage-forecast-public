@@ -1448,9 +1448,17 @@ async def ingest_ccusage_consolidated(
                 "WHERE user_key = ? AND vendor = 'claude-code'", [email],
             ).fetchone()
             prev_name, prev_practice, prev_plan = prev if prev else (None, None, None)
+            # Inherit the person's BU + name from ANY existing user_key sharing this SSO email
+            # (e.g. their Copilot identity). Without this, a brand-new Claude key lands with no
+            # practice and the person's Claude spend drops out of their business unit.
+            kin = conn.execute(
+                "SELECT MAX(practice), MAX(display_name) FROM users "
+                "WHERE LOWER(email) = LOWER(?) AND vendor <> 'claude-code'", [email],
+            ).fetchone()
+            kin_practice, kin_name = (kin or (None, None))
             own_name = auth_user.name if (auth_user.email and email == auth_user.email.strip().lower()) else None
-            eff_name = own_name or prev_name or email
-            eff_practice = practice or prev_practice
+            eff_name = own_name or prev_name or kin_name or email
+            eff_practice = practice or prev_practice or kin_practice
             eff_plan = plan_type or prev_plan or "max"
             upsert_user(
                 conn, user_key=email, display_name=eff_name, vendor="claude-code",
