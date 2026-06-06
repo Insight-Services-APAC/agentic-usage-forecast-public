@@ -52,12 +52,11 @@ param githubAdminToken string = ''
 @description('Store github-admin-token in Key Vault and read it via a live KV reference (system identity → Key Vault Secrets User). Default false keeps the token as an inline Container App secret. When true, the first deploy seeds the KV secret from githubAdminToken (if provided); rotate by updating the KV secret directly.')
 param useKeyVault bool = false
 
-@description('GitHub enterprise slug for the Copilot billing-API ingestion (e.g. acme-enterprise). Empty disables the API sync endpoints/cron (they return "not configured").')
+@description('GitHub enterprise slug for the Copilot billing-API ingestion (e.g. acme-enterprise). Empty disables the API sync endpoints (they return "not configured").')
 param githubEnterpriseSlug string = ''
 
-@description('Shared secret for the nightly /internal/cron/copilot-billing endpoint (the scheduler passes it as X-Cron-Secret). Empty disables the cron endpoint (it returns 403).')
-@secure()
-param cronSecret string = ''
+@description('Enable the in-process nightly Copilot billing sync (the app schedules itself; no external trigger, no shared secret). Requires githubEnterpriseSlug + the token.')
+param nightlySyncEnabled bool = false
 
 @description('Environment suffix baked into globally-unique ACR / storage resource names (e.g. aeuf<envName><hash>). Default keeps existing prod deploys stable; override to "dev" / "staging" for non-prod environments. Capped at 8 chars: storage account names cap at 24 (prefix=4 + uniqueString=13 leaves 7 effective; 8 here gives one byte of headroom for short prefixes only).')
 @allowed(['prod', 'dev', 'staging', 'test', 'sbx'])
@@ -225,10 +224,7 @@ var githubTokenSecret = useKeyVault ? [
 ] : (empty(githubAdminToken) ? [] : [
   { name: 'github-admin-token', value: githubAdminToken }
 ])
-var cronSecretEntry = empty(cronSecret) ? [] : [
-  { name: 'aeuf-cron-secret', value: cronSecret }
-]
-var allSecrets = concat(entraSecret, acrPwdSecret, storageKeySecret, githubTokenSecret, cronSecretEntry)
+var allSecrets = concat(entraSecret, acrPwdSecret, storageKeySecret, githubTokenSecret)
 
 // Copilot billing-API ingestion env (all inert when their inputs are empty).
 var ghTokenEnv = (useKeyVault || !empty(githubAdminToken)) ? [
@@ -237,10 +233,10 @@ var ghTokenEnv = (useKeyVault || !empty(githubAdminToken)) ? [
 var entSlugEnv = empty(githubEnterpriseSlug) ? [] : [
   { name: 'AEUF_GITHUB_ENTERPRISE_SLUG', value: githubEnterpriseSlug }
 ]
-var cronSecretEnv = empty(cronSecret) ? [] : [
-  { name: 'AEUF_CRON_SECRET', secretRef: 'aeuf-cron-secret' }
-]
-var billingExtraEnv = concat(ghTokenEnv, entSlugEnv, cronSecretEnv)
+var nightlyEnv = nightlySyncEnabled ? [
+  { name: 'AEUF_NIGHTLY_SYNC_ENABLED', value: 'true' }
+] : []
+var billingExtraEnv = concat(ghTokenEnv, entSlugEnv, nightlyEnv)
 
 var registryConfig = useManagedIdentity ? [
   { server: acr.properties.loginServer, identity: 'system' }
@@ -391,7 +387,7 @@ resource caAppAuth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = if (en
       // an Entra cookie. Without this, the probe gets a 302 to the login page
       // and the revision never goes Ready. Restrict to the exact path so we
       // don't accidentally surface any unauthenticated subpath.
-      excludedPaths: [ '/health', '/internal/cron/copilot-billing' ]
+      excludedPaths: [ '/health' ]
     }
     identityProviders: {
       azureActiveDirectory: {

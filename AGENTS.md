@@ -129,13 +129,15 @@ allowance: our June `SUM(quantity)` (121,666) matched GitHub's "included credits
 
 **Primary ingest going forward = the GitHub billing API (not the CSV).** `src/aeuf/core/github_billing.py`
 fetches per-user AI-credit usage from `GET /enterprises/{ent}/settings/billing/ai_credit/usage`
-(per `?user=` per day) and feeds it through `copilot.transform()` — so API rows map to the
-canonical schema and dedupe against CSV rows identically. Triggers: a nightly GitHub Actions
-workflow → the secret-gated `POST /internal/cron/copilot-billing` (the **app** writes; never a
-separate process, DuckDB is single-writer over SMB), and on-demand from Admin → Identity sync.
-Token: classic `manage_billing:enterprise` PAT (enterprise-scope, reads all orgs), stored in
-Key Vault (`useKeyVault=true`). The **CSV upload stays as a backfill/fallback**. Full design:
-`docs/specs/copilot-billing-api-ingestion.md`; validated facts in the `copilot-billing-api` note.
+(per `?user=` alone per day — GitHub 400s on `user`+`organization` together; org comes from the
+seat mapping) and feeds it through `copilot.transform()` — so API rows map to the canonical
+schema and dedupe against CSV rows identically. Triggers: an **in-process nightly scheduler**
+(`AEUF_NIGHTLY_SYNC_ENABLED`; the app schedules itself — no external trigger, no shared secret,
+no Easy-Auth exclusion — safe because it is the sole DuckDB writer with `maxReplicas=1`), and
+on-demand from Admin → Identity sync. Token: classic `manage_billing:enterprise` PAT
+(enterprise-scope, reads all orgs), in Key Vault, read via a live KV reference. The **CSV upload
+stays as a backfill/fallback**. Full design: `docs/specs/copilot-billing-api-ingestion.md`;
+validated facts in the `copilot-billing-api` note.
 
 ### 2. Claude Code via `ccusage --json` (per user)
 

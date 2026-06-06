@@ -79,23 +79,23 @@ PAT can read it — written defensively with the DB fallback.]**
   account** (not a person). Enterprise slug `acme-enterprise`.
 - **Storage:** Azure **Key Vault** secret, referenced by the Container App as env
   `AEUF_GITHUB_ADMIN_TOKEN` via the app's system-assigned managed identity
-  (`Key Vault Secrets User`). The nightly trigger is GitHub Actions hitting the app, so only
-  the app needs the token. Code reads the env — KV vs inline is an infra detail.
-- Infra (bicep): a Key Vault, RBAC role assignment for the CA identity, the secret as a
-  `keyVaultUrl` reference. Operational: a human/service puts the PAT in KV (one-time + rotation).
+  (`Key Vault Secrets User`). Only the app needs the token. Code reads the env.
+- Infra: a Key Vault, an RBAC role assignment for the CA identity, the secret as a
+  `keyVaultUrl` reference. Operational: a human/service puts the PAT in KV (one-time +
+  rotation via `az keyvault secret set`, no redeploy).
 
 ## Triggers
 
 The **app is the sole DuckDB writer** (the store is on an SMB-mounted Azure File, where
-DuckDB's advisory locks are unreliable across processes). So both triggers run the
-ingestion *in the app process* — no separate job opens the DB.
+DuckDB's advisory locks are unreliable across processes), and it is always-on
+(`minReplicas=1`) and holds the token from KV. So it **schedules itself** — no external
+trigger, no shared secret, no Easy-Auth exclusion.
 
-1. **Nightly cron** — a **GitHub Actions** scheduled workflow
-   (`.github/workflows/copilot-billing-sync.yml`, `0 17 * * *`) that POSTs
-   `/internal/cron/copilot-billing` with the `X-Cron-Secret` header. The endpoint is
-   excluded from Easy Auth and gated by a constant-time secret compare (fails closed when
-   `AEUF_CRON_SECRET` is unset). The **app** fetches + writes. Needs repo var
-   `AEUF_APP_URL` + repo secret `AEUF_CRON_SECRET`.
+1. **Nightly (in-process scheduler)** — a background asyncio task started in the app
+   (`AEUF_NIGHTLY_SYNC_ENABLED=true`) fires daily at `AEUF_NIGHTLY_SYNC_HOUR_UTC` (default
+   17:00 UTC), syncing yesterday. On startup it catches up any days missed while the app
+   was down (bounded). The blocking ingestion runs in a worker thread. Nothing outside the
+   app can invoke it. (Safe because `maxReplicas=1` → exactly one scheduler instance.)
 2. **On-demand admin** — `POST /api/admin/sync/copilot-billing` (admin-gated) with optional
    `{day}`; a button on `admin.html` (Admin → Identity sync). Same in-process ingestion.
 
@@ -131,28 +131,27 @@ Kept as a backfill/fallback path (historical months, or if the API is unavailabl
 2. `src/aeuf/tools/sync_copilot_billing.py` — CLI for local/backfill runs (`--enterprise`,
    `--day`, `--token-env`, `--db`, `--sync-licence-count`).
 3. `design_app/server.py` — shared `_run_copilot_billing_sync` + `POST /api/admin/sync/copilot-billing`
-   (admin-gated) + `POST /internal/cron/copilot-billing` (secret-gated, Easy-Auth-excluded).
+   (admin-gated) + the in-process nightly scheduler (`_nightly_scheduler_loop`, gated by
+   `AEUF_NIGHTLY_SYNC_ENABLED`).
 4. `design_app/static/admin.html` — "Copilot billing API sync" button + result.
-5. `infra/main.bicep` (+ param file) — Key Vault, RBAC for CA identity, github-admin-token as
-   a KV reference, `AEUF_GITHUB_ENTERPRISE_SLUG` + `AEUF_CRON_SECRET` env, and the cron path
-   added to Easy Auth `excludedPaths`. All gated behind default-off params.
-6. `.github/workflows/copilot-billing-sync.yml` — nightly scheduler → the internal endpoint.
-6. Tests (`tests/test_github_billing.py`) — stubbed transport: fetch shape, sku
-   normalisation, item→canonical via `copilot.transform`, idempotent upsert, seat fallback.
-7. `AGENTS.md` — note the API as the primary ingest, CSV as fallback; operational runbook.
+5. `src/aeuf/core/nightly.py` — pure scheduler helpers (schedule math, catch-up days), tested.
+6. `infra/main.bicep` (+ param file) — Key Vault, RBAC for CA identity, github-admin-token as
+   a KV reference, `AEUF_GITHUB_ENTERPRISE_SLUG` + `AEUF_NIGHTLY_SYNC_ENABLED` env. The
+   bicepparam defaults reflect the deployed reality (KV on) so deploy.sh preserves it.
+7. Tests — `test_github_billing.py` (stubbed transport), `test_nightly.py` (schedule helpers).
+8. `AGENTS.md` — note the API as the primary ingest, CSV as fallback; operational runbook.
 
 ## Operational runbook (post-merge)
 
 1. Create the service-account classic PAT (`manage_billing:enterprise`, SSO-authorized for
-   `acme-enterprise`).
-2. **Enabling deploy (seed the KV secret IN THE SAME deploy, or the revision breaks).** The
-   Container App reads `github-admin-token` via a *live* KV reference, so the KV secret must
-   exist before the new revision starts. Deploy with:
-   `AEUF_USE_KEY_VAULT=true`, `AEUF_GITHUB_ADMIN_TOKEN=<the PAT>` (seeds the KV secret on this
-   deploy), `AEUF_GITHUB_ENTERPRISE_SLUG=acme-enterprise`, `AEUF_CRON_SECRET=<random>`.
-   (Alternatively pre-create the `github-admin-token` secret in the vault, then deploy.)
-   Rotate later by updating the KV secret directly — no redeploy.
-3. In GitHub repo settings: set variable `AEUF_APP_URL` (the app FQDN) and secret
-   `AEUF_CRON_SECRET` (== the app's) so the nightly workflow can call the internal endpoint.
-4. Trigger once from Admin → Identity sync ("Copilot billing API sync") to backfill the
-   current month; confirm the dashboard matches GitHub. The nightly workflow keeps it current.
+   `acme-enterprise`), long/no expiry.
+2. **Put the PAT in Key Vault** (CLI, never a web page):
+   `az keyvault secret set --vault-name aeuf-kv-<rg-hash> --name github-admin-token --value <PAT>`.
+   The Container App reads it via a *live* KV reference (system identity → Key Vault Secrets
+   User); the secret must exist before the revision starts. Rotate by re-running this — no redeploy.
+3. **Enable the env** (targeted `az containerapp` update, or a bicep deploy with
+   `AEUF_USE_KEY_VAULT=true` which the param defaults now reflect):
+   `AEUF_GITHUB_ADMIN_TOKEN=secretref:github-admin-token`, `AEUF_GITHUB_ENTERPRISE_SLUG=acme-enterprise`,
+   `AEUF_NIGHTLY_SYNC_ENABLED=true`.
+4. Confirm token-free sync from Admin → Identity sync ("Copilot billing API sync", token field
+   blank), reconciling one overlapping day to the CSV. The in-process scheduler then runs nightly.

@@ -8,7 +8,7 @@ data.js consumes AEUF_BOOT instead of generating fake data.
 """
 from __future__ import annotations
 
-import hmac
+import asyncio
 import json
 import logging
 import os
@@ -16,7 +16,7 @@ import re
 import statistics
 import time
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, get_args
 
@@ -71,6 +71,12 @@ from aeuf.core.identity import (
     ensure_identity_schema,
     record_ingest_run,
     upsert_user,
+)
+from aeuf.core.nightly import (
+    catchup_days,
+    nightly_enabled,
+    nightly_hour_utc,
+    seconds_until_hour,
 )
 from aeuf.core.normalise import normalise
 from aeuf.core.patterns import Severity, detect_patterns
@@ -2132,29 +2138,84 @@ def admin_sync_copilot_billing(request: Request, req: CopilotBillingSyncRequest)
     return JSONResponse(result, status_code=200 if result.get("status") in ("success", "partial") else 500)
 
 
-@app.post("/internal/cron/copilot-billing")
-@limiter.limit("6/hour")
-def cron_sync_copilot_billing(request: Request, req: CopilotBillingSyncRequest) -> JSONResponse:
-    """Nightly cron entrypoint. Excluded from Easy Auth (infra `excludedPaths`) and
-    gated by a shared secret in the `X-Cron-Secret` header (must equal AEUF_CRON_SECRET;
-    fails closed if the secret is unset). Keeps the app as the sole DB writer — the
-    scheduler just triggers; the app does the fetch + write. Never accepts a body token."""
-    expected = os.environ.get("AEUF_CRON_SECRET")
-    provided = request.headers.get("X-Cron-Secret", "")
-    if not expected or not hmac.compare_digest(provided, expected):
-        return JSONResponse({"error": "forbidden"}, status_code=403)
-    enterprise = req.enterprise or os.environ.get("AEUF_GITHUB_ENTERPRISE_SLUG")
+# ── In-process nightly Copilot billing sync ─────────────────────────────────
+# No external trigger, no cron secret, no Easy-Auth exclusion: the app is always-on
+# (minReplicas=1), the sole DuckDB writer, and reads the token from Key Vault, so it
+# schedules itself. Gated by AEUF_NIGHTLY_SYNC_ENABLED.
+def _last_synced_day(conn: duckdb.DuckDBPyConnection) -> date | None:
+    """Most recent day with a successful/partial ai_credit sync (from billing_sync_log)."""
+    try:
+        row = conn.execute(
+            "SELECT max(CAST(period AS DATE)) FROM billing_sync_log "
+            "WHERE kind = 'ai_credit_day' AND status IN ('success', 'partial')"
+        ).fetchone()
+        return row[0] if row and row[0] else None
+    except Exception:  # noqa: BLE001 — table may not exist on a fresh DB
+        return None
+
+
+def _nightly_sync_one(day: date) -> dict:
+    """Run one day's sync in-process (the app is the sole writer)."""
+    enterprise = os.environ.get("AEUF_GITHUB_ENTERPRISE_SLUG")
     token = os.environ.get("AEUF_GITHUB_ADMIN_TOKEN")
     if not enterprise or not token:
-        return JSONResponse({"error": "server not configured (need AEUF_GITHUB_ENTERPRISE_SLUG + AEUF_GITHUB_ADMIN_TOKEN)"}, status_code=500)
-    try:
-        day = _resolve_sync_day(req.day)
-    except ValueError:
-        return JSONResponse({"error": f"bad day {req.day!r}"}, status_code=400)
-    result = _run_copilot_billing_sync(
-        token=token, enterprise=enterprise, day=day, sync_licence_count=req.sync_licence_count,
-    )
-    return JSONResponse(result, status_code=200 if result.get("status") in ("success", "partial") else 500)
+        return {"status": "error", "day": day.isoformat(),
+                "error": "AEUF_GITHUB_ENTERPRISE_SLUG / AEUF_GITHUB_ADMIN_TOKEN not set"}
+    return _run_copilot_billing_sync(token=token, enterprise=enterprise, day=day)
+
+
+async def _nightly_scheduler_loop() -> None:
+    """Daily at AEUF_NIGHTLY_SYNC_HOUR_UTC: sync yesterday, after catching up any days
+    missed while the app was down. The blocking ingestion runs in a thread so the event
+    loop stays free."""
+    hour = nightly_hour_utc()
+    log.info("nightly copilot sync scheduler started (fires %02d:00 UTC)", hour)
+    try:  # startup catch-up (bounded)
+        conn = _get_conn()
+        try:
+            last = _last_synced_day(conn)
+        finally:
+            conn.close()
+        for day in catchup_days(last, datetime.now(UTC).date()):
+            log.info("nightly catch-up %s: %s", day, await asyncio.to_thread(_nightly_sync_one, day))
+    except Exception as e:  # noqa: BLE001 — never let catch-up kill the loop
+        log.warning("nightly catch-up failed: %s", e)
+    while True:
+        await asyncio.sleep(seconds_until_hour(hour, datetime.now(UTC)))
+        day = datetime.now(UTC).date() - timedelta(days=1)
+        try:
+            log.info("nightly sync %s: %s", day, await asyncio.to_thread(_nightly_sync_one, day))
+        except Exception as e:  # noqa: BLE001
+            log.warning("nightly sync %s failed: %s", day, e)
+
+
+def _log_scheduler_exit(task: asyncio.Task) -> None:
+    """Surface a silent scheduler death: a create_task'd loop that raises otherwise only
+    logs on GC, and the nightly would stop with no signal."""
+    if task.cancelled():
+        return  # expected on shutdown
+    exc = task.exception()
+    if exc is not None:
+        log.error("nightly scheduler task crashed: %r", exc)
+    else:
+        log.warning("nightly scheduler task exited unexpectedly (the loop should run forever)")
+
+
+@app.on_event("startup")
+async def _start_nightly_scheduler() -> None:
+    if not nightly_enabled():
+        log.info("nightly copilot sync disabled (set AEUF_NIGHTLY_SYNC_ENABLED=true to enable)")
+        return
+    task = asyncio.create_task(_nightly_scheduler_loop())
+    task.add_done_callback(_log_scheduler_exit)
+    app.state.nightly_task = task
+
+
+@app.on_event("shutdown")
+async def _stop_nightly_scheduler() -> None:
+    task = getattr(app.state, "nightly_task", None)
+    if task:
+        task.cancel()
 
 
 @app.get("/api/admin/sync/github-identities/log", dependencies=[Depends(require_admin)])
