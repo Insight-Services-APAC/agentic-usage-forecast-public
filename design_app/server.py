@@ -682,6 +682,55 @@ def build_bootstrap_data(
             break
 
         # ───────────────────────────────────────────────────────────────────
+        # Forecaster anchor — the LAST COMPLETE calendar month's real usage + bill, so the
+        # forecaster projects forward from a closed month (not mid-month flux or a window-
+        # mismatched run-rate that inflated seats). Reuses the reconciled compute_bill so the
+        # baseline bill == the real invoice. Carries per-user spend (tool-by-tool ULB caps) and
+        # the observed Claude mix (observation-based optimisation savings).
+        # ───────────────────────────────────────────────────────────────────
+        _fc_period = last_complete_period or (all_periods[0]["period"] if all_periods else None)
+        forecast_baseline = None
+        if _fc_period:
+            _fb_start, _fb_end = period_bounds(_fc_period)
+            _fb_bill = billing_to_dict(compute_bill(conn, period_start=_fb_start, period_end=_fb_end))
+            _fb_users = [
+                {"user_key": r[0], "name": r[1], "copilot": float(r[2] or 0), "claude": float(r[3] or 0)}
+                for r in conn.execute(
+                    "SELECT canonical_user_key, MAX(display_name) AS nm, "
+                    "SUM(CASE WHEN vendor='copilot' THEN native_cost_usd ELSE 0 END) AS cp, "
+                    "SUM(CASE WHEN vendor='claude-code' THEN native_cost_usd ELSE 0 END) AS cc "
+                    "FROM unified_user_costs WHERE event_date BETWEEN ? AND ? "
+                    "GROUP BY canonical_user_key HAVING (cp + cc) > 0 ORDER BY (cp + cc) DESC",
+                    [_fb_start, _fb_end],
+                ).fetchall()
+            ]
+            _op = conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN lower(model) LIKE '%opus%' THEN native_cost_usd ELSE 0 END),0), "
+                "COALESCE(SUM(native_cost_usd),0), COALESCE(SUM(output_tokens),0), "
+                "COALESCE(SUM(input_tokens),0)+COALESCE(SUM(output_tokens),0)"
+                "+COALESCE(SUM(cache_read_tokens),0)+COALESCE(SUM(cache_creation_tokens),0), "
+                "COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0) "
+                "FROM events WHERE vendor='claude-code' AND event_date BETWEEN ? AND ?",
+                [_fb_start, _fb_end],
+            ).fetchone()
+            _cc_spend, _tok = float(_op[1] or 0), float(_op[3] or 0)
+            _out, _cr, _cc_tok = float(_op[2] or 0), float(_op[4] or 0), float(_op[5] or 0)
+            _inp = max(0.0, _tok - _out - _cr - _cc_tok)
+            forecast_baseline = {
+                "period": _fc_period,
+                "billing": _fb_bill,
+                "users": _fb_users,
+                "claude_mix": {
+                    "opus_spend":     float(_op[0] or 0),
+                    "total_spend":    _cc_spend,
+                    "opus_share":     (float(_op[0] or 0) / _cc_spend) if _cc_spend else 0.0,
+                    "output_share":   (_out / _tok) if _tok else 0.0,
+                    "cache_hit":      (_cr / (_inp + _cr)) if (_inp + _cr) else 0.0,
+                    "cache_rw_ratio": (_cc_tok / _cr) if _cr else 0.0,
+                },
+            }
+
+        # ───────────────────────────────────────────────────────────────────
         # GitHub-tool parity aggregates. Match the views in GitHub's premium-
         # request billing preview so admins can see the same numbers without
         # bouncing tabs. See research note + the screenshots in the PR body.
@@ -920,6 +969,7 @@ def build_bootstrap_data(
                 "cc_users":       cc_users,
             },
             "billing":          billing,
+            "forecast_baseline": forecast_baseline,
             "overage":          overage,
             # Re-homed from the retired Streamlit upload page: warn (in the UI)
             # when the events store predates the current identity hash scheme.

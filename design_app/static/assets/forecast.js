@@ -139,5 +139,67 @@
     return out;
   }
 
-  window.AEUFForecast = { forecast, perOptImpact, billingForecast, PLAN_PRICE };
+  // ── v2: anchored on the server's forecast_baseline (last complete month) ──
+
+  // Observation-based optimisation savings (fraction of Claude spend), derived from the last
+  // month's observed mix. A lever returns ~0 when you're already optimised on it — so we never
+  // suggest a saving that isn't physically there (e.g. R4 on already-tight output).
+  function observedSavings(mix) {
+    const m = mix || {};
+    const cl = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+    const opus = m.opus_share || 0, hit = m.cache_hit || 0, rw = m.cache_rw_ratio || 0, out = m.output_share || 0;
+    return {
+      R1: opus * 0.5 * 0.8,                          // reroute ~half the Opus → save ~80% on it
+      R2: 0.15 * cl((0.80 - hit) / 0.80, 0, 1),      // poor cache-hit → room; excellent → ~0
+      R3: 0.10 * cl(rw / 0.30, 0, 1),                // cache churn → room; tight → ~0
+      R4: 0.07 * cl((out - 0.05) / 0.15, 0, 1),      // verbose output → room; tight → ~0
+      R5: 0.07 * cl(opus / 0.50, 0, 1),              // effort discipline (Opus-share proxy)
+      R6: 0.05,                                       // /clear — behavioural, not measurable from aggregates
+    };
+  }
+
+  // Correct UBB bill from per-vendor MONTHLY inference, using the baseline's reconciled seat +
+  // pool config. Seats are FIXED (never scaled by usage). Copilot overage = max(0, credits −
+  // pool) × $0.01. Claude = all token (= its inference). Everything × the horizon's months.
+  function billFromInference(cpMonthlyInf, ccMonthlyInf, fb, months) {
+    const v = (fb && fb.billing && fb.billing.vendors) || {};
+    const cpV = v.copilot, fbMonths = (fb && fb.billing && fb.billing.months) || 1;
+    const cpSeatMo = cpV ? (cpV.licence_fee_usd / fbMonths) : 0;
+    const cpPoolMo = cpV ? (cpV.aics_included / fbMonths) : 0;
+    // Credits per inference-$ from the OBSERVED month — matches compute_bill's billing basis
+    // (actual ai-credit quantity in the credit era; native_cost/rate before it). A flat 1/$0.01
+    // would overstate credits ~22% in the credit era (the quantity-vs-aic_* lesson), so scale by
+    // the month's real aics_consumed/inference ratio. Exact at baseline.
+    const cpInfMo = cpV ? (cpV.inference_cost_usd / fbMonths) : 0;
+    const creditsPerDollar = (cpV && cpInfMo > 0) ? (cpV.aics_consumed / fbMonths) / cpInfMo : 100;
+    const cpCreditsMo = cpMonthlyInf * creditsPerDollar;
+    const cpOverageMo = Math.max(0, cpCreditsMo - cpPoolMo) * 0.01;
+    const copilotTotal = (cpSeatMo + cpOverageMo) * months;
+    const claude = ccMonthlyInf * months;
+    return {
+      total: copilotTotal + claude, seat: cpSeatMo * months, overage: cpOverageMo * months,
+      claude, copilot_total: copilotTotal,
+      cp_credits_monthly: cpCreditsMo, cp_pool_monthly: cpPoolMo,
+      cp_pool_util: cpPoolMo > 0 ? cpCreditsMo / cpPoolMo : 0,
+    };
+  }
+
+  // Tool-by-tool budget caps on the last month's per-user spend. Claude: every $ over the cap is
+  // saved (all billable). Copilot: pool-aware — capping per-user $ lowers credits, which only
+  // saves money by reducing OVERAGE (within pool → $0). Returns adjusted monthly per-vendor inf.
+  function applyCaps(users, claudeCap, copilotCap) {
+    let cp = 0, cc = 0, claudeSaved = 0, claudeBlocked = 0, cpBlocked = 0;
+    for (const u of (users || [])) {
+      let uc = u.copilot || 0, uk = u.claude || 0;
+      if (claudeCap > 0 && uk > claudeCap) { claudeSaved += uk - claudeCap; uk = claudeCap; claudeBlocked++; }
+      if (copilotCap > 0 && uc > copilotCap) { uc = copilotCap; cpBlocked++; }
+      cp += uc; cc += uk;
+    }
+    return { cpMonthly: cp, ccMonthly: cc, claudeSaved, claudeBlocked, cpBlocked };
+  }
+
+  window.AEUFForecast = {
+    forecast, perOptImpact, billingForecast, PLAN_PRICE,
+    observedSavings, billFromInference, applyCaps,
+  };
 })();

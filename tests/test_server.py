@@ -919,6 +919,7 @@ def test_bootstrap_last_complete_period_excludes_current_calendar_month(
     calendar month. Copilot exports omit the in-flight month, so anchoring the
     dashboard to it would always show partial numbers."""
     from datetime import date
+
     from design_app import server as server_mod
     conn = server_mod._get_rw_conn()
     try:
@@ -942,6 +943,7 @@ def test_bootstrap_last_complete_none_when_only_current_month(
     """If the DB only has the current calendar month, last_complete is None —
     the client falls back to 'all periods' rather than redirecting to nothing."""
     from datetime import date
+
     from design_app import server as server_mod
     conn = server_mod._get_rw_conn()
     try:
@@ -1107,6 +1109,7 @@ def test_bootstrap_last_complete_skips_future_dated_periods(
     month is worse than the bug we fixed. Guards against a regression of the
     `>=` comparison flipping back to `!=` or `>`."""
     from datetime import date
+
     from design_app import server as server_mod
     conn = server_mod._get_rw_conn()
     try:
@@ -1465,3 +1468,59 @@ def test_default_period_is_last30_window(app_with_isolated_db):
     assert round(last30_cost, 2) == 110.0   # 70 + 40 — April 10 dropped out of the rolling window
     # explicit month + all are preserved end-to-end (plumbing intact)
     assert server_mod.build_bootstrap_data(period="2026-05")["period"]["current"] == "2026-05"
+
+
+# ── forecast_baseline — anchors on the last COMPLETE calendar month ──────────
+def _seed_fc_event(conn, *, date_, actor, vendor, cost, model="gpt-4o", qty=0.0,
+                   unit="requests", inp=0, out=0, cr=0, cc=0):
+    # Unique row hash from the row's identity so dedup doesn't drop distinct seeds.
+    rh = f"h{date_}-{actor}-{vendor}-{model}-{cost}"
+    conn.execute(
+        "INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [date_, actor, "org", None, None, vendor, "prod", "agent", model, "sku",
+         qty, unit, inp, out, cr, cc, cost, cost, None, False, "test", rh],
+    )
+
+
+def test_forecast_baseline_anchors_on_last_complete_month(app_with_isolated_db, monkeypatch):
+    """The forecaster baseline must use the last COMPLETE month (May here), skip the
+    in-flight current month (June), carry the reconciled bill, per-user spend, and observed mix."""
+    from datetime import date
+
+    from aeuf.core.store import connect
+    from design_app import server as server_mod
+
+    monkeypatch.setenv("AEUF_LICENSES_PATH", "data/licenses.yaml")
+    from aeuf.core.identity import upsert_user
+    conn = connect(server_mod.DB_PATH)
+    try:
+        upsert_user(conn, user_key="alice", display_name="Alice", vendor="copilot",
+                    actor_id="alice", plan_type="enterprise", practice="cto")
+        upsert_user(conn, user_key="bob", display_name="Bob", vendor="claude-code",
+                    actor_id="bob", plan_type="max20", practice="cto")
+        # May (complete): Copilot well under pool + Claude all-Opus.
+        _seed_fc_event(conn, date_=date(2026, 5, 10), actor="alice", vendor="copilot",
+                    cost=300.0, qty=30000.0, unit="requests")
+        _seed_fc_event(conn, date_=date(2026, 5, 12), actor="bob", vendor="claude-code",
+                    cost=500.0, model="claude-opus-4", out=1000, cr=900000, inp=1000)
+        # June (in-flight current month) — must be ignored for the anchor.
+        _seed_fc_event(conn, date_=date(2026, 6, 3), actor="alice", vendor="copilot",
+                    cost=40.0, qty=4000.0, unit="ai-credits")
+    finally:
+        conn.close()
+
+    boot = server_mod.build_bootstrap_data(period=None, today=date(2026, 6, 7))
+    fb = boot["forecast_baseline"]
+    assert fb is not None
+    assert fb["period"] == "2026-05"                      # skipped in-flight June
+    # Reconciled bill present, per vendor.
+    vendors = fb["billing"]["vendors"]
+    assert "copilot" in vendors and "claude-code" in vendors
+    # Copilot under pool → no overage; seat fee is fixed (not usage-scaled).
+    assert vendors["copilot"]["overage_cost_usd"] == 0
+    assert vendors["copilot"]["licence_fee_usd"] > 0
+    # Claude = all-token (bill == inference).
+    assert vendors["claude-code"]["usage_total_usd"] == pytest.approx(500.0, rel=0.05)
+    # Per-user rows for ULB; observed mix for optimisations (Opus-heavy here).
+    assert any(u["claude"] > 0 for u in fb["users"])
+    assert fb["claude_mix"]["opus_share"] > 0.9

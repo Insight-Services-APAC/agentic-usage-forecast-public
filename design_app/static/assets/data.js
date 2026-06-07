@@ -291,6 +291,7 @@
   window.AEUF = {
     PRACTICES, VENDORS, PLANS, MODELS, CAPABILITIES, USERS, WEEKS, PRACTICE_ROLLUP, PLAN_MIX,
     OPTIMISATIONS, DETECTIONS, SEVERITIES, UPLOADS, VENDOR_SPLIT, BILLING,
+    forecast_baseline: boot.forecast_baseline || null,
     capabilityFor, dominantSwappableFrontier,
     CUMULATIVE_AIC, POOL_THRESHOLD, SPEND_INSIGHTS, ORGANIZATIONS, PRODUCTS,
     BOOT: { data_freshness: FRESHNESS, period: PERIOD },

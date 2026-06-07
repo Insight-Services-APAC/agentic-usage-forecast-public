@@ -285,13 +285,17 @@
         </div>
 
         <div class="ctrl-section">
-          <div class="lbl">Per-user budget cap (ULB)</div>
+          <div class="lbl">Per-user budget caps (tool-by-tool)</div>
           <div class="mix-display">
-            <span class="left">Cap $<span id="ulb-val">0</span>/user/mo</span>
-            <span class="right" style="color: var(--success);"><span id="ulb-blocked">0</span> users blocked</span>
+            <span class="left">Claude $<span id="claude-cap-val">0</span>/user/mo</span>
           </div>
-          <input type="range" min="0" max="500" step="10" value="0" class="slider mt-3" id="ulb-slider">
-          <div class="hint">Caps each user's monthly spend at this $ figure. <strong>0 = no cap.</strong> Concept lifted from the MIT-licensed UBB-BVA (vendor/UBB-BVA/).</div>
+          <input type="range" min="0" max="1000" step="25" value="0" class="slider mt-2" id="claude-cap-slider">
+          <div class="mix-display mt-3">
+            <span class="left">Copilot $<span id="copilot-cap-val">0</span>/user/mo</span>
+          </div>
+          <input type="range" min="0" max="2000" step="50" value="0" class="slider mt-2" id="copilot-cap-slider">
+          <div class="mix-display mt-2"><span class="right" style="color: var(--success);"><span id="ulb-blocked">no caps</span></span></div>
+          <div class="hint"><strong>Claude</strong> is all-token, so a cap saves directly. <strong>Copilot</strong> draws on a shared pool already paid via seats — a cap only saves by cutting overage, so under-pool it's $0 (and you'd want a HIGH cap to use the paid-for headroom). 0 = no cap.</div>
         </div>
 
         <div class="ctrl-section">
@@ -340,105 +344,86 @@
       userKey: initialUserKey,
       horizon: 90,
       copilotShare: 0.5,                   // recomputed from baseline below
-      opts: {},                            // code → savings fraction (when active)
-      ulbUsd: 0,                           // per-user monthly budget cap; 0 = off
+      opts: {},                            // code → on/off (savings value is observation-derived)
+      claudeCap: 0,                        // per-user monthly $ cap for Claude (0 = off)
+      copilotCap: 0,                       // per-user monthly $ cap for Copilot (0 = off)
       vendorDiffMounted: false,
     };
 
-    // Apply the ULB cap to a list of users. Returns the per-user effective
-    // monthly spend (cp + cc summed), users-blocked count, and $ protected
-    // (the sum of (actual - cap) across blocked users). Math lifted from the
-    // MIT-licensed UBB-BVA's simulator.js (vendor/UBB-BVA/).
-    function applyULB(users, cap) {
-      let cpSum = 0, ccSum = 0, blocked = 0, protectedUsd = 0;
-      const months = dataMonths;
-      for (const u of users) {
-        const cpM = (u.spend_copilot || 0) / months;
-        const ccM = (u.spend_cc || 0) / months;
-        const monthly = cpM + ccM;
-        if (cap > 0 && monthly > cap) {
-          // Cap proportionally across vendors so the mix ratio is preserved.
-          const ratio = monthly > 0 ? cap / monthly : 0;
-          cpSum += cpM * ratio;
-          ccSum += ccM * ratio;
-          blocked += 1;
-          protectedUsd += (monthly - cap);
-        } else {
-          cpSum += cpM;
-          ccSum += ccM;
-        }
-      }
-      return { cp30: cpSum, cc30: ccSum, blocked, protectedUsd };
-    }
+    // ─── FB-anchored baseline (server-computed last complete month) ───
+    // The forecaster projects from the last COMPLETE calendar month's real usage + reconciled
+    // bill (AEUF_BOOT.forecast_baseline), so the baseline equals the real invoice. Org-wide.
+    const FB = A.forecast_baseline || null;
+    const fbV = (FB && FB.billing && FB.billing.vendors) || {};
+    const fbMonths = (FB && FB.billing && FB.billing.months) || 1;
+    const fbObserved = F.observedSavings((FB && FB.claude_mix) || {});  // R-code → observed savings
 
-    // ─── Build baseline based on scope ───
-    // cp30/cc30 are normalised 30-day inference rates. Compute by dividing
-    // the observed spend by the data window's length in months (from BILLING).
-    const dataMonths = (A.BILLING && A.BILLING.months) ? A.BILLING.months : 1.0;
-    // PURE baseline — today's actual mix, no policy applied. Cards labelled
-    // "Baseline · today's mix" use this. The ULB cap belongs in the scenario
-    // path, NOT here — otherwise the cap's savings get hidden inside the
-    // baseline and the user can't see what the cap is buying them.
     function baseline() {
       if (state.scope === "user") {
         const u = A.userById(state.userKey);
-        const plans = u.plan_cc ? { [u.plan_cc]: 1 } : {};
-        const cpUsers = u.vendors.includes("copilot") ? 1 : 0;
-        const ccUsers = u.vendors.includes("claude-code") ? 1 : 0;
-        const cp30 = (u.spend_copilot || 0) / dataMonths;
-        const cc30 = (u.spend_cc || 0) / dataMonths;
-        return {
-          cp30, cc30, plans, cpUsers, ccUsers, total30: cp30 + cc30, user: u,
-          users: [u],
-        };
-      } else {
-        const pid = AEUFShell.getPractice();
-        const us = pid === "all" ? A.USERS : A.USERS.filter(u => u.practice_id === pid);
-        const cp30 = us.reduce((s, u) => s + (u.spend_copilot || 0), 0) / dataMonths;
-        const cc30 = us.reduce((s, u) => s + (u.spend_cc || 0), 0) / dataMonths;
-        const plans = {};
-        us.forEach(u => { if (u.plan_cc) plans[u.plan_cc] = (plans[u.plan_cc] || 0) + 1; });
-        const cpUsers = us.filter(u => u.vendors.includes("copilot")).length;
-        const ccUsers = us.filter(u => u.vendors.includes("claude-code")).length;
-        return {
-          cp30, cc30, plans, cpUsers, ccUsers, total30: cp30 + cc30, users: us,
-        };
+        const fu = ((FB && FB.users) || []).find(x => x.user_key === state.userKey) || { copilot: 0, claude: 0 };
+        const cp30 = (fu.copilot || 0) / fbMonths, cc30 = (fu.claude || 0) / fbMonths;
+        return { cp30, cc30, plans: (u && u.plan_cc) ? { [u.plan_cc]: 1 } : {},
+                 cpUsers: (u && u.vendors.includes("copilot")) ? 1 : 0,
+                 ccUsers: (u && u.vendors.includes("claude-code")) ? 1 : 0,
+                 total30: cp30 + cc30, user: u, users: [fu] };
       }
-    }
-
-    // POST-ULB baseline — what the scenario path uses as its starting point
-    // before applying mix shift + optimisations. Surfaces ULB stats (blocked
-    // users count, $/mo protected) so the rail readout stays accurate.
-    function postUlbBaseline(b) {
-      const ulb = applyULB(b.users || [], state.ulbUsd);
-      return {
-        cp30: ulb.cp30, cc30: ulb.cc30,
-        ulbBlocked: ulb.blocked, ulbProtectedUsd: ulb.protectedUsd,
-      };
+      const users = (FB && FB.users) || [];
+      const cp30 = users.reduce((s, u) => s + (u.copilot || 0), 0) / fbMonths;
+      const cc30 = users.reduce((s, u) => s + (u.claude || 0), 0) / fbMonths;
+      return { cp30, cc30, plans: {},
+               cpUsers: fbV.copilot ? fbV.copilot.licence_count : 0,
+               ccUsers: users.filter(u => (u.claude || 0) > 0).length,
+               total30: cp30 + cc30, users };
     }
 
     function selected() {
+      // Each active R-code's savings fraction is OBSERVATION-derived from last month's mix — a
+      // lever shows ~0 when you're already optimised on it (never suggest savings that aren't there).
       return A.OPTIMISATIONS.filter(o => state.opts[o.code] != null)
         .map(o => ({ code: o.code, label: o.label, savings: state.opts[o.code], applies: o.applies }));
     }
 
+    // Tool-by-tool caps on last month's per-user spend (months-normalised). Claude cap saves
+    // directly (all billable); Copilot cap only saves by reducing overage (pool-aware, in billFromInference).
+    function capsResult(b) {
+      const monthlyUsers = (b.users || []).map(u => ({
+        copilot: (u.copilot || 0) / fbMonths, claude: (u.claude || 0) / fbMonths,
+      }));
+      return F.applyCaps(monthlyUsers, state.claudeCap, state.copilotCap);
+    }
+
     function compute() {
-      const b = baseline();                        // PURE — no policy applied
-      const postUlb = postUlbBaseline(b);          // post-cap, pre-mix, pre-opts
-      // Forecast's "baseline" input is the scenario STARTING POINT for mix +
-      // opts. We pass the post-ULB rates so mix/opts compound on top of the
-      // cap. The PURE baseline is kept separately for the bill cards' "today"
-      // column so the user can see what the cap is saving.
-      const fc = F.forecast({
-        baselineCopilot30d: postUlb.cp30, baselineCc30d: postUlb.cc30,
-        ccUserCount: b.ccUsers, ccPlanCounts: b.plans,
-        copilotUserCount: b.cpUsers, horizonDays: state.horizon,
-        copilotShare: state.copilotShare, selected: selected(),
-      });
-      // Stash ULB stats on b so render() can surface them.
-      b.ulbBlocked = postUlb.ulbBlocked;
-      b.ulbProtectedUsd = postUlb.ulbProtectedUsd;
-      b.postUlb = postUlb;
+      const b = baseline();
+      const caps = capsResult(b);
+      const sel = selected();
+      const months = state.horizon / 30;
+      // Multiplicative optimisation compounding, per vendor.
+      const frac = (vendor) => sel
+        .filter(o => o.applies === vendor || o.applies === "all")
+        .reduce((m, o) => m * (1 - Math.max(0, Math.min(o.savings, 1))), 1);
+      const ccFrac = frac("claude-code"), cpFrac = frac("copilot");
+      // Scenario per-vendor monthly inference: caps (per-user) → mix as a DELTA from the baseline
+      // ratio (so a cap isn't diluted at the default mix) → optimisations (Claude). b.cp30/cc30
+      // stays the uncapped "today" column.
+      const origTotal = b.cp30 + b.cc30;
+      const baseShare = origTotal > 0 ? b.cp30 / origTotal : 0.5;
+      const shift = (state.copilotShare - baseShare) * origTotal;   // + = route work to Copilot
+      let scCp = Math.max(0, caps.cpMonthly + shift);
+      let scCc = Math.max(0, caps.ccMonthly - shift);
+      const scenarioMixCc = scCc;                                    // post-mix, pre-opt
+      scCp *= cpFrac; scCc *= ccFrac;
+      b.caps = caps;
+      const fc = {
+        months,
+        baselineCopilot30d: b.cp30, baselineCc30d: b.cc30,
+        scenarioCopilot30d: scCp, scenarioCc30d: scCc,
+        scenarioMixCopilot: caps.cpMonthly + shift, scenarioMixCc,
+        baselineApi: (b.cp30 + b.cc30) * months,
+        scenarioApi: (scCp + scCc) * months,
+        cpSavings: 1 - cpFrac, ccSavings: 1 - ccFrac,
+        copilotShare: state.copilotShare,
+      };
       return { b, fc };
     }
 
@@ -484,17 +469,15 @@
       document.getElementById("mix-slider").value = cpPct;
       document.getElementById("mix-slider").style.setProperty("--p", cpPct + "%");
 
-      // ULB display — blocked users + $ protected. The protected $ is the
-      // baseline-pre-cap minus baseline-post-cap, summed across blocked users.
+      // Cap readout — tool-by-tool. Claude saves directly (all billable); Copilot only via
+      // overage reduction (pool-aware), so under-pool it correctly shows no $ saved.
       const blockedEl = document.getElementById("ulb-blocked");
       if (blockedEl) {
-        if (state.ulbUsd > 0 && b.ulbBlocked > 0) {
-          blockedEl.textContent = `${b.ulbBlocked} blocked · ${A.fmtUsd(b.ulbProtectedUsd, 0)}/mo saved`;
-        } else if (state.ulbUsd > 0) {
-          blockedEl.textContent = "0 blocked";
-        } else {
-          blockedEl.textContent = "no cap";
-        }
+        const c = b.caps || {};
+        const parts = [];
+        if (state.claudeCap > 0) parts.push(`Claude ${c.claudeBlocked || 0} capped · ${A.fmtUsd(c.claudeSaved || 0, 0)}/mo saved`);
+        if (state.copilotCap > 0) parts.push(`Copilot ${c.cpBlocked || 0} capped (pool-aware)`);
+        blockedEl.textContent = parts.length ? parts.join(" · ") : "no caps";
       }
 
       // Scenario cards — current vs usage-based bill (the headline numbers),
@@ -511,20 +494,15 @@
       const transISO = (A.BILLING && A.BILLING.transition_date) || "2026-06-01";
       document.getElementById("transition-date").textContent = A.fmtDateAU(transISO);
 
-      // Per-vendor inference is what billingForecast needs — passing only the
-      // total (as we used to) hid the mix shift from the bill calc and made
-      // the slider a no-op on projected $ in/out.
-      const baselineBill = F.billingForecast({
-        vendorInferenceMonthly: { copilot: b.cp30, "claude-code": b.cc30 },
-        months: fc.months, billing: A.BILLING, userShare: 1.0,
-      });
-      const scenarioBill = F.billingForecast({
-        vendorInferenceMonthly: { copilot: fc.scenarioCopilot30d, "claude-code": fc.scenarioCc30d },
-        months: fc.months, billing: A.BILLING, userShare: 1.0,
-      });
+      // Correct UBB bill: FIXED seats + pool-aware Copilot overage + Claude all-token, anchored
+      // on the reconciled last-month baseline (billFromInference). Baseline column = uncapped
+      // "today"; scenario = after caps + mix + optimisations.
+      const baselineBill = F.billFromInference(b.cp30, b.cc30, FB, fc.months);
+      const scenarioBill = F.billFromInference(fc.scenarioCopilot30d, fc.scenarioCc30d, FB, fc.months);
+      const baselineInf  = (b.cp30 + b.cc30) * fc.months;
 
-      const dUsage     = scenarioBill.usage_total   - baselineBill.usage_total;
-      const dInference = fc.scenarioApi - fc.baselineApi;
+      const dUsage     = scenarioBill.total - baselineBill.total;
+      const dInference = fc.scenarioApi - baselineInf;
 
       function renderScenRow(elId, base, scen, delta) {
         document.getElementById(elId).innerHTML = `
@@ -538,17 +516,15 @@
             ${deltaPayload(delta, base)}
           </div>`;
       }
-      renderScenRow("scen-usage",     baselineBill.usage_total,    scenarioBill.usage_total,    dUsage);
-      renderScenRow("scen-inference", fc.baselineApi,              fc.scenarioApi,              dInference);
+      renderScenRow("scen-usage",     baselineBill.total, scenarioBill.total, dUsage);
+      renderScenRow("scen-inference", baselineInf,        fc.scenarioApi,     dInference);
 
-      // Decomposition line: total = seat fees + token overage. Surfaces the
-      // two halves of the UBB bill so the scenario reasoning is transparent.
-      const seatFees   = scenarioBill.licence_total || (scenarioBill.usage_total - (scenarioBill.overage_total || 0));
-      const overage    = scenarioBill.overage_total || (scenarioBill.usage_total - seatFees);
+      // Decomposition: total = fixed Copilot seats + Copilot overage above pool + Claude all-token.
       document.getElementById("scen-decomp").innerHTML =
-        `<strong>${A.fmtUsd(seatFees)}</strong> in seat fees ` +
-        `+ <strong>${A.fmtUsd(overage)}</strong> in token usage above the org-pooled allotment ` +
-        `= <strong style="color:var(--t-primary);">${A.fmtUsd(scenarioBill.usage_total)}</strong> total scenario bill.`;
+        `<strong>${A.fmtUsd(scenarioBill.seat)}</strong> Copilot seats (fixed) ` +
+        `+ <strong>${A.fmtUsd(scenarioBill.overage)}</strong> Copilot overage above pool ` +
+        `+ <strong>${A.fmtUsd(scenarioBill.claude)}</strong> Claude (all token) ` +
+        `= <strong style="color:var(--t-primary);">${A.fmtUsd(scenarioBill.total)}</strong> total scenario bill.`;
 
       // Vendor diff
       const diffHost = document.getElementById("vendor-diff");
@@ -585,13 +561,14 @@
           </tr>
         </tbody>`;
 
-      // Waterfall — start from API-equivalent baseline, apply mix, then each optimisation
+      // Waterfall — baseline inference → caps (mix re-routes at dollar parity so it doesn't
+      // change the TOTAL; the pre-opt delta is the caps' effect) → each optimisation.
       const baseApi = fc.baselineApi;
       const postMixApi = (fc.scenarioMixCopilot + fc.scenarioMixCc) * fc.months;
       const segments = [];
-      const mixDelta = baseApi - postMixApi;
-      if (Math.abs(mixDelta) > 1) {
-        segments.push({ code: "Mix shift", label: "Mix shift", saved: mixDelta }); // saved can be negative; waterfall handles sign
+      const capsDelta = baseApi - postMixApi;
+      if (Math.abs(capsDelta) > 1) {
+        segments.push({ code: "Caps", label: "Caps", saved: capsDelta }); // saved can be negative; waterfall handles sign
       }
       const optsApplied = selected();
       const optSegs = F.perOptImpact(fc.scenarioMixCc, optsApplied, state.horizon);
@@ -655,19 +632,17 @@
       const scenarioWeekly = (fc.scenarioCopilot30d + fc.scenarioCc30d) * 7 / 30;
       C.projection(document.getElementById("projection"), history, scenarioWeekly, state.horizon);
 
-      // Assumptions (UBB-only, no subscription billing modelled).
-      const billingV = A.BILLING.vendors || {};
-      const cpV = billingV.copilot;
-      const ccV = billingV["claude-code"];
+      // Assumptions + pool/vendor insight — last-month-anchored UBB model.
+      const fbCp = fbV.copilot;
+      const poolUtil = baselineBill.cp_pool_util || 0;
+      const headroom = Math.max(0, (baselineBill.cp_pool_monthly || 0) - (baselineBill.cp_credits_monthly || 0));
       document.getElementById("assumptions").innerHTML = `
-        <b>Run-rate basis</b>: 30 days of observed data scaled to ${state.horizon} day${state.horizon !== 1 ? 's' : ''} (${(state.horizon/30).toFixed(1)} months).
-        <b>Tool-mix slider</b> re-allocates the combined total at dollar parity — same work, different tool.
-        <b>Optimisations compound multiplicatively</b>: combined savings = 1 − Π(1 − sᵢ). R1–R6 apply to Claude Code only; Copilot's premium-request rate hides per-token economics.
-        <b>UBB total</b> = seat fees + max(0, projected AICs − pooled allotment) × $0.01.
-        ${cpV ? `<b>GitHub Copilot</b>: ${cpV.plan_label}, ${cpV.licence_count} seats × $${F.PLAN_PRICE.enterprise}/mo + org-pooled allotment of $${(cpV.pool_total_org_usd || 0).toLocaleString()}.` : ''}
-        ${ccV ? `<b>Claude Enterprise</b>: $0/seat + $0.01 per AI credit on ALL consumption (no included allotment).` : ''}
-        <b>Pool tiers</b>: promo $70/user (Jun–Aug 2026) → standard $39/user (from 1 Sep 2026).
-        <b>Not yet modelled</b>: time-varying usage curves, Anthropic 200k context tier surcharge, growth in user count over the forecast horizon.`;
+        <b>Basis</b>: the last COMPLETE month (${FB ? FB.period : "—"}) of real usage + the reconciled bill, projected to ${state.horizon} day${state.horizon !== 1 ? 's' : ''} (${(state.horizon/30).toFixed(1)} months) — not a mid-month run-rate.
+        <b>Copilot pool</b>: ${(poolUtil*100).toFixed(0)}% of the ${Math.round(baselineBill.cp_pool_monthly||0).toLocaleString()}-credit/mo pool used${headroom > 0 ? ` → ${Math.round(headroom).toLocaleString()} credits of paid-for headroom (no overage; a LOW Copilot cap would waste it — keep it high)` : ` → over pool, overage applies`}.
+        <b>Per-vendor</b>: Copilot seats are FIXED (${fbCp ? fbCp.licence_count : "—"} × $${F.PLAN_PRICE.enterprise}/mo) and usage within the pool is effectively free; Claude is $0/seat but every token is billable — so caps and routing bite on Claude, not on Copilot-under-pool.
+        <b>Tool-mix slider</b> routes work between vendors as a delta from today's mix; caps + optimisations are honoured underneath it.
+        <b>Optimisations</b> are observation-based: each R-code's saving comes from last month's actual mix (Opus share, output share, cache), so an already-optimised lever shows ~$0.
+        <b>Not yet modelled</b>: time-varying usage curves, the Anthropic 200k context tier surcharge, user-count growth, the Sep-2026 pool step-down ($70→$39/user).`;
 
       // R-card values
       renderOpts(b, fc);
@@ -763,7 +738,7 @@
       const months = state.horizon / 30;
       host.innerHTML = A.OPTIMISATIONS.map(o => {
         const active = state.opts[o.code] != null;
-        const sav = active ? state.opts[o.code] : o.default;
+        const sav = active ? state.opts[o.code] : (fbObserved[o.code] || 0);  // observed default
         // Independent dollar impact: apply this opt alone to Claude-Code post-mix base
         const ccBase = fc.scenarioMixCc * months;
         const impact = ccBase * sav;
@@ -794,8 +769,7 @@
           if (state.opts[code] != null) {
             delete state.opts[code];
           } else {
-            const o = A.OPTIMISATIONS.find(x => x.code === code);
-            state.opts[code] = o.default;
+            state.opts[code] = fbObserved[code] || 0;  // observation-derived default
           }
           render();
         });
@@ -841,7 +815,7 @@
           const recs = A.recommendedCodes(u);
           recs.forEach(c => {
             const o = A.OPTIMISATIONS.find(x => x.code === c);
-            if (o) state.opts[c] = o.default;
+            if (o) state.opts[c] = fbObserved[c] || 0;
           });
         }
         setInitialMix();
@@ -860,17 +834,21 @@
       });
     });
 
-    // ULB slider — per-user monthly budget cap. Same input/change split as
-    // mix slider so dragging stays smooth.
-    const ulb = document.getElementById("ulb-slider");
-    function liveUlbDisplay() {
-      const v = parseInt(ulb.value, 10);
-      state.ulbUsd = v;
-      ulb.style.setProperty("--p", (v / 5) + "%");  // 0-500 range
-      document.getElementById("ulb-val").textContent = v;
+    // Tool-by-tool caps — separate Claude + Copilot sliders (different billing mechanics).
+    const claudeCapEl = document.getElementById("claude-cap-slider");
+    const copilotCapEl = document.getElementById("copilot-cap-slider");
+    function liveCapDisplay() {
+      state.claudeCap = parseInt(claudeCapEl.value, 10);
+      state.copilotCap = parseInt(copilotCapEl.value, 10);
+      claudeCapEl.style.setProperty("--p", (state.claudeCap / 10) + "%");   // 0-1000
+      copilotCapEl.style.setProperty("--p", (state.copilotCap / 20) + "%"); // 0-2000
+      document.getElementById("claude-cap-val").textContent = state.claudeCap;
+      document.getElementById("copilot-cap-val").textContent = state.copilotCap;
     }
-    ulb.addEventListener("input", liveUlbDisplay);
-    ulb.addEventListener("change", render);
+    claudeCapEl.addEventListener("input", liveCapDisplay);
+    copilotCapEl.addEventListener("input", liveCapDisplay);
+    claudeCapEl.addEventListener("change", render);
+    copilotCapEl.addEventListener("change", render);
 
     // Mix slider — split into lightweight live update (during drag) and the
     // expensive render (on release). Render does 3 Plotly redraws + a full
@@ -892,11 +870,14 @@
     // Reset
     document.getElementById("reset-btn").addEventListener("click", () => {
       state.opts = {};
-      state.ulbUsd = 0;
-      const ulbEl = document.getElementById("ulb-slider");
-      ulbEl.value = 0;
-      ulbEl.style.setProperty("--p", "0%");
-      document.getElementById("ulb-val").textContent = "0";
+      state.claudeCap = 0;
+      state.copilotCap = 0;
+      for (const id of ["claude-cap-slider", "copilot-cap-slider"]) {
+        const el = document.getElementById(id);
+        if (el) { el.value = 0; el.style.setProperty("--p", "0%"); }
+      }
+      document.getElementById("claude-cap-val").textContent = "0";
+      document.getElementById("copilot-cap-val").textContent = "0";
       setInitialMix();
       render();
     });
@@ -917,7 +898,7 @@
       const recs = A.recommendedCodes(u);
       recs.forEach(c => {
         const o = A.OPTIMISATIONS.find(x => x.code === c);
-        if (o) state.opts[c] = o.default;
+        if (o) state.opts[c] = fbObserved[c] || 0;
       });
       setInitialMix();
       state.vendorDiffMounted = false;
@@ -977,7 +958,7 @@
       const recs = A.recommendedCodes(u);
       recs.forEach(c => {
         const o = A.OPTIMISATIONS.find(x => x.code === c);
-        if (o) state.opts[c] = o.default;
+        if (o) state.opts[c] = fbObserved[c] || 0;
       });
       // Visually set scope toggle
       document.getElementById("scope-toggle").querySelectorAll("button").forEach(x => x.classList.toggle("active", x.dataset.scope === "user"));
