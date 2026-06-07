@@ -60,14 +60,18 @@
          + `<option value="all"${sel("all")}>All periods</option>`;
   }
 
-  const LS_PRACTICE = "aeuf.practice";
   const LS_THEME    = "aeuf.theme";
   const LS_TWEAKS   = "aeuf.tweaks";
 
-  function getPractice() { return localStorage.getItem(LS_PRACTICE) || "all"; }
+  // Practice scope is PER-PAGE, not persisted: each tab opens at its own default (Users → you,
+  // Business Units → top-spend BU, Cost Analysis → org-wide) and never inherits a practice chosen
+  // on another tab. It stays in memory so switching the scope re-renders live within a page, but
+  // a navigation (full reload) resets it. (Theme + tweaks still persist via localStorage.)
+  let _practiceScope = "all";
+  function getPractice() { return _practiceScope; }
   function setPractice(v) {
-    localStorage.setItem(LS_PRACTICE, v);
-    window.dispatchEvent(new CustomEvent("aeuf:practice", { detail: v }));
+    _practiceScope = v || "all";
+    window.dispatchEvent(new CustomEvent("aeuf:practice", { detail: _practiceScope }));
   }
   function getTheme() {
     return localStorage.getItem(LS_THEME) || "light";

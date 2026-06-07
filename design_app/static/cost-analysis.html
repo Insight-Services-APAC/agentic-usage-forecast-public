@@ -165,16 +165,12 @@
       // are keyed by the UI id (e.g. "pr_cto"), so map slug → id first.
       const serverScope = (window.AEUF_BOOT && window.AEUF_BOOT.practice_scope) || null;
       const slugToId = Object.fromEntries((A.PRACTICES || []).map(p => [p.slug, p.id]));
-      const initialBu = serverScope ? (slugToId[serverScope] || serverScope) : AEUFShell.getPractice();
+      // Per-page scope: the server echoes ?practice= for THIS page (set when you change the
+      // dropdown below); otherwise org-wide. No cross-tab memory — practice is not persisted.
+      const initialBu = serverScope ? (slugToId[serverScope] || serverScope) : "all";
       buSel.value = initialBu;
-      // Persist back to localStorage so cross-page practice scope stays in sync.
-      if (serverScope && AEUFShell.getPractice() !== initialBu) {
-        // Set via localStorage directly (not setPractice) to avoid firing
-        // the change event that would re-render before initial render runs.
-        try { localStorage.setItem("aeuf.practice", initialBu); } catch (_) {}
-      }
       buSel.addEventListener("change", () => {
-        AEUFShell.setPractice(buSel.value);  // keep localStorage in sync
+        AEUFShell.setPractice(buSel.value);  // live within this page; URL ?practice= drives reload
         const url = new URL(location.href);
         if (buSel.value && buSel.value !== "all") {
           url.searchParams.set("practice", buSel.value);
