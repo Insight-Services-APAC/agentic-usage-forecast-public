@@ -161,8 +161,15 @@
     AEUFShell.mount({ page: "practices" });
     const A = window.AEUF, C = window.AEUFCharts;
 
+    // Default to the HIGHEST-SPEND business unit (deterministic + the most relevant one to
+    // land on), not an arbitrary list position. "All practices" isn't a resting state here —
+    // it navigates back to the org-wide Overview — so this page always opens on a single BU.
+    const _topBU = (A.PRACTICE_ROLLUP || [])
+      .filter(r => r && r.id && r.id !== "all")
+      .slice().sort((a, b) => (b.spend || 0) - (a.spend || 0))[0];
+    const _fallbackBU = _topBU ? _topBU.id : ((A.PRACTICES[0] || {}).id);
     let activePracticeId = (new URLSearchParams(location.search)).get("p") ||
-                           (AEUFShell.getPractice() !== "all" ? AEUFShell.getPractice() : A.PRACTICES[1].id);
+                           (AEUFShell.getPractice() !== "all" ? AEUFShell.getPractice() : _fallbackBU);
 
     function setPractice(id) {
       activePracticeId = id;

@@ -47,8 +47,8 @@
       <div class="card">
         <div class="card-head">
           <div>
-            <h2>Billed spend by vendor (UBB)</h2>
-            <div class="text-xs text-muted mt-2">Seat fees + token overage = total usage-based bill, period-to-date.</div>
+            <h2>Billed spend by vendor (UBB) <span id="vendor-donut-period" class="text-muted" style="font-weight:400; font-size:0.85rem;"></span></h2>
+            <div class="text-xs text-muted mt-2">Seat fees + token overage = total usage-based bill for the current billing month. (The trend + table below are month-by-month.)</div>
           </div>
           <div class="flex gap-2">
             <span class="pill indigo"><span class="vsw vsw-copilot"></span>Copilot</span>
@@ -143,6 +143,14 @@
     // move to UBB on 1 Jun 2026 so subscription-only would understate Claude
     // ($0 seat + all-token = a Claude row of $0 under subscription only).
     function renderDonuts() {
+      // Label the donut with the billing month it represents (the current/in-flight month —
+      // the bill anchors to the latest data month).
+      const fresh = (window.AEUF_BOOT && window.AEUF_BOOT.data_freshness) || {};
+      const maxd = [fresh.copilot, fresh["claude-code"]].filter(Boolean).sort().pop();
+      const moEl = document.getElementById("vendor-donut-period");
+      if (moEl && maxd) {
+        moEl.textContent = "· " + new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" }).format(new Date(maxd));
+      }
       const billing = A.BILLING || {};
       const vendorsBill = billing.vendors || {};
       const vData = Object.values(vendorsBill).map(v => ({

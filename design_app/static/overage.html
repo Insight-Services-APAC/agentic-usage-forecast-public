@@ -58,6 +58,10 @@
     const A = window.AEUF;
     const OV = (window.AEUF_BOOT && window.AEUF_BOOT.overage) || { forecasts: [], drivers: [], period: null };
 
+    // Render the shared nav (this page previously never mounted it, so it lost the top bar).
+    // Month-fixed page (always the latest pool month) → no period picker.
+    AEUFShell.mount({ page: "overage", periodPicker: false });
+
     function pct(v) { return (v == null) ? "—" : `${Math.round(v)}%`; }
     // Credits are fractional in the data; display as whole numbers (fmtInt only
     // adds separators, it does not round).
@@ -98,7 +102,13 @@
 
     function render() {
       const periodEl = document.getElementById("overage-period");
-      if (OV.period) periodEl.textContent = `· ${OV.period}`;
+      if (OV.period) {
+        const [y, m] = OV.period.split("-");
+        const lbl = (y && m)
+          ? new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" }).format(new Date(Number(y), Number(m) - 1, 1))
+          : OV.period;
+        periodEl.textContent = `· ${lbl} (current month)`;
+      }
 
       const cards = document.getElementById("overage-cards");
       if (!OV.forecasts || OV.forecasts.length === 0) {

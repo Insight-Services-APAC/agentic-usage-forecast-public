@@ -617,7 +617,10 @@ def build_bootstrap_data(
         # The org/pool-level signal + per-user drivers; no-pool vendors excluded.
         from dataclasses import asdict as _asdict
         _ov = forecast_overage(conn, period=None)
-        _ov_period = _ov[0].period if _ov else (period or None)
+        # Overage is always a calendar month (the pool month). When there's no forecast to take
+        # the month from, fall back to the current month — NOT the page period, which may be the
+        # rolling "last30"/"all" and would leak into the UI.
+        _ov_period = _ov[0].period if _ov else (p_end or (today or date.today())).strftime("%Y-%m")
         _drivers = []
         _cp_fc = next((f for f in _ov if f.vendor == "copilot"), None)
         if _cp_fc is not None:
