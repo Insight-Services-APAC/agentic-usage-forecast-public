@@ -138,6 +138,10 @@
 
     <!-- Headline metrics -->
     <section class="grid g-4 mb-6" id="metrics"></section>
+    <!-- Value lens (honest proxy): AEUF measures cost + activity, not delivered value. -->
+    <section class="card mb-6" id="value-lens" style="display:none; background: var(--vision-sheer);">
+      <div class="text-xs" style="color:var(--t-primary);" id="value-lens-text"></div>
+    </section>
 
     <!-- Vendor donut + Model bar -->
     <section class="grid mb-6" style="grid-template-columns: 1fr 1.4fr; gap: 20px;">
@@ -360,6 +364,18 @@
         ${metric("Opus share", (opus*100).toFixed(0) + "%", opus > 0.45 ? "Opus-heavy" : opus > 0.25 ? "moderate" : "lean", "brain", opus > 0.45 ? "alert" : opus > 0.25 ? "warn" : "ok")}
       `;
 
+      // Value lens — surface activity proxies + an explicit disclaimer that AEUF measures cost,
+      // not delivered value, so a cost owner can frame the spend-vs-value conversation honestly.
+      const vlEl = document.getElementById("value-lens");
+      if (vlEl) {
+        vlEl.style.display = "";
+        document.getElementById("value-lens-text").innerHTML =
+          `<strong>Value lens:</strong> AEUF measures <em>cost + activity</em>, not delivered value. `
+          + `Activity: <strong>${A.fmtInt(u.events || 0)}</strong> events · `
+          + `<strong>${A.fmtInt(u.output_tokens || 0)}</strong> output tokens. `
+          + `Pair this with delivered value (PRs, features shipped, time saved) for a fair spend-vs-value conversation.`;
+      }
+
       // Vendor donut
       const vSplit = A.userVendorSplit(u);
       C.donut(document.getElementById("vendor-donut"), vSplit, { height: 220 });
@@ -406,6 +422,19 @@
         grid.innerHTML = `<div class="diag info" style="grid-column: 1 / -1;"><div class="ico">i</div><div><div class="title">No Claude Code data</div><p class="verdict">Diagnostic signals are computed from token-level data. This user has Copilot-only usage; the Forecaster still projects scenarios for them.</p></div></div>`;
       } else {
         grid.innerHTML = signals.map(s => {
+          // Inline rough savings estimate for actionable (warn/alert) signals: the lever's
+          // default savings fraction applied to the spend it touches (R1 = the Opus portion
+          // across vendors; the token-hygiene levers = Claude spend). Clearly an estimate — the
+          // Forecaster computes the exact scenario. Spend is the page window (~30 days ≈ a month).
+          let estHtml = "";
+          if (s.level === "warn" || s.level === "alert") {
+            const opt = (A.OPTIMISATIONS || []).find(o => o.code === s.code);
+            const base = s.code === "R1" ? (u.spend_total || 0) * (u.opus_share || 0) : (u.spend_cc || 0);
+            const est = opt ? base * (opt.default || 0) : 0;
+            if (est >= 1) {
+              estHtml = `<span class="pill" style="background:var(--success-lite); color:var(--success); margin-left:8px;" title="Rough estimate — the Forecaster computes the exact scenario">≈ ${A.fmtUsd(est)}/mo potential</span>`;
+            }
+          }
           const icoMap = {
             ok:    `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>`,
             warn:  `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 9v4M12 17h.01M10.3 3.86l-8.5 14.7A2 2 0 0 0 3.5 22h17a2 2 0 0 0 1.7-3.44l-8.5-14.7a2 2 0 0 0-3.4 0z"/></svg>`,
@@ -420,7 +449,7 @@
                 <span class="metric-val">${s.metric}</span>
               </div>
               <p class="verdict">${s.verdict}</p>
-              <p class="advice"><span class="pill outline" style="margin-right:8px;">${s.code}</span>${s.advice}</p>
+              <p class="advice"><span class="pill outline" style="margin-right:8px;">${s.code}</span>${s.advice}${estHtml}</p>
             </div>
           </div>`;
         }).join("");
@@ -478,12 +507,25 @@
       </div>`;
     }
 
+    // Default selection: a non-admin lands on THEMSELVES (self-service: "show me my usage"),
+    // an admin lands on the top spender (analysing others). The canonical user_key is the
+    // lowercased SSO email for email-having users, so it matches AEUF_BOOT.user.email.
+    function defaultUser(list) {
+      const me = ((window.AEUF_BOOT && window.AEUF_BOOT.user && window.AEUF_BOOT.user.email) || "").toLowerCase();
+      const isAdmin = !!(window.AEUF_BOOT && window.AEUF_BOOT.user && window.AEUF_BOOT.user.is_admin);
+      if (!isAdmin && me) {
+        const self = list.find(x => (x.user_key || "").toLowerCase() === me);
+        if (self) return self;
+      }
+      return list[0];  // admins, or no self match → top spender (list is spend-desc)
+    }
+
     // ─── Init ───
     (function init() {
       // Try ?u= from URL first
       const u = new URLSearchParams(location.search).get("u");
       const us = scopedUsers();
-      activeUser = u ? A.userById(u) : us[0];
+      activeUser = u ? A.userById(u) : defaultUser(us);
       if (!activeUser) activeUser = us[0];
       input.value = activeUser ? activeUser.display_name : "";
       renderPickerResults("");
@@ -541,7 +583,7 @@
     window.addEventListener("aeuf:practice", () => {
       const us = scopedUsers();
       if (!us.find(x => x.user_key === (activeUser && activeUser.user_key))) {
-        activeUser = us[0] || null;
+        activeUser = defaultUser(us) || null;
         input.value = activeUser ? activeUser.display_name : "";
       }
       renderScopeChips();

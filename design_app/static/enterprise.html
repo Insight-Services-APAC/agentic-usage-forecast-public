@@ -80,6 +80,18 @@
       <div id="practice-cards" class="grid g-4" style="gap: 14px;"></div>
     </section>
 
+    <!-- Top users org-wide — the at-a-glance "who's driving spend" for cost owners -->
+    <section class="card mt-6 anim-fade" id="top-users-card">
+      <div class="card-head">
+        <div>
+          <h2>Top users by spend</h2>
+          <div class="text-xs text-muted mt-2">Biggest drivers across the org · click a row to drill into their usage + optimisation diagnostic</div>
+        </div>
+        <a href="users.html" class="text-xs text-magenta fw-700" style="text-decoration: underline;">All users →</a>
+      </div>
+      <div class="table-scroll" style="overflow-x:auto;"><table class="tbl" id="top-users-table"></table></div>
+    </section>
+
     <!-- Diagnostic info card -->
     <section class="mt-6 anim-fade">
       <div class="diag info">
@@ -325,10 +337,29 @@
       // Practice cards
       const card = document.getElementById("practice-card");
       const cardsHost = document.getElementById("practice-cards");
+      const topUsersCard = document.getElementById("top-users-card");
       if (pid) {
         card.style.display = "none";
+        if (topUsersCard) topUsersCard.style.display = "none";  // org-wide panel, hide when scoped
       } else {
         card.style.display = "";
+        if (topUsersCard) {
+          topUsersCard.style.display = "";
+          const top = (A.USERS || []).slice()
+            .sort((a, b) => (b.spend_total || 0) - (a.spend_total || 0)).slice(0, 10);
+          document.getElementById("top-users-table").innerHTML =
+            `<thead><tr><th>User</th><th>Business unit</th><th>Vendors</th><th class="right">Inference cost</th></tr></thead><tbody>`
+            + top.map(u => {
+                const pr = A.practiceById(u.practice_id);
+                const href = "users.html?u=" + encodeURIComponent(u.user_key);
+                return `<tr style="cursor:pointer;" onclick="location.href='${href}'">
+                  <td><a href="${href}" style="color:var(--t-primary); font-weight:700; text-decoration:none;">${u.display_name}</a></td>
+                  <td class="text-sm text-muted">${pr ? pr.name : '—'}</td>
+                  <td class="text-sm text-muted">${(u.vendors || []).join(' + ')}</td>
+                  <td class="right tnum fw-700">${A.fmtUsd(u.spend_total)}</td>
+                </tr>`;
+              }).join("") + `</tbody>`;
+        }
         cardsHost.innerHTML = A.PRACTICE_ROLLUP.map(p => {
           const pct = (p.spend / A.totals.native_usd * 100).toFixed(0);
           return `

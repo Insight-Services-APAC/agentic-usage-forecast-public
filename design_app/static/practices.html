@@ -238,9 +238,14 @@
 
       // Metrics — practices share the org-pooled bill by inference share
       // (licence fees aren't attributable per practice).
-      const orgInf  = A.BILLING.inference_total_usd || A.totals.native_usd || 1;
-      const shareCur = (roll.spend / orgInf) * (A.BILLING.current_total_usd || 0);
-      const shareUse = (roll.spend / orgInf) * (A.BILLING.usage_total_usd   || 0);
+      // Attribute the org-pooled bill by the practice's share of org INFERENCE over the SAME
+      // window the page is showing (enterpriseTotal). Previously this used a different
+      // denominator (the bill-month inference), which mismatched the displayed % and could make
+      // the share EXCEED the whole bill. Using enterpriseTotal keeps it == pctOfTotal% × bill,
+      // and therefore always ≤ the bill.
+      const infShare = enterpriseTotal > 0 ? (roll.spend / enterpriseTotal) : 0;
+      const shareCur = infShare * (A.BILLING.current_total_usd || 0);
+      const shareUse = infShare * (A.BILLING.usage_total_usd   || 0);
       document.getElementById("metrics").innerHTML = `
         ${metric("Users",                          A.fmtInt(roll.users),  "Copilot + Claude Code", "users")}
         ${metric("Share of current bill",          A.fmtUsd(shareCur),    `${pctOfTotal}% of org inference × $${A.fmtUsd(A.BILLING.current_total_usd||0,0).slice(1)} bill`, "dollar", "brand")}
@@ -294,16 +299,23 @@
       // Users table
       const top = users.slice(0, 15);
       document.getElementById("users-tbl").innerHTML = `
-        <thead><tr><th>User</th><th>Vendors</th><th>Plan</th><th class="right">Spend</th></tr></thead>
+        <thead><tr><th>User</th><th>Vendors</th><th>Plan</th><th class="right">Spend</th><th>Triggers</th></tr></thead>
         <tbody>
           ${top.map(u => {
             const planChip = u.plan_cc ? `<span class="pill outline">${A.PLANS[u.plan_cc].label}</span>` : `<span class="text-faint text-xs">—</span>`;
             const vBadges = u.vendors.map(v => `<span class="vsw vsw-${v==='copilot'?'copilot':'cc'}" title="${A.VENDORS[v].label}"></span>`).join("");
+            // Behavioural triggers = warn/alert diagnostic signals. Gives the BU owner an at-a-
+            // glance "who should I have a chat with" without opening each user.
+            const flags = A.recommendedCodes(u);
+            const flagCell = flags.size
+              ? `<span class="pill" style="background:var(--error-lite); color:var(--error);" title="Behavioural triggers to discuss (${[...flags].join(', ')}) — click the name to see the diagnostic">⚠ ${flags.size}</span>`
+              : `<span class="pill" style="background:var(--success-lite); color:var(--success);">clean</span>`;
             return `<tr class="user-row">
               <td><a href="users.html?u=${u.user_key}" class="name" style="text-decoration:none;">${u.display_name}</a></td>
               <td>${vBadges}</td>
               <td>${planChip}</td>
               <td class="right tnum fw-700" style="color:var(--t-primary);">${A.fmtUsd(u.spend_total)}</td>
+              <td>${flagCell}</td>
             </tr>`;
           }).join("")}
         </tbody>`;
