@@ -1524,3 +1524,17 @@ def test_forecast_baseline_anchors_on_last_complete_month(app_with_isolated_db, 
     # Per-user rows for ULB; observed mix for optimisations (Opus-heavy here).
     assert any(u["claude"] > 0 for u in fb["users"])
     assert fb["claude_mix"]["opus_share"] > 0.9
+
+
+def test_aeuf_loggers_emit_info_to_stdout():
+    """Regression guard: aeuf.* loggers must be enabled at INFO with a stdout StreamHandler so
+    the nightly Copilot sync's progress (scheduler started / catch-up / synced N rows) shows in
+    `az containerapp logs`. Before the fix the logger inherited root's WARNING and routine
+    nightly success was invisible — only a crash (via the done-callback ERROR) surfaced."""
+    import logging
+
+    import design_app.server  # noqa: F401 — import installs the logging config
+    aeuf = logging.getLogger("aeuf")
+    assert aeuf.isEnabledFor(logging.INFO)
+    assert any(isinstance(h, logging.StreamHandler) for h in aeuf.handlers)
+    assert logging.getLogger("aeuf.server").isEnabledFor(logging.INFO)

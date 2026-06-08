@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import statistics
+import sys
 import time
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -1089,6 +1090,19 @@ def _render_page(filename: str, period: str | None = None,
 
 
 log = logging.getLogger("aeuf.server")
+
+# Route the app's own loggers (aeuf.*) to stdout at INFO so operational events are visible in
+# `az containerapp logs` — notably the nightly Copilot sync's "scheduler started" / catch-up /
+# "synced N rows". Without this, the logger has no handler and inherits root's WARNING, so a
+# routine nightly success was invisible (only a crash, via the done-callback ERROR, surfaced).
+# Level overridable via AEUF_LOG_LEVEL. Propagation is left on (root has no handler under
+# uvicorn, so no double-logging) so pytest caplog and any aggregator still see the records.
+_aeuf_logger = logging.getLogger("aeuf")
+if not any(isinstance(h, logging.StreamHandler) for h in _aeuf_logger.handlers):
+    _handler = logging.StreamHandler(sys.stdout)
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    _aeuf_logger.addHandler(_handler)
+_aeuf_logger.setLevel(getattr(logging, os.environ.get("AEUF_LOG_LEVEL", "INFO").upper(), logging.INFO))
 
 
 def _rate_limit_key(request: Request) -> str:
