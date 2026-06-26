@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>AEUF — Enterprise Overview</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+</head>
+<body data-screen-label="01 Enterprise Overview">
+  <header id="app-nav"></header>
+
+  <main class="page" id="page-root">
+    <section class="page-header">
+      <div class="titlebox">
+        <div class="crumb">Enterprise · Cost overview</div>
+        <h1>Unified agentic-engineering spend</h1>
+        <div class="divider-bar"></div>
+        <p class="subtitle" id="subtitle">
+          Cross-vendor usage across <b>GitHub Copilot</b> and <b>Claude Code</b>, with
+          a single canonical pricebook and one user identity per person.
+        </p>
+      </div>
+      <div class="flex gap-2 items-center">
+        <!-- Period scope dropdown — moved from nav to page hero per user
+             feedback. Period scope is page-context, not global like practice. -->
+        <label class="scope-select" title="Billing period" style="background: var(--harmony-sheer); border-color: var(--harmony);">
+          <span class="dot" style="background: var(--harmony);"></span>
+          <select id="hero-period-scope"></select>
+        </label>
+        <span id="period-pill" class="pill outline"><span class="dot"></span><span id="period-text">—</span></span>
+        <a href="forecaster.html" class="btn btn-primary">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><polyline points="14 7 21 7 21 14"/></svg>
+          Open forecaster
+        </a>
+      </div>
+    </section>
+
+    <!-- Scope-aware banner (populated when a practice is scoped). Data
+         freshness is painted globally by shell.js under the nav. -->
+    <div id="scope-banner"></div>
+
+    <!-- Headline metrics -->
+    <section class="grid g-4 anim-fade" id="metrics"></section>
+
+    <!-- Bill-model comparison banner (org view only). Populated by render()
+         with the seat-vs-usage delta so the ongoing pre-/post-2026-06-01
+         transition is always visible. -->
+    <div id="compare-banner"></div>
+
+    <!-- Weekly trend -->
+    <section class="card mt-6 anim-fade">
+      <div class="card-head">
+        <div>
+          <h2>Weekly spend trend</h2>
+          <div class="text-xs text-muted mt-2" id="weekly-trend-sub">Native cost</div>
+        </div>
+        <div class="seg" id="trend-toggle">
+          <button class="active" data-mode="both">Both vendors</button>
+          <button data-mode="stacked">Stacked total</button>
+        </div>
+      </div>
+      <div id="weekly-trend" style="height: 280px;"></div>
+    </section>
+
+    <!-- Spend by business unit (only when scope = all) -->
+    <section class="card mt-6 anim-fade" id="practice-card">
+      <div class="card-head">
+        <div>
+          <h2>Spend by business unit</h2>
+          <div class="text-xs text-muted mt-2">Eight business units, colour-coded</div>
+        </div>
+        <a href="practices.html" class="text-xs text-magenta fw-700" style="text-decoration: underline;">Drill into a business unit →</a>
+      </div>
+      <div id="practice-cards" class="grid g-4" style="gap: 14px;"></div>
+    </section>
+
+    <!-- Top users org-wide — the at-a-glance "who's driving spend" for cost owners -->
+    <section class="card mt-6 anim-fade" id="top-users-card">
+      <div class="card-head">
+        <div>
+          <h2>Top users by spend</h2>
+          <div class="text-xs text-muted mt-2">Biggest drivers across the org · click a row to drill into their usage + optimisation diagnostic</div>
+        </div>
+        <a href="users.html" class="text-xs text-magenta fw-700" style="text-decoration: underline;">All users →</a>
+      </div>
+      <div class="table-scroll" style="overflow-x:auto;"><table class="tbl" id="top-users-table"></table></div>
+    </section>
+
+    <!-- Diagnostic info card -->
+    <section class="mt-6 anim-fade">
+      <div class="diag info">
+        <div class="ico">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        </div>
+        <div style="flex:1;">
+          <div class="head">
+            <div class="title">How to read this view</div>
+          </div>
+          <p class="verdict">
+            Spend is unified across vendors after cross-vendor user identity has been resolved — a person
+            who appears in both Copilot and Claude Code counts once in the user total. Native cost is the
+            sum of what each vendor reports; normalised cost is recomputed against a single canonical
+            pricebook so totals are comparable across tools. Switch practice scope in the top-right to
+            filter every chart on this page; open <b>Forecaster</b> to project spend under tool-mix and
+            optimisation scenarios.
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="assets/data.js"></script>
+  <script src="assets/charts.js"></script>
+  <script src="assets/shell.js"></script>
+  <script>
+    AEUFShell.mount({ page: "enterprise", periodPicker: false });
+
+    const A = window.AEUF;
+
+    // Wire the hero period dropdown — populated from bootstrap.period.options.
+    // Format options as Australian-readable text (e.g. "April 2026") instead of
+    // raw YYYY-MM keys. "All periods" sticky-selectable for the explicit
+    // long-range view.
+    (function wireHeroPeriod() {
+      const sel = document.getElementById("hero-period-scope");
+      if (!sel) return;
+      const meta = (window.AEUF_BOOT && window.AEUF_BOOT.period) || { options: [], current: "all" };
+      const current = AEUFShell.getPeriodFromUrl();
+      const monthFmt = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" });
+      const opts = [`<option value="last30">Last 30 days</option>`].concat(
+        (meta.options || []).map(p => {
+          const [y, m] = (p.period || "").split("-");
+          const label = y && m
+            ? monthFmt.format(new Date(Number(y), Number(m) - 1, 1))
+            : p.period;
+          return `<option value="${p.period}">${label}</option>`;
+        })
+      ).concat([`<option value="all">All periods</option>`]);
+      sel.innerHTML = opts.join("");
+      sel.value = current;
+      sel.addEventListener("change", () => AEUFShell.setPeriod(sel.value));
+    })();
+    const C = window.AEUFCharts;
+
+    function currentPractice() {
+      // OVERVIEW IS ALWAYS ORG-WIDE. Practice scope from the nav dropdown is
+      // honoured on Cost Analysis (its own BU dropdown) and Business Units
+      // (per-BU tabs), but not here — having Overview filter by practice was
+      // confusing cross-page (user picks CTO in Business Units → Overview
+      // becomes CTO-only without them realising). Reported and removed.
+      return null;
+    }
+    function scoped() {
+      const pid = currentPractice();
+      const users = pid ? A.USERS.filter(u => u.practice_id === pid) : A.USERS;
+      const factor = pid ? users.reduce((s,u)=>s+u.spend_total,0) / Math.max(A.totals.native_usd,1) : 1;
+      // Null-safe scaling: a null cell (vendor had no data this week)
+      // stays null so the chart shows a gap, not a fake $0 cliff.
+      const _scale = (v) => (v === null || v === undefined ? null : Math.round(v * factor));
+      const weeks = A.WEEKS.map(w => ({ week: w.week,
+        copilot:       _scale(w.copilot),
+        "claude-code": _scale(w["claude-code"]),
+      }));
+      const cpUsers = users.filter(u => u.vendors.includes("copilot")).length;
+      const ccUsers = users.filter(u => u.vendors.includes("claude-code")).length;
+      const cpSpend = users.reduce((s,u) => s + u.spend_copilot, 0);
+      const ccSpend = users.reduce((s,u) => s + u.spend_cc, 0);
+      return { pid, users, weeks, cpUsers, ccUsers, cpSpend, ccSpend };
+    }
+
+    function render() {
+      const s = scoped();
+      const pid = s.pid;
+      const practiceLabel = pid ? A.practiceById(pid).name : "All practices";
+
+      document.getElementById("subtitle").innerHTML = pid
+        ? `Cost view scoped to <b style="color: ${A.practiceById(pid).color}">${practiceLabel}</b> — ${s.users.length} users across GitHub Copilot and Claude Code.`
+        : `Cross-vendor usage across <b>GitHub Copilot</b> and <b>Claude Code</b>, with a single canonical pricebook and one user identity per person.`;
+
+      // Period pill — driven by the real data window from /api/bootstrap.totals.
+      // Formatted Australian-style: "13 Mar → 24 May 2026" instead of the
+      // raw ISO "2026-03-13 → 2026-05-24". Same year is folded; cross-year
+      // ranges include both years.
+      document.getElementById("period-text").textContent =
+        A.fmtPeriodRange(A.totals.period) || "—";
+
+      // Metrics — two layouts based on practice scope:
+      // - Org view (pid == null): BILLED cost cards (subscription + usage-based)
+      //   from the billing engine, which only attributes at org level because
+      //   the AIC pool is org-wide.
+      // - Scoped view (pid set): INFERENCE-cost cards for the practice (sum of
+      //   what providers were paid for this practice's users) + a banner
+      //   explaining that billed cost can't be honestly attributed per-practice
+      //   because the pool is shared. Avg cost per user becomes
+      //   practice-inference / practice-users (a real number).
+      const totalSpend = s.cpSpend + s.ccSpend;                    // practice inference total
+      const billing    = A.BILLING || {};
+      const curBill    = billing.current_total_usd  ?? 0;
+      const usageBill  = billing.usage_total_usd    ?? 0;
+      const infBill    = billing.inference_total_usd ?? totalSpend;
+      const transitionISO = billing.transition_date || "2026-06-01";
+      const transition    = A.fmtDateAU(transitionISO);  // "1 Jun 2026"
+      const periodMo   = billing.months ?? 1;
+      const seatTotal  = Object.values(billing.vendors || {}).reduce((n, v) => n + (v.licence_count || 0), 0);
+
+      // Inference-tooltip vendor breakdown (org-only)
+      const infBreakdown = Object.values(billing.vendors || {})
+        .map(v => `${v.plan_label}: ${A.fmtUsd(v.inference_cost_usd)}`)
+        .join(" · ") || "—";
+      const subCurrent   = `${periodMo.toFixed(2)} mo · ${seatTotal} seats × subscription fees`;
+      // Org-pool total in USD across all vendors that have it. Surfaces in the
+      // usage-based subtitle so the user sees the included allotment, not just
+      // the overage. Sourced from billing.vendors[*].pool_total_org_usd, added
+      // in the post-research engine cleanup (see docs/research/copilot-
+      // enterprise-post-june-2026-billing.md for the org-pool semantics).
+      const orgPoolUsd = Object.values(billing.vendors || {})
+        .reduce((n, v) => n + (v.pool_total_org_usd || 0), 0);
+      const subUsage = orgPoolUsd > 0
+        ? `licence fees + tokens above the ${A.fmtUsd(orgPoolUsd, 0)} org-pooled allotment (live ${transition})`
+        : `licence fees + token overage (live ${transition})`;
+      const tooltipInf   = `Inference cost (what the model providers were paid):\n${A.fmtUsd(infBill)}\n${infBreakdown}`;
+
+      const metricsHost = document.getElementById("metrics");
+      if (pid) {
+        // Scoped to a practice — show practice inference + per-user numbers.
+        // Hide the org-level bill cards (would mislead via pool semantics).
+        const avgPracticeUser = totalSpend / Math.max(s.users.length, 1);
+        // Show "X% of org" only when org inference > 0; otherwise the share is
+        // 0/0 and the literal "0.0% of org" misreads as "this practice is
+        // negligible" when in fact the denominator is the problem (R1 F9).
+        const orgShareSuffix = infBill > 0
+          ? ` (${(totalSpend / infBill * 100).toFixed(1)}% of org)`
+          : "";
+        metricsHost.innerHTML = `
+          ${metricCard("Practice users", A.fmtInt(s.users.length),
+            `${A.fmtInt(s.cpUsers)} Copilot · ${A.fmtInt(s.ccUsers)} Claude Code`, "users")}
+          ${metricCard("Practice inference cost (USD)", A.fmtUsd(totalSpend),
+            `what providers charged for this practice's usage${orgShareSuffix}`,
+            "dollar", "brand")}
+          ${metricCard("Avg inference per user (USD)", A.fmtUsd(avgPracticeUser, 0),
+            "practice inference ÷ practice users", "trend")}
+          ${metricCard("Org billed cost (USD)", A.fmtUsd(curBill),
+            "pool-shared — see All practices for billed view", "scale", null, null,
+            "Copilot's AIC pool is shared across the whole org; per-practice billed cost can't be honestly attributed without modelling who tipped the pool into overage. The headline number you see here is the ORG bill. Switch to All practices to see the bill view.")}
+        `;
+        // Banner explaining scope semantics for the bill
+        const banner = document.getElementById("scope-banner");
+        if (banner) {
+          banner.innerHTML = `<div style="background:var(--harmony-sheer);border:1px solid var(--harmony);border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:0.84rem;color:var(--t-primary);">
+            <strong>Pool-shared billing:</strong> Copilot bills the whole org against one AIC pool — per-practice billed cost isn't attributed honestly without modelling who pushed it into overage. The card values here are <em>inference cost</em> (what providers charged for this practice's usage), not the practice's share of the bill. Switch to <a href="#" id="banner-clear" style="text-decoration:underline;font-weight:600;">All practices</a> for the bill view.
+          </div>`;
+          const clear = document.getElementById('banner-clear');
+          if (clear) clear.addEventListener('click', (e) => {
+            e.preventDefault();
+            AEUFShell.setPractice('all');
+            location.reload();
+          });
+        }
+        // Hide the compare banner in scoped view — comparison only makes
+        // sense at org level where billing numbers are honest.
+        const compareHost = document.getElementById("compare-banner");
+        if (compareHost) compareHost.innerHTML = "";
+      } else {
+        // Org view — original billing cards
+        const avgPerUser = curBill / Math.max(s.users.length, 1);
+        const seatLine = seatTotal
+          ? `${A.fmtInt(seatTotal)} licensed seats across ${Object.keys(billing.vendors || {}).length} vendors`
+          : `${A.fmtInt(s.users.length)} active users`;
+        metricsHost.innerHTML = `
+          ${metricCard("Active users / seats", `${A.fmtInt(s.users.length)} / ${A.fmtInt(seatTotal)}`, seatLine, "users")}
+          ${metricCard("Current bill · subscription (USD)", A.fmtUsd(curBill), subCurrent, "dollar", "brand", null, tooltipInf)}
+          ${metricCard(`UBB total (USD, from ${transition})`, A.fmtUsd(usageBill), subUsage, "scale", null, null, tooltipInf)}
+          ${metricCard("Avg cost per active user (USD)", A.fmtUsd(avgPerUser, 0), "current bill ÷ active users", "trend")}
+        `;
+        const banner = document.getElementById("scope-banner");
+        if (banner) banner.innerHTML = "";
+
+        // Headline comparison: seat vs usage-based delta. Stays prominent so
+        // the ongoing pre-/post-2026-06-01 transition is always visible —
+        // the user explicitly asked for "important to see the comparison
+        // (and probably ongoing too so we can compare base to current - or
+        // future)". Render in the org view only; per-practice attribution
+        // of bill numbers is dishonest per the pool semantics (PR #20).
+        const compareHost = document.getElementById("compare-banner");
+        if (compareHost) {
+          const delta    = usageBill - curBill;
+          const deltaPct = curBill > 0 ? (delta / curBill * 100) : 0;
+          const dir      = delta > 0 ? "higher" : (delta < 0 ? "lower" : "the same");
+          // Direction-coded colour: more-expensive = warning, cheaper = success.
+          const accent   = delta > 0 ? "var(--warning, #f59e0b)"
+                          : delta < 0 ? "var(--success, #22c55e)"
+                          : "var(--t-muted)";
+          const sign     = delta > 0 ? "+" : (delta < 0 ? "−" : "");
+          const absDelta = A.fmtUsd(Math.abs(delta));
+          const pctText  = curBill > 0 ? ` (${sign}${Math.abs(deltaPct).toFixed(0)}%)` : "";
+          compareHost.innerHTML = `<div style="background:var(--harmony-sheer);border:1px solid var(--harmony);border-radius:8px;padding:12px 18px;margin-top:14px;display:flex;align-items:baseline;gap:16px;flex-wrap:wrap;">
+            <div style="font-size:0.78rem;letter-spacing:0.05em;color:var(--t-muted);text-transform:uppercase;font-weight:600;">Bill model comparison</div>
+            <div style="font-size:0.95rem;color:var(--t-primary);">
+              Usage-based would bill <strong style="color:${accent};">${sign}${absDelta}${pctText}</strong> ${dir} than today's subscription model.
+            </div>
+            <div style="font-size:0.82rem;color:var(--t-muted);margin-left:auto;">
+              Today: <strong>${A.fmtUsd(curBill)}</strong> seat fees · From ${transition}: <strong>${A.fmtUsd(usageBill)}</strong> usage-based
+            </div>
+          </div>`;
+        }
+      }
+
+      // Weekly trend — subtitle reflects what we're actually showing: the
+      // selected period when scoped, else a rolling 14 weeks.
+      const wkSub = document.getElementById("weekly-trend-sub");
+      if (wkSub) {
+        const periodCur = (A.BOOT && A.BOOT.period && A.BOOT.period.current) || "all";
+        // AU-format the period when scoped to a month (e.g. "April 2026"); friendly text for
+        // the rolling default.
+        let label = periodCur;
+        if (periodCur === "last30") {
+          label = "last 30 days";
+        } else if (periodCur && periodCur !== "all") {
+          const [y, m] = periodCur.split("-");
+          if (y && m) {
+            label = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" })
+              .format(new Date(Number(y), Number(m) - 1, 1));
+          }
+        }
+        wkSub.textContent = periodCur && periodCur !== "all"
+          ? `Native cost · ${label} (period scope)`
+          : `Native cost · rolling ${s.weeks.length}-week window`;
+      }
+      C.weeklyTrend(document.getElementById("weekly-trend"), s.weeks);
+
+      // Practice cards
+      const card = document.getElementById("practice-card");
+      const cardsHost = document.getElementById("practice-cards");
+      const topUsersCard = document.getElementById("top-users-card");
+      if (pid) {
+        card.style.display = "none";
+        if (topUsersCard) topUsersCard.style.display = "none";  // org-wide panel, hide when scoped
+      } else {
+        card.style.display = "";
+        if (topUsersCard) {
+          topUsersCard.style.display = "";
+          const top = (A.USERS || []).slice()
+            .sort((a, b) => (b.spend_total || 0) - (a.spend_total || 0)).slice(0, 10);
+          document.getElementById("top-users-table").innerHTML =
+            `<thead><tr><th>User</th><th>Business unit</th><th>Vendors</th><th class="right">Inference cost</th></tr></thead><tbody>`
+            + top.map(u => {
+                const pr = A.practiceById(u.practice_id);
+                const href = "users.html?u=" + encodeURIComponent(u.user_key);
+                return `<tr style="cursor:pointer;" onclick="location.href='${href}'">
+                  <td><a href="${href}" style="color:var(--t-primary); font-weight:700; text-decoration:none;">${u.display_name}</a></td>
+                  <td class="text-sm text-muted">${pr ? pr.name : '—'}</td>
+                  <td class="text-sm text-muted">${(u.vendors || []).join(' + ')}</td>
+                  <td class="right tnum fw-700">${A.fmtUsd(u.spend_total)}</td>
+                </tr>`;
+              }).join("") + `</tbody>`;
+        }
+        cardsHost.innerHTML = A.PRACTICE_ROLLUP.map(p => {
+          const pct = (p.spend / A.totals.native_usd * 100).toFixed(0);
+          return `
+          <a class="card" href="practices.html?p=${p.id}" style="display:block; padding:18px 20px; text-decoration:none; border-top: 3px solid ${p.color};">
+            <div class="text-xs text-muted" style="text-transform:uppercase; letter-spacing:0.1em; font-weight:600;">${p.short}</div>
+            <div style="font-weight:700; color:var(--t-primary); margin-top:6px; font-size:0.95rem; line-height:1.3;">${p.name}</div>
+            <div style="display:flex; align-items:baseline; gap:10px; margin-top:14px;">
+              <span style="font-size:1.6rem; font-weight:700; color:${p.color}; letter-spacing:-0.02em;">${A.fmtUsd(p.spend)}</span>
+              <span class="text-xs text-muted">${pct}% of total</span>
+            </div>
+            <div class="text-xs text-muted mt-2">${A.fmtInt(p.users)} users · Copilot ${A.fmtUsd(p.spend_copilot)} · Claude ${A.fmtUsd(p.spend_cc)}</div>
+            <div style="background:var(--b-light); height:4px; border-radius:2px; margin-top:12px; overflow:hidden;">
+              <div style="background:${p.color}; height:100%; width:${pct}%;"></div>
+            </div>
+          </a>`;
+        }).join("");
+      }
+    }
+
+    function metricCard(label, value, sub, icon, mod, deltaPct, tooltip) {
+      const icons = {
+        users: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
+        dollar: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>`,
+        scale:  `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6l9-3 9 3M3 6v12l9 3 9-3V6M3 6l9 3 9-3M12 9v12"/></svg>`,
+        trend:  `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>`,
+      };
+      let subEl = `<div class="sub">${sub}</div>`;
+      if (typeof deltaPct === "number") {
+        const cls = deltaPct >= 0 ? "delta-up" : "delta-down";
+        const arrow = deltaPct >= 0 ? "▲" : "▼";
+        subEl = `<div class="sub ${cls}"><span>${arrow}</span><span>${Math.abs(deltaPct).toFixed(1)}%</span><span style="color:var(--t-muted);">vs previous week</span></div>`;
+      }
+      const tipAttr = tooltip ? ` title="${tooltip.replace(/"/g, "&quot;")}"` : "";
+      return `<div class="card metric ${mod || ''}"${tipAttr}>
+        <div class="label"><span class="ico">${icons[icon] || ""}</span><span>${label}</span></div>
+        <div class="value">${value}</div>
+        ${subEl}
+      </div>`;
+    }
+
+    render();
+    window.addEventListener("aeuf:practice", render);
+    window.addEventListener("aeuf:theme", render);
+    window.addEventListener("aeuf:tweaks", render);
+  </script>
+</body>
+</html>

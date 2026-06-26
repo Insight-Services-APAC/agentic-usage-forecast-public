@@ -1,0 +1,221 @@
+name: Deploy to Azure
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'design_app/**'
+      - 'src/aeuf/**'
+      - 'infra/**'
+      - 'pyproject.toml'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - '.github/workflows/deploy.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'design_app/**'
+      - 'src/aeuf/**'
+      - 'Dockerfile'
+  workflow_dispatch:
+
+# Tighten concurrency: only one in-flight deploy per ref so we don't race revisions.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write       # for OIDC federation to Azure
+  contents: read
+
+env:
+  # Set these as repository Variables (Settings → Secrets and variables →
+  # Actions → Variables) for your own deployment; the defaults are placeholders.
+  # Azure credentials come from OIDC repo Secrets (AZURE_CLIENT_ID / TENANT_ID /
+  # SUBSCRIPTION_ID). See docs/DEPLOY-AZURE.md.
+  AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP || 'rg-aeuf' }}
+  CONTAINER_APP_NAME:   ${{ vars.AEUF_CONTAINER_APP_NAME || 'aeuf-app' }}
+  IMAGE_NAME:           aeuf
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────
+  # PR builds: validate the Dockerfile builds, run tests. NO Azure access,
+  # so this is safe for fork PRs (which have no repo secrets).
+  # ─────────────────────────────────────────────────────────────────────
+  validate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Validate Bicep (backpressure gate — catches type errors at PR time)
+        run: |
+          # Pin Bicep CLI to >=0.21 (uses readEnvironmentVariable in our params).
+          az bicep upgrade
+          if ! az bicep build --file infra/main.bicep --stdout > /dev/null 2>bicep-errors.log; then
+            echo "::error::Bicep failed to compile:"
+            cat bicep-errors.log
+            exit 1
+          fi
+          echo "✓ Bicep template compiles cleanly."
+
+      - name: Build (no push) to validate Dockerfile
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          load: true
+          tags: aeuf:pr-${{ github.event.pull_request.number }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install + test
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -e '.[dev]'
+          .venv/bin/pytest -q
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Build + push (main only). Uses ACR Tasks server-side build to avoid
+  # Docker Hub rate limits on the runner and to keep the build close to
+  # where the image will be pulled.
+  # ─────────────────────────────────────────────────────────────────────
+  build:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      image-tag:  ${{ steps.tag.outputs.tag }}
+      image-full: ${{ steps.tag.outputs.full }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Compute image tag
+        id: tag
+        run: echo "tag=$(echo ${{ github.sha }} | cut -c1-12)" >> $GITHUB_OUTPUT
+
+      - name: Login to Azure (OIDC, no long-lived secrets)
+        uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Discover ACR (by project tag — env-suffix-agnostic)
+        id: acr
+        run: |
+          # Tag-based lookup so this works regardless of envName (aeufprod*,
+          # aeufdev*, etc.). Project tag is set by bicep on every resource it
+          # creates; matching on it avoids name-prefix collisions with any
+          # sibling ACR a different project might create in the same RG.
+          MATCHES=$(az acr list -g $AZURE_RESOURCE_GROUP \
+            --query "[?tags.project=='${IMAGE_NAME}'].name" -o tsv)
+          COUNT=$(printf '%s\n' "$MATCHES" | grep -c . || true)
+          if [[ "$COUNT" -eq 0 ]]; then
+            echo "::error::No ACR with tag project=${IMAGE_NAME} found in $AZURE_RESOURCE_GROUP. Run infra/deploy.sh phase1 first."
+            exit 1
+          fi
+          if [[ "$COUNT" -gt 1 ]]; then
+            echo "::error::Multiple ACRs with tag project=${IMAGE_NAME} found in $AZURE_RESOURCE_GROUP — ambiguous. Matches:"
+            printf '  %s\n' $MATCHES
+            exit 1
+          fi
+          ACR_NAME=$(printf '%s' "$MATCHES")
+          echo "name=$ACR_NAME" >> $GITHUB_OUTPUT
+          echo "ACR=$ACR_NAME" >> $GITHUB_ENV
+
+      - name: Build via ACR Tasks (no local Docker push needed)
+        run: |
+          az acr build \
+            --registry $ACR \
+            --image $IMAGE_NAME:${{ steps.tag.outputs.tag }} \
+            --image $IMAGE_NAME:latest \
+            --file Dockerfile .
+
+      - name: Emit full image reference
+        id: full
+        run: echo "full=$ACR.azurecr.io/$IMAGE_NAME:${{ steps.tag.outputs.tag }}" >> $GITHUB_OUTPUT
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Deploy: update the Container App revision and poll the SPECIFIC NEW
+  # revision name (not "active") for health.
+  # ─────────────────────────────────────────────────────────────────────
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Login to Azure
+        uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Discover ACR (by project tag — env-suffix-agnostic)
+        id: acr
+        run: |
+          # Same tag-based lookup the build job uses; safe to assume exactly
+          # one match here because the build job already validated count.
+          ACR_NAME=$(az acr list -g $AZURE_RESOURCE_GROUP \
+            --query "[?tags.project=='${IMAGE_NAME}'].name | [0]" -o tsv)
+          echo "name=$ACR_NAME" >> $GITHUB_OUTPUT
+
+      - name: Update Container App + capture new revision name
+        id: rev
+        run: |
+          IMAGE="${{ steps.acr.outputs.name }}.azurecr.io/$IMAGE_NAME:${{ needs.build.outputs.image-tag }}"
+          NEW_REV=$(az containerapp update \
+            --name  $CONTAINER_APP_NAME \
+            --resource-group $AZURE_RESOURCE_GROUP \
+            --image $IMAGE \
+            --query "properties.latestRevisionName" -o tsv)
+          echo "new=$NEW_REV" >> $GITHUB_OUTPUT
+          echo "Triggered new revision: $NEW_REV"
+
+      - name: Wait for the NEW revision to be Healthy
+        run: |
+          NEW_REV='${{ steps.rev.outputs.new }}'
+          for i in {1..60}; do
+            STATE=$(az containerapp revision show \
+              --name $CONTAINER_APP_NAME \
+              --resource-group $AZURE_RESOURCE_GROUP \
+              --revision "$NEW_REV" \
+              --query "properties.healthState" -o tsv 2>/dev/null || echo "Unknown")
+            echo "[$i/60] $NEW_REV health: $STATE"
+            if [[ "$STATE" == "Healthy" ]]; then exit 0; fi
+            if [[ "$STATE" == "Unhealthy" ]]; then
+              echo "::error::Revision $NEW_REV is Unhealthy. Pulling logs:"
+              az containerapp logs show -n $CONTAINER_APP_NAME -g $AZURE_RESOURCE_GROUP --revision "$NEW_REV" --tail 80
+              exit 1
+            fi
+            sleep 10
+          done
+          echo "::error::Revision $NEW_REV did not become Healthy within 10 minutes."
+          az containerapp logs show -n $CONTAINER_APP_NAME -g $AZURE_RESOURCE_GROUP --revision "$NEW_REV" --tail 80
+          exit 1
+
+      - name: Smoke-test /health
+        run: |
+          FQDN=$(az containerapp show -n $CONTAINER_APP_NAME -g $AZURE_RESOURCE_GROUP \
+            --query "properties.configuration.ingress.fqdn" -o tsv)
+          # /health bypasses Easy Auth (it's a probe path) — should return JSON
+          for i in {1..10}; do
+            BODY=$(curl -sf "https://$FQDN/health" || echo "")
+            echo "smoke $i: $BODY"
+            [[ "$BODY" == *'"status":"ok"'* ]] && exit 0
+            sleep 6
+          done
+          echo "::error::/health did not return ok after 60s"
+          exit 1

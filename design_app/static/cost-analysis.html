@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AEUF — Cost Analysis</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap">
+<link rel="stylesheet" href="assets/styles.css">
+<script src="https://cdn.plot.ly/plotly-2.27.1.min.js"></script>
+</head>
+<body>
+  <header id="app-nav"></header>
+  <main class="page" id="page-root">
+
+    <section class="page-header">
+      <div class="titlebox">
+        <div class="crumb">Enterprise · Cost analysis</div>
+        <h1>Cost analysis</h1>
+        <div class="divider-bar"></div>
+        <p id="subtitle" class="subtitle">
+          Drill into cost concentration, per-organization spend, and the
+          cumulative AIC pool consumption. Use the filters to narrow by
+          business unit, user, or billing period.
+        </p>
+      </div>
+      <div class="flex gap-2 items-center" style="flex-wrap:wrap;">
+        <label class="scope-select" title="Billing period" style="background: var(--harmony-sheer); border-color: var(--harmony);">
+          <span class="dot" style="background: var(--harmony);"></span>
+          <select id="hero-period-scope"></select>
+        </label>
+        <label class="scope-select" title="Business unit filter">
+          <span class="dot"></span>
+          <select id="hero-bu-scope"></select>
+        </label>
+        <label class="scope-select" title="User filter (narrows the per-user tables)">
+          <span class="dot" style="background: var(--magenta);"></span>
+          <select id="hero-user-scope"></select>
+        </label>
+      </div>
+    </section>
+
+    <!-- ── Cross-vendor sections first (Copilot + Claude both contribute) ── -->
+
+    <!-- Top models + top users (cross-vendor analytical view) -->
+    <section class="grid mt-6 anim-fade" style="grid-template-columns: 1.4fr 1fr; gap: 20px;">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Top models by spend (USD)</h2>
+            <div class="text-xs text-muted mt-2">Cross-vendor · ranked, colour-coded by vendor</div>
+          </div>
+        </div>
+        <div id="model-bar"></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Top users (USD)</h2>
+            <div class="text-xs text-muted mt-2" id="top-users-sub">Cross-vendor · by total normalised spend</div>
+          </div>
+          <a href="users.html" class="text-xs text-magenta fw-700" style="text-decoration: underline;">View all →</a>
+        </div>
+        <table class="tbl" id="top-users-tbl"></table>
+      </div>
+    </section>
+
+    <!-- Spend insights (cross-vendor: both Copilot + Claude AIC gross) -->
+    <section class="card mt-6 anim-fade">
+      <div class="card-head">
+        <div>
+          <h2>Spend insights (USD)</h2>
+          <div class="text-xs text-muted mt-2">Cross-vendor · how concentrated is the spend across Copilot + Claude?</div>
+        </div>
+      </div>
+      <div id="spend-insights-headline" class="text-sm mt-2" style="margin-bottom:12px;color:var(--t-primary);"></div>
+      <div class="grid g-2" style="gap:20px;">
+        <div>
+          <div class="text-xs text-muted" style="text-transform:uppercase;letter-spacing:0.05em;font-weight:600;margin-bottom:8px;">Concentration</div>
+          <table class="tbl" id="concentration-tbl"></table>
+        </div>
+        <div>
+          <div class="text-xs text-muted" style="text-transform:uppercase;letter-spacing:0.05em;font-weight:600;margin-bottom:8px;">Top spend drivers</div>
+          <table class="tbl" id="top-drivers-tbl"></table>
+        </div>
+      </div>
+      <div class="mt-6">
+        <div class="text-xs text-muted" style="text-transform:uppercase;letter-spacing:0.05em;font-weight:600;margin-bottom:8px;">Spending by group</div>
+        <table class="tbl" id="segments-tbl"></table>
+      </div>
+    </section>
+
+    <!-- ── Copilot-only sections (kept distinct; can't meaningfully cross-vendor) ── -->
+
+    <!-- Divider / heading for the Copilot-only block -->
+    <div class="mt-6 anim-fade" style="border-top:1px dashed var(--harmony);padding-top:18px;margin-top:32px;">
+      <div class="text-xs text-muted" style="text-transform:uppercase;letter-spacing:0.08em;font-weight:600;color:var(--t-muted);">
+        Copilot-only · the credit-pool and per-org concepts don't apply to Claude
+      </div>
+    </div>
+
+    <!-- Cumulative AIC -->
+    <section class="card mt-3 anim-fade">
+      <div class="card-head">
+        <div>
+          <h2>Cumulative AIC gross cost: included vs additional <span class="pill indigo" style="margin-left:8px;font-size:0.7rem;"><span class="vsw vsw-copilot"></span>Copilot</span></h2>
+          <div class="text-xs text-muted mt-2" id="cumulative-aic-sub">Copilot only · post-1-Jun-2026 model</div>
+        </div>
+      </div>
+      <div id="cumulative-aic" style="height: 320px;"></div>
+    </section>
+
+    <!-- Per-organization -->
+    <section class="card mt-6 anim-fade">
+      <div class="card-head">
+        <div>
+          <h2>By organization (USD) <span class="pill indigo" style="margin-left:8px;font-size:0.7rem;"><span class="vsw vsw-copilot"></span>Copilot</span></h2>
+          <div class="text-xs text-muted mt-2">Per-org Copilot consumption (PRUs and AIC gross). Org-pool overage isn't attributed per-org — credits pool at the billing-entity level.</div>
+        </div>
+      </div>
+      <table class="tbl" id="orgs-tbl"></table>
+    </section>
+
+  </main>
+
+  <script>
+    // Server-injected bootstrap. The slim {{...}} marker is replaced by
+    // FastAPI's _render_page (json-escaped, XSS-safe — see PR #11 finding).
+    window.AEUF_BOOT = __AEUF_BOOT_JSON__;
+  </script>
+  <script src="assets/data.js"></script>
+  <script src="assets/charts.js"></script>
+  <script src="assets/shell.js"></script>
+  <script>
+    AEUFShell.mount({ page: "cost-analysis", periodPicker: false });
+
+    const A = window.AEUF;
+    const C = window.AEUFCharts;
+
+    // ── Period dropdown (same pattern as enterprise.html) ────────────────
+    (function wireHero() {
+      const pSel = document.getElementById("hero-period-scope");
+      const meta = (window.AEUF_BOOT && window.AEUF_BOOT.period) || { options: [], current: "all" };
+      const monthFmt = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" });
+      pSel.innerHTML = `<option value="last30">Last 30 days</option>`
+        + (meta.options || []).map(p => {
+            const [y, m] = (p.period || "").split("-");
+            const label = y && m ? monthFmt.format(new Date(Number(y), Number(m) - 1, 1)) : p.period;
+            return `<option value="${p.period}">${label}</option>`;
+          }).join("")
+        + `<option value="all">All periods</option>`;
+      pSel.value = AEUFShell.getPeriodFromUrl();
+      pSel.addEventListener("change", () => AEUFShell.setPeriod(pSel.value));
+
+      // BU dropdown — mirrors the nav practice scope, but actually reloads
+      // the page with ?practice=X so the SERVER re-aggregates Cumulative
+      // AIC, Per-org, and Spend Insights for that BU. Without the reload
+      // those server-aggregated sections would stay org-wide (the bug
+      // reported in the previous round).
+      const buSel = document.getElementById("hero-bu-scope");
+      buSel.innerHTML = [`<option value="all">All business units</option>`].concat(
+        (A.PRACTICES || []).map(p => `<option value="${p.id}">${p.name}</option>`)
+      ).join("");
+      // Prefer the server-echoed scope; fall back to localStorage. The
+      // server returns the DB slug (e.g. "cto") but the dropdown options
+      // are keyed by the UI id (e.g. "pr_cto"), so map slug → id first.
+      const serverScope = (window.AEUF_BOOT && window.AEUF_BOOT.practice_scope) || null;
+      const slugToId = Object.fromEntries((A.PRACTICES || []).map(p => [p.slug, p.id]));
+      // Per-page scope: the server echoes ?practice= for THIS page (set when you change the
+      // dropdown below); otherwise org-wide. No cross-tab memory — practice is not persisted.
+      const initialBu = serverScope ? (slugToId[serverScope] || serverScope) : "all";
+      buSel.value = initialBu;
+      buSel.addEventListener("change", () => {
+        AEUFShell.setPractice(buSel.value);  // live within this page; URL ?practice= drives reload
+        const url = new URL(location.href);
+        if (buSel.value && buSel.value !== "all") {
+          url.searchParams.set("practice", buSel.value);
+        } else {
+          url.searchParams.delete("practice");
+        }
+        location.href = url.toString();
+      });
+
+      // User dropdown — narrows the user-level tables only. Drawn from
+      // A.USERS (already loaded). Defaults to "All".
+      const uSel = document.getElementById("hero-user-scope");
+      const userOpts = [`<option value="">All users</option>`].concat(
+        (A.USERS || [])
+          .slice()
+          .sort((a, b) => (a.display_name || "").localeCompare(b.display_name || ""))
+          .map(u => `<option value="${u.user_key || ""}">${u.display_name || u.user_key}</option>`)
+      );
+      uSel.innerHTML = userOpts.join("");
+      uSel.addEventListener("change", render);
+    })();
+
+    // ── Render ──────────────────────────────────────────────────────────
+    function currentPractice() {
+      const p = AEUFShell.getPractice();
+      return p === "all" ? null : p;
+    }
+    function currentUserKey() {
+      const v = (document.getElementById("hero-user-scope") || {}).value;
+      return v || null;
+    }
+    function scopedUsers() {
+      const pid = currentPractice();
+      const uk  = currentUserKey();
+      let users = A.USERS;
+      if (pid) users = users.filter(u => u.practice_id === pid);
+      if (uk)  users = users.filter(u => u.user_key === uk);
+      return users;
+    }
+
+    function render() {
+      const pid = currentPractice();
+      const uk  = currentUserKey();
+      const subtitle = document.getElementById("subtitle");
+      const scopeParts = [];
+      if (pid) scopeParts.push(`<b style="color: ${A.practiceById(pid)?.color || 'inherit'}">${A.practiceById(pid)?.name || pid}</b>`);
+      if (uk) {
+        const u = A.userById(uk);
+        if (u) scopeParts.push(`user <b>${u.display_name || u.user_key}</b>`);
+      }
+      subtitle.innerHTML = scopeParts.length
+        ? `Scoped to ${scopeParts.join(" · ")}. Use the filters to widen or narrow.`
+        : `Drill into cost concentration, per-organization spend, and the cumulative AIC pool consumption.`;
+
+      // 1. Cumulative AIC — server-aggregated. When practice_scope is set
+      // server-side, the chart shows that BU's contribution to the org pool
+      // (pool threshold itself stays org-wide because credits pool at the
+      // billing entity, not per-BU).
+      C.cumulativeAIC(
+        document.getElementById("cumulative-aic"),
+        A.CUMULATIVE_AIC,
+        A.POOL_THRESHOLD,
+      );
+      const cumSub = document.getElementById("cumulative-aic-sub");
+      if (cumSub) {
+        const last = A.CUMULATIVE_AIC.length
+          ? A.CUMULATIVE_AIC[A.CUMULATIVE_AIC.length - 1]
+          : { cumulative_usd: 0 };
+        const scopedBu = window.AEUF_BOOT && window.AEUF_BOOT.practice_scope;
+        const scopeNote = scopedBu
+          ? `${A.practiceById(pid)?.name || scopedBu} · proportional pool (BU users ÷ org seats × org pool)`
+          : `whole org`;
+        cumSub.textContent = `Copilot · cumulative ${A.fmtUsd(last.cumulative_usd)} of ${A.fmtUsd(A.POOL_THRESHOLD, 0)} included pool · ${scopeNote}`;
+      }
+
+      // 2. Per-org table — same caveat (server-aggregated, org-wide).
+      const orgs = A.ORGANIZATIONS || [];
+      const orgTotal = orgs.reduce((s, x) => s + x.aic_gross_usd, 0);
+      document.getElementById("orgs-tbl").innerHTML = `
+        <thead><tr>
+          <th>Organization</th>
+          <th class="right">Users</th>
+          <th class="right">PRUs</th>
+          <th class="right">AIC gross (USD)</th>
+          <th class="right">Share</th>
+        </tr></thead>
+        <tbody>
+          ${orgs.map(o => {
+            const share = orgTotal ? (o.aic_gross_usd / orgTotal * 100) : 0;
+            return `<tr>
+              <td><strong>${o.org}</strong></td>
+              <td class="right">${A.fmtInt(o.users)}</td>
+              <td class="right">${A.fmtInt(Math.round(o.prus))}</td>
+              <td class="right">${A.fmtUsd(o.aic_gross_usd)}</td>
+              <td class="right">${share.toFixed(1)}%</td>
+            </tr>`;
+          }).join("")}
+        </tbody>
+      `;
+
+      // 3. Spend insights — server-aggregated, org-wide.
+      const si = A.SPEND_INSIGHTS;
+      const headline = document.getElementById("spend-insights-headline");
+      if (si.segments && si.segments.length) {
+        const powerSeg = si.segments.find(s => s.label === "Power users") || {};
+        const typicalSeg = si.segments.find(s => s.label === "Typical users") || {};
+        const top10 = si.concentration.find(c => c.label.startsWith("Top 10%")) || {};
+        headline.innerHTML = `The top <strong>${top10.users || 0} users (${top10.share_pct || 0}%)</strong> account for <strong>${top10.share_pct || 0}%</strong> of AIC gross cost. Power users average <strong>${A.fmtUsd(powerSeg.avg || 0)}</strong> in AIC gross cost per user, compared with <strong>${A.fmtUsd(typicalSeg.avg || 0)}</strong> for typical users.`;
+      }
+      document.getElementById("concentration-tbl").innerHTML = `
+        <thead><tr><th>Metric</th><th class="right">Users</th><th class="right">Share</th><th class="right">AIC gross</th></tr></thead>
+        <tbody>${(si.concentration || []).map(c => `<tr>
+          <td>${c.label}</td><td class="right">${A.fmtInt(c.users)}</td>
+          <td class="right">${c.share_pct}%</td><td class="right">${A.fmtUsd(c.aic_gross)}</td>
+        </tr>`).join("")}</tbody>
+      `;
+      document.getElementById("top-drivers-tbl").innerHTML = `
+        <thead><tr><th>Rank</th><th>User</th><th class="right">AIC gross</th><th class="right">Share</th></tr></thead>
+        <tbody>${(si.top_drivers || []).map(t => `<tr>
+          <td>${t.rank}</td><td>${t.display}</td>
+          <td class="right">${A.fmtUsd(t.aic_gross)}</td><td class="right">${t.share_pct}%</td>
+        </tr>`).join("")}</tbody>
+      `;
+      document.getElementById("segments-tbl").innerHTML = `
+        <thead><tr>
+          <th>Group</th><th class="right">Users</th><th class="right">AIC gross</th>
+          <th class="right">Share</th><th class="right">Avg/user</th><th class="right">Median/user</th>
+        </tr></thead>
+        <tbody>${(si.segments || []).map(s => `<tr>
+          <td><strong>${s.label}</strong><br><span class="text-xs text-muted">${s.desc}</span></td>
+          <td class="right">${A.fmtInt(s.users)}</td>
+          <td class="right">${A.fmtUsd(s.aic_gross)}</td>
+          <td class="right">${s.share_pct}%</td>
+          <td class="right">${A.fmtUsd(s.avg)}</td>
+          <td class="right">${A.fmtUsd(s.median)}</td>
+        </tr>`).join("")}</tbody>
+      `;
+
+      // 4. Top models — scaled by current practice scope (mirrors Overview).
+      const users = scopedUsers();
+      const scopedSpend = users.reduce((s, u) => s + u.spend_total, 0);
+      const factor = scopedSpend / Math.max(A.totals.native_usd, 1);
+      const models = A.MODELS.map(m => ({ ...m, spend: Math.round(m.spend * factor) })).filter(m => m.spend > 0);
+      C.modelBar(document.getElementById("model-bar"), models);
+
+      // 5. Top users — filtered by BU + user. When user is selected, the
+      // table shows only that user (single row).
+      const topUsersSub = document.getElementById("top-users-sub");
+      if (topUsersSub) {
+        topUsersSub.textContent = uk
+          ? `Single-user view`
+          : pid
+            ? `By total normalised spend · ${A.practiceById(pid)?.name || pid}`
+            : `By total normalised spend · all business units`;
+      }
+      const top = users.slice().sort((a, b) => b.spend_total - a.spend_total).slice(0, 10);
+      document.getElementById("top-users-tbl").innerHTML = `
+        <thead><tr><th>User</th><th>BU</th><th>Vendors</th><th class="right">Spend</th></tr></thead>
+        <tbody>${top.map(u => {
+          const pr = A.practiceById(u.practice_id) || { pillClass: "pill-slate", name: "—" };
+          return `<tr>
+            <td><strong>${u.display_name || u.user_key}</strong></td>
+            <td><span class="pill ${pr.pillClass}">${pr.name}</span></td>
+            <td>${(u.vendors || []).map(v => `<span class="pill ${v==='copilot'?'indigo':'magenta'}">${v}</span>`).join("")}</td>
+            <td class="right">${A.fmtUsd(u.spend_total)}</td>
+          </tr>`;
+        }).join("")}</tbody>
+      `;
+    }
+
+    // Re-render when practice scope changes (dispatched by AEUFShell.setPractice).
+    window.addEventListener("aeuf:practice", render);
+    render();
+  </script>
+</body>
+</html>

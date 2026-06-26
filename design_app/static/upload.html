@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>AEUF — Upload</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <style>
+    .src-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+    @media (max-width: 920px) { .src-grid { grid-template-columns: 1fr; } }
+
+    .src-card { position: relative; }
+    .src-card .corner {
+      position: absolute; top: 14px; right: 16px;
+      font-size: 0.68rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--t-muted);
+    }
+    .vendor-ribbon {
+      position: absolute; top: 0; left: 0; right: 0; height: 4px;
+      border-top-left-radius: var(--r-card); border-top-right-radius: var(--r-card);
+    }
+
+    .staged {
+      display: grid; grid-template-columns: 36px 1fr auto; gap: 14px;
+      padding: 12px 14px; border: 1px solid var(--b-light);
+      border-radius: 10px; background: var(--s-surface); margin-bottom: 10px;
+      align-items: center;
+    }
+    .staged .icon { width: 36px; height: 36px; border-radius: 10px;
+      background: var(--vision-sheer); color: var(--vision);
+      display: inline-flex; align-items: center; justify-content: center; }
+    .staged.cc .icon { background: var(--harmony-sheer); color: var(--harmony); }
+    .staged .fname { font-weight: 600; color: var(--t-primary); font-size: 0.9rem; }
+    .staged .meta { color: var(--t-muted); font-size: 0.78rem; margin-top: 3px; display: flex; gap: 10px; flex-wrap: wrap; }
+    .staged .remove { background: transparent; border: none; color: var(--t-muted); cursor: pointer; padding: 6px; border-radius: 6px; }
+    .staged .remove:hover { background: var(--error-lite); color: var(--error); }
+    .staged .attribution {
+      grid-column: 1 / -1;
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px;
+      padding-top: 10px; margin-top: 4px; border-top: 1px dashed var(--b-light);
+    }
+    @media (max-width: 920px) { .staged .attribution { grid-template-columns: 1fr 1fr; } }
+    @media (max-width: 600px) { .staged .attribution { grid-template-columns: 1fr; } }
+    .staged .attribution label { display: block; font-size: 0.7rem; color: var(--t-muted); margin-bottom: 3px; font-weight: 600; }
+    .staged .attribution .input { width: 100%; font-size: 0.84rem; padding: 6px 8px; }
+
+    .ingest-bar { display: flex; justify-content: space-between; align-items: center; padding: 14px 20px; background: var(--s-card-solid); border: 1px solid var(--b-medium); border-radius: var(--r-card); }
+    .ingest-bar .num { font-weight: 700; color: var(--t-primary); font-size: 1.1rem; }
+    .ingest-bar .lbl { font-size: 0.78rem; color: var(--t-muted); }
+
+    .ingest-progress {
+      background: var(--s-card-solid); border: 1px solid var(--b-medium);
+      border-radius: var(--r-card); padding: 22px; margin-bottom: 18px;
+      display: none;
+    }
+    .ingest-progress.active { display: block; }
+    .ingest-progress .row {
+      display: flex; align-items: center; gap: 12px;
+      padding: 10px 0; border-bottom: 1px dashed var(--b-light);
+      font-size: 0.9rem;
+    }
+    .ingest-progress .row:last-child { border-bottom: none; }
+    .ingest-progress .row .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--b-medium); flex-shrink: 0; }
+    .ingest-progress .row.done .dot { background: var(--success); }
+    .ingest-progress .row.fail .dot { background: var(--error); }
+    .ingest-progress .row.run .dot { background: var(--harmony); animation: pulse 1.2s infinite; }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
+    .ingest-progress .row .name { flex: 1; color: var(--t-primary); }
+    .ingest-progress .row .ts { font-size: 0.78rem; color: var(--t-muted); }
+    .ingest-progress .row .err { color: var(--error); font-size: 0.78rem; }
+
+    .result-card {
+      background: var(--success-lite); color: var(--success);
+      border-radius: var(--r-card); padding: 18px 22px; margin-bottom: 20px;
+      display: none; border: 1px solid rgba(34,197,94,0.3);
+    }
+    .result-card.active { display: block; }
+    .result-card.error { background: var(--error-lite); border-color: rgba(220,38,38,0.3); color: var(--error); }
+    .result-card h3 { color: inherit; margin-bottom: 6px; }
+    .result-card .body { color: inherit; font-size: 0.9rem; }
+  </style>
+</head>
+<body data-screen-label="05 Upload">
+  <header id="app-nav"></header>
+
+  <main class="page">
+    <section class="page-header">
+      <div class="titlebox">
+        <div class="crumb">Upload · Ingestion</div>
+        <h1>Bring your usage data into AEUF</h1>
+        <div class="divider-bar"></div>
+        <p class="subtitle">
+          Two upload paths. <strong>Any signed-in user</strong> can upload
+          their own Claude Code (<code>ccusage</code>) usage — the
+          attribution comes from your Entra identity automatically. The
+          <strong>Copilot CSV</strong> upload and bulk-ingest-on-behalf-of
+          flows are admin-only. The pricebook refreshes from LiteLLM and
+          the normaliser runs as part of every ingest.
+        </p>
+      </div>
+    </section>
+
+    <!-- Stale hash-scheme warning (re-homed from the retired Streamlit upload page) -->
+    <section id="hash-scheme-warning" class="card mb-6" style="display:none; border-color: var(--warning); background: var(--warning-lite);">
+      <strong style="color: var(--warning);">⚠️ Events store needs a rebuild.</strong>
+      <span id="hash-scheme-warning-text" class="text-sm"></span>
+    </section>
+
+    <!-- ───────── Self-service instructions for ccusage ───────── -->
+    <section class="card mb-6" style="background: linear-gradient(180deg, var(--harmony-sheer), transparent);">
+      <h2 style="margin-bottom: 8px;">Upload your Claude Code usage</h2>
+      <p class="text-sm" style="margin-bottom: 10px;">
+        On <strong>each computer</strong> you use Claude Code on, run the command below to make a
+        JSON file, then drop the file(s) into the <strong>Claude Code</strong> box below. It's
+        attributed to you automatically — there's nothing to fill in.
+      </p>
+      <pre style="background: var(--s-overlay); padding: 12px 16px; border-radius: 8px; font-size: 0.86rem; font-family: 'Cascadia Code', monospace; overflow-x: auto; margin: 0;"><span style="color: var(--t-muted);"># run on each computer you use Claude Code on (laptop, desktop, dev container)</span>
+npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">my</span>-claude-usage-<span style="color: var(--harmony);">laptop</span>.json</pre>
+      <p class="text-xs text-muted mt-2">
+        The <code>claude daily --json</code> part matters — other variants make a different shape
+        we can't read (we'll tell you if so, and you just re-run it). Drop as many files as you
+        like: different computers add together, and overlapping exports of the <em>same</em>
+        computer are de-duplicated — so you can't double-count.
+      </p>
+      <p class="text-xs text-muted mt-2">
+        <strong>Safe to re-upload:</strong> uploading again just refreshes your usage for those
+        dates — it never double-counts.
+      </p>
+    </section>
+
+    <!-- Hidden file inputs that the browse links trigger -->
+    <input type="file" id="file-cp" accept=".csv,text/csv" style="display: none;">
+    <input type="file" id="file-cc" accept=".json,application/json" multiple style="display: none;">
+
+    <!-- Source drop zones -->
+    <section class="src-grid mb-6">
+      <div class="card src-card">
+        <span class="vendor-ribbon" style="background: var(--v-copilot);"></span>
+        <div class="corner"><span class="vsw vsw-copilot"></span>Copilot CSV</div>
+        <h2 style="margin-bottom: 6px;">GitHub Copilot</h2>
+        <p class="text-muted text-sm mb-4">Enterprise billing CSV export — one row per (date, user, model, sku).</p>
+        <div class="drop" id="drop-cp">
+          <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div>
+          <h3>Drop CSV file here</h3>
+          <div class="hint">or <a href="#" id="browse-cp" style="color: var(--harmony); font-weight:600;">browse</a></div>
+          <div class="types">.csv · accepts one file</div>
+        </div>
+      </div>
+
+      <div class="card src-card">
+        <span class="vendor-ribbon" style="background: var(--v-cc);"></span>
+        <div class="corner"><span class="vsw vsw-cc"></span>Claude Code JSON</div>
+        <h2 style="margin-bottom: 6px;">Claude Code (ccusage)</h2>
+        <p class="text-muted text-sm mb-4">Output of <code>ccusage daily --json</code> per user — drop one or more.</p>
+        <div class="drop" id="drop-cc">
+          <div class="ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 13a4 4 0 0 1 0 8H7a5 5 0 1 1 4.9-6"/><path d="M10 13l2-2 2 2"/><path d="M12 11v6"/></svg></div>
+          <h3>Drop one or more JSON files</h3>
+          <div class="hint">or <a href="#" id="browse-cc" style="color: var(--harmony); font-weight:600;">browse</a></div>
+          <div class="types">.json · multi-file</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Staged files (preview before commit) -->
+    <section class="card mb-6" id="staged-card" style="display: none;">
+      <div class="card-head">
+        <div>
+          <h2>Ready to upload</h2>
+          <div class="text-xs text-muted mt-2" id="staged-meta">— files queued</div>
+        </div>
+        <button class="btn btn-ghost" id="clear-staged">Clear all</button>
+      </div>
+      <div id="cc-attribution" style="display:none; margin: 4px 0 14px;"></div>
+      <div id="staged-list"></div>
+      <div class="ingest-bar mt-3">
+        <div class="flex gap-6">
+          <div><div class="num" id="file-count">0</div><div class="lbl">files queued</div></div>
+          <div><div class="num" id="size-total">—</div><div class="lbl">total size</div></div>
+        </div>
+        <button class="btn btn-primary" id="ingest-btn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+          Ingest now
+        </button>
+      </div>
+    </section>
+
+    <!-- Ingest progress -->
+    <section class="ingest-progress" id="progress-card">
+      <div class="card-head" style="border:none;">
+        <div>
+          <h2>Ingesting…</h2>
+          <div class="text-xs text-muted mt-2">Per-file status — keep this tab open until every file is done</div>
+        </div>
+      </div>
+      <div id="progress-list"></div>
+    </section>
+
+    <!-- Result -->
+    <section class="result-card" id="result-card">
+      <h3 id="result-title">Ingest complete</h3>
+      <div class="body" id="result-body"></div>
+    </section>
+
+    <!-- Admin only: tidy duplicate Claude labels (auto-hidden for non-admins) -->
+    <section class="card mb-6" id="claude-cleanup" style="display:none;">
+      <div class="card-head">
+        <div>
+          <h2>Admin · Tidy duplicate Claude labels</h2>
+          <div class="text-xs text-muted mt-2">
+            One row per Claude usage label. If a person's usage is split across several labels
+            (from older uploads), delete the duplicates. This removes only that label's
+            <strong>Claude</strong> data — Copilot is never touched.
+          </div>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="refresh-labels">Refresh</button>
+      </div>
+      <div class="table-scroll" style="overflow-x: auto;"><div id="claude-labels"></div></div>
+    </section>
+
+    <!-- Uploads history -->
+    <section class="card mb-6">
+      <div class="card-head">
+        <div>
+          <h2>Recent ingests</h2>
+          <div class="text-xs text-muted mt-2">Last 25 rows from <code>ingest_runs</code></div>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="refresh-history">Refresh</button>
+      </div>
+      <div class="table-scroll" style="overflow-x: auto;">
+        <table class="tbl" id="history-tbl"></table>
+      </div>
+    </section>
+
+    <!-- Help -->
+    <section class="diag info">
+      <div class="ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></div>
+      <div style="flex:1;">
+        <div class="head"><div class="title">Two ingestion modes · attribution rules</div></div>
+        <p class="verdict">
+          The <b>Copilot CSV</b> already includes a <code>username</code> per row — attribution is automatic, just drop the file.
+          The <b>Claude Code JSON</b> has no built-in user field; for each file pick (or create) a user, a plan tier, and a practice.
+          The filename without extension is used as the default user_key when creating a new user.
+          Power users can bypass the UI entirely with <code>python -m aeuf.tools.bulk_setup</code> or the
+          <code>POST /api/ingest/*</code> endpoints from the CLI.
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <script src="assets/data.js"></script>
+  <script src="assets/shell.js"></script>
+  <script>
+    AEUFShell.mount({ page: "upload", periodPicker: false });
+    const A = window.AEUF;
+
+    // Surface the stale hash-scheme warning (events store predates the current
+    // identity scheme → re-ingesting an already-loaded period would duplicate).
+    (function () {
+      const warn = window.AEUF_BOOT && window.AEUF_BOOT.hash_scheme_warning;
+      if (warn) {
+        document.getElementById("hash-scheme-warning-text").textContent = " " + warn;
+        document.getElementById("hash-scheme-warning").style.display = "";
+      }
+    })();
+
+    // ─── XSS-safe HTML escape (CSP keeps 'unsafe-inline'; admin self-pwn risk
+    //     for the staged-list render, which interpolates filenames).
+    function esc(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function fmtBytes(n) {
+      if (n < 1024) return n + " B";
+      if (n < 1024*1024) return (n/1024).toFixed(1) + " KB";
+      if (n < 1024*1024*1024) return (n/(1024*1024)).toFixed(1) + " MB";
+      return (n/(1024*1024*1024)).toFixed(2) + " GB";
+    }
+
+    // ─── Staging ───
+    // Each entry: {id, file: File, vendor: 'copilot'|'claude-code', attribution?: {user_key, display_name, plan_type, practice, email}}
+    const staged = [];
+
+    // Claude usage is attributed to ONE person — the signed-in user by default. Admins can
+    // override (upload on a teammate's behalf). Normal users never see or set this.
+    // NB: identity lives in window.AEUF_BOOT.user, NOT in `A` (= window.AEUF, the data helper,
+    // which carries no `user`) — reading A.user here silently disabled the admin UI.
+    const BOOT = window.AEUF_BOOT || {};
+    const ME = (BOOT.user && BOOT.user.email) || "";
+    const IS_ADMIN = !!(BOOT.user && BOOT.user.is_admin);
+    let claudeEmail = ME;
+    let sameMachine = true;  // 2+ Claude files: same computer (most-complete merge) vs different (sum)
+
+    function addCopilotFile(file) {
+      // Copilot takes ONE file per ingest call — replace any existing copilot entry.
+      const existing = staged.findIndex(s => s.vendor === 'copilot');
+      if (existing >= 0) staged.splice(existing, 1);
+      staged.push({ id: Math.random().toString(36).slice(2), file, vendor: 'copilot' });
+      renderStaged();
+    }
+
+    function addCcusageFiles(files) {
+      for (const f of files) {
+        staged.push({ id: Math.random().toString(36).slice(2), file: f, vendor: 'claude-code' });
+      }
+      renderStaged();
+    }
+
+    // ─── Browse links → trigger hidden file inputs ───
+    document.getElementById("browse-cp").addEventListener("click", e => {
+      e.preventDefault();
+      document.getElementById("file-cp").click();
+    });
+    document.getElementById("browse-cc").addEventListener("click", e => {
+      e.preventDefault();
+      document.getElementById("file-cc").click();
+    });
+    document.getElementById("file-cp").addEventListener("change", e => {
+      if (e.target.files && e.target.files[0]) addCopilotFile(e.target.files[0]);
+      e.target.value = "";  // reset so re-selecting the same file fires change again
+    });
+    document.getElementById("file-cc").addEventListener("change", e => {
+      if (e.target.files && e.target.files.length) addCcusageFiles(e.target.files);
+      e.target.value = "";
+    });
+
+    // ─── Drop zones — read the actual files ───
+    ;["dragover","dragenter"].forEach(ev => {
+      document.querySelectorAll(".drop").forEach(d => d.addEventListener(ev, e => {
+        e.preventDefault(); d.classList.add("dragover");
+      }));
+    });
+    ;["dragleave","dragend"].forEach(ev => {
+      document.querySelectorAll(".drop").forEach(d => d.addEventListener(ev, e => {
+        e.preventDefault(); d.classList.remove("dragover");
+      }));
+    });
+    document.getElementById("drop-cp").addEventListener("drop", e => {
+      e.preventDefault();
+      e.currentTarget.classList.remove("dragover");
+      const files = e.dataTransfer?.files;
+      if (files && files[0]) addCopilotFile(files[0]);
+    });
+    document.getElementById("drop-cc").addEventListener("drop", e => {
+      e.preventDefault();
+      e.currentTarget.classList.remove("dragover");
+      const files = e.dataTransfer?.files;
+      if (files && files.length) addCcusageFiles(files);
+    });
+
+    // ─── Staged list render ───
+    function renderStaged() {
+      const card = document.getElementById("staged-card");
+      card.style.display = staged.length ? "" : "none";
+      const hasCc = staged.some(s => s.vendor === 'claude-code');
+      document.getElementById("staged-meta").textContent =
+        `${staged.length} file${staged.length !== 1 ? 's' : ''} queued`;
+      document.getElementById("file-count").textContent = staged.length;
+      const totalSize = staged.reduce((s, f) => s + (f.file?.size || 0), 0);
+      document.getElementById("size-total").textContent = staged.length ? fmtBytes(totalSize) : "—";
+
+      // One "who is this for" control for the whole Claude batch — no per-file fields.
+      const attrib = document.getElementById("cc-attribution");
+      const ccCount = staged.filter(s => s.vendor === 'claude-code').length;
+      if (hasCc) {
+        attrib.style.display = "";
+        const who = IS_ADMIN
+          ? `<label style="display:block; font-weight:600; font-size:0.82rem; margin-bottom:4px;">Whose Claude usage is this?</label>
+             <input class="input" id="cc-email" type="email" value="${esc(claudeEmail)}" placeholder="you@example.com" style="max-width:340px;">
+             <div class="text-xs text-muted mt-2">Defaults to you. Change it only if you're uploading on a teammate's behalf. Re-uploading refreshes their data — it never double-counts.</div>`
+          : `<div class="text-sm">These files are added to <strong>your</strong> Claude usage${ME ? ` (<code>${esc(ME)}</code>)` : ""}. Re-uploading just refreshes it — it never double-counts.</div>`;
+        // With 2+ files, ask same-vs-different machine — it decides whether overlapping days
+        // are de-duplicated (same machine) or added together (different machines).
+        const machine = ccCount >= 2
+          ? `<div style="margin-top:12px; padding-top:10px; border-top:1px dashed var(--b-light);">
+               <label style="display:block; font-weight:600; font-size:0.82rem; margin-bottom:4px;">These ${ccCount} files are from…</label>
+               <label class="text-sm" style="margin-right:18px; cursor:pointer;"><input type="radio" name="cc-machine" value="same" ${sameMachine ? "checked" : ""}> the same computer (re-exports of one machine)</label>
+               <label class="text-sm" style="cursor:pointer;"><input type="radio" name="cc-machine" value="diff" ${sameMachine ? "" : "checked"}> different computers</label>
+               <div class="text-xs text-muted mt-2"><strong>Same computer</strong> → we keep the most-complete copy of each day (recovers usage ccusage may have pruned) and never double-count. <strong>Different computers</strong> → each day's usage adds together.</div>
+             </div>`
+          : "";
+        attrib.innerHTML = who + machine;
+      } else {
+        attrib.style.display = "none";
+        attrib.innerHTML = "";
+      }
+
+      const list = document.getElementById("staged-list");
+      list.innerHTML = staged.map(f => `
+        <div class="staged ${f.vendor === 'claude-code' ? 'cc' : ''}">
+          <div class="icon">${f.vendor === 'copilot'
+            ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>'
+            : '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>'}</div>
+          <div>
+            <div class="fname">${esc(f.file.name)}</div>
+            <div class="meta"><span>${fmtBytes(f.file.size)}</span><span>·</span><span>${esc(f.vendor === 'copilot' ? 'Copilot CSV' : 'Claude Code JSON')}</span></div>
+          </div>
+          <button class="remove" data-rem="${esc(f.id)}" title="Remove from queue"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+        </div>`).join("");
+
+      list.querySelectorAll("[data-rem]").forEach(b => {
+        b.addEventListener("click", () => {
+          const idx = staged.findIndex(s => s.id === b.dataset.rem);
+          if (idx >= 0) staged.splice(idx, 1);
+          renderStaged();
+        });
+      });
+      const emailInput = document.getElementById("cc-email");
+      if (emailInput) emailInput.addEventListener("input", () => { claudeEmail = emailInput.value.trim(); });
+      document.querySelectorAll('input[name="cc-machine"]').forEach(r =>
+        r.addEventListener("change", () => { sameMachine = r.value === "same"; }));
+    }
+
+    document.getElementById("clear-staged").addEventListener("click", () => {
+      staged.length = 0; renderStaged();
+    });
+    document.getElementById("ingest-btn").addEventListener("click", runIngest);
+
+    // ─── Real ingest ───
+    async function postIngest(url, fd) {
+      const res = await fetch(url, { method: "POST", body: fd });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = body.detail || body.error || `HTTP ${res.status}`;
+        throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+      }
+      return body;
+    }
+
+    async function runIngest() {
+      if (!staged.length) return;
+      const hasCc = staged.some(s => s.vendor === 'claude-code');
+      if (IS_ADMIN && hasCc && (!claudeEmail || !claudeEmail.includes("@"))) {
+        alert("Enter the email to attribute the Claude usage to (top of the queue).");
+        return;
+      }
+      const ingestBtn = document.getElementById("ingest-btn");
+      ingestBtn.disabled = true;
+      const resultCard = document.getElementById("result-card");
+      resultCard.classList.remove("active", "error");
+
+      // Tasks: each Copilot file is its own call; ALL Claude files go in ONE consolidated call
+      // (summed across machines, attributed to one email, replaces — never accumulates).
+      const cpEntries = staged.filter(s => s.vendor === 'copilot');
+      const ccEntries = staged.filter(s => s.vendor === 'claude-code');
+      const tasks = cpEntries.map(e => ({ kind: 'copilot', label: `${e.file.name} · Copilot CSV`, entries: [e] }));
+      if (ccEntries.length) {
+        const who = IS_ADMIN ? (claudeEmail || ME) : 'you';
+        tasks.push({ kind: 'claude', label: `Claude Code · ${ccEntries.length} file(s) → ${who}`, entries: ccEntries });
+      }
+
+      const progressCard = document.getElementById("progress-card");
+      progressCard.classList.add("active");
+      const list = document.getElementById("progress-list");
+      list.innerHTML = tasks.map((t, i) => `
+        <div class="row" data-i="${i}">
+          <span class="dot"></span>
+          <span class="name"><code>${esc(t.label)}</code></span>
+          <span class="ts">queued</span>
+        </div>`).join("");
+      const rows = list.querySelectorAll(".row");
+
+      const results = [], errors = [];
+      for (let i = 0; i < tasks.length; i++) {
+        const t = tasks[i], row = rows[i];
+        row.classList.add("run");
+        row.querySelector(".ts").textContent = "uploading";
+        const t0 = Date.now();
+        try {
+          let body;
+          if (t.kind === 'copilot') {
+            const fd = new FormData(); fd.append("file", t.entries[0].file);
+            body = await postIngest("/api/ingest/copilot", fd);
+          } else {
+            const fd = new FormData();
+            for (const e of t.entries) fd.append("files", e.file);
+            if (IS_ADMIN && claudeEmail) fd.append("email", claudeEmail);
+            fd.append("same_machine", sameMachine ? "true" : "false");
+            body = await postIngest("/api/ingest/ccusage-consolidated", fd);
+          }
+          row.classList.remove("run"); row.classList.add("done");
+          const dt = ((Date.now() - t0) / 1000).toFixed(1);
+          row.querySelector(".ts").innerHTML =
+            `${dt}s · <b>${body.rows || 0}</b> rows · <b>${body.new_rows ?? body.rows ?? 0}</b> new`;
+          results.push({ t, body });
+        } catch (e) {
+          row.classList.remove("run"); row.classList.add("fail");
+          row.querySelector(".ts").innerHTML = `<span class="err">failed: ${esc(e.message)}</span>`;
+          errors.push({ t, error: e.message });
+        }
+      }
+
+      const totalRows = results.reduce((s, r) => s + (r.body.rows || 0), 0);
+      const totalNew = results.reduce((s, r) => s + (r.body.new_rows ?? r.body.rows ?? 0), 0);
+      const failCount = errors.length;
+      if (failCount === 0) {
+        resultCard.classList.add("active");
+        document.getElementById("result-title").textContent = "✓ Upload complete";
+        document.getElementById("result-body").innerHTML =
+          `<b>${totalRows.toLocaleString()}</b> events added (${totalNew.toLocaleString()} new) · pricing + normalisation re-run. ` +
+          `<a href="enterprise.html" style="color:var(--success); font-weight:700; text-decoration:underline;">Open Enterprise overview</a> to see updated numbers.`;
+      } else {
+        resultCard.classList.add("active", "error");
+        document.getElementById("result-title").textContent =
+          `Upload finished with errors — ${results.length} ok, ${failCount} failed`;
+        document.getElementById("result-body").innerHTML = "See the rows above for what failed.";
+      }
+
+      // Clear successful tasks' files; keep failed ones queued for retry.
+      const failedIds = new Set();
+      for (const e of errors) for (const en of e.t.entries) failedIds.add(en.id);
+      for (let i = staged.length - 1; i >= 0; i--) {
+        if (!failedIds.has(staged[i].id)) staged.splice(i, 1);
+      }
+      renderStaged();
+      ingestBtn.disabled = false;
+      loadHistory();
+    }
+
+    // ─── Recent ingests — real query against /api/admin/ingests ───
+    async function loadHistory() {
+      const host = document.getElementById("history-tbl");
+      try {
+        const res = await fetch("/api/admin/ingests?limit=25");
+        if (!res.ok) {
+          host.innerHTML = `<tbody><tr><td style="padding:14px; color: var(--t-muted); text-align:center;">Sign-in required to view ingest history (admin role).</td></tr></tbody>`;
+          return;
+        }
+        const data = await res.json();
+        const rows = data.ingests || [];
+        if (!rows.length) {
+          host.innerHTML = `<tbody><tr><td style="padding:14px; color: var(--t-muted); text-align:center;">No ingests yet — upload a file above.</td></tr></tbody>`;
+          return;
+        }
+        host.innerHTML = `
+          <thead><tr>
+            <th>Timestamp</th><th>File</th><th>Vendor</th><th>Attributed</th>
+            <th class="right">Rows</th><th class="right">New rows</th>
+            <th class="right">Cost (native)</th><th>Status</th>
+          </tr></thead>
+          <tbody>
+            ${rows.map(r => {
+              const isErr = r.status !== 'success';
+              return `<tr>
+                <td class="text-muted text-sm"><code style="font-size:0.78rem;">${esc(r.started_at)}</code></td>
+                <td><code style="background:var(--s-overlay); padding: 2px 7px; border-radius: 4px; font-size: 0.78rem;">${esc(r.file_name)}</code></td>
+                <td><span class="vsw vsw-${r.vendor === 'copilot' ? 'copilot' : 'cc'}"></span>${esc((A.VENDORS && A.VENDORS[r.vendor]?.short) || r.vendor)}</td>
+                <td class="text-xs text-muted">${esc(r.user_key || '(auto)')}</td>
+                <td class="right tnum">${(r.rows_ingested || 0).toLocaleString()}</td>
+                <td class="right tnum fw-700">${(r.new_rows || 0).toLocaleString()}</td>
+                <td class="right tnum">${A.fmtUsd(r.native_cost_usd || 0)}</td>
+                <td>${isErr
+                  ? `<span class="pill alert">error</span>${r.error_msg ? `<div class="text-xs text-muted" style="margin-top:4px;">${esc(r.error_msg.slice(0, 80))}</div>` : ''}`
+                  : '<span class="pill success">success</span>'}</td>
+              </tr>`;
+            }).join("")}
+          </tbody>`;
+      } catch (e) {
+        host.innerHTML = `<tbody><tr><td style="padding:14px; color: var(--error); text-align:center;">Could not load recent ingests: ${esc(e.message)}</td></tr></tbody>`;
+      }
+    }
+
+    document.getElementById("refresh-history").addEventListener("click", loadHistory);
+
+    // ─── Admin: tidy duplicate Claude labels ───
+    async function loadClaudeLabels() {
+      if (!IS_ADMIN) return;  // endpoint is admin-only; don't even probe as a normal user
+      const section = document.getElementById("claude-cleanup");
+      const host = document.getElementById("claude-labels");
+      try {
+        const res = await fetch("/api/admin/claude-labels");
+        if (!res.ok) { section.style.display = "none"; return; }
+        const labels = (await res.json()).labels || [];
+        if (!labels.length) { section.style.display = "none"; return; }
+        section.style.display = "";
+        host.innerHTML =
+          `<table class="tbl"><thead><tr><th>Label</th><th>SSO email</th>` +
+          `<th class="right">Events</th><th class="right">Spend</th><th>Dates</th><th></th></tr></thead><tbody>` +
+          labels.map(l => `<tr>
+            <td><code style="font-size:0.8rem;">${esc(l.name)}</code></td>
+            <td class="text-xs text-muted">${esc(l.email || "—")}</td>
+            <td class="right tnum">${(l.events || 0).toLocaleString()}</td>
+            <td class="right tnum">${A.fmtUsd ? A.fmtUsd(l.spend || 0) : ("$" + (l.spend || 0))}</td>
+            <td class="text-xs text-muted">${esc(l.first_day)} → ${esc(l.last_day)}</td>
+            <td class="right"><button class="action-btn danger" data-del-label="${esc(l.actor_id)}">Delete</button></td>
+          </tr>`).join("") + `</tbody></table>`;
+        host.querySelectorAll("[data-del-label]").forEach(b => b.addEventListener("click", async () => {
+          const actor = b.dataset.delLabel;
+          if (!confirm(`Delete the Claude label "${actor}" and all its usage?\n\nCopilot data is NOT affected.`)) return;
+          const r = await fetch("/api/admin/claude-labels/delete", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ actor_id: actor }),
+          });
+          const j = await r.json().catch(() => ({}));
+          if (r.ok) { loadClaudeLabels(); loadHistory(); }
+          else alert("Delete failed: " + (j.detail || j.error || r.status));
+        }));
+      } catch { section.style.display = "none"; }
+    }
+    document.getElementById("refresh-labels").addEventListener("click", loadClaudeLabels);
+
+    // Initial render
+    loadHistory();
+    loadClaudeLabels();
+    renderStaged();
+  </script>
+</body>
+</html>

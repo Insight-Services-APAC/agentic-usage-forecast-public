@@ -1,0 +1,8 @@
+"date","username","product","sku","model","quantity","unit_type","applied_cost_per_quantity","gross_amount","discount_amount","net_amount","exceeds_quota","total_monthly_quota","organization","cost_center_name","aic_quantity","aic_gross_amount"
+"2026-04-01","alice","copilot","copilot_premium_request","GPT-4.1","2.5","requests","0.04","0.10","0.10","0","False","1000","synth-org-alpha","cc-eng","8.0","0.08"
+"2026-04-01","alice","copilot","copilot_premium_request","Claude Sonnet 4.6","1.2","requests","0.04","0.048","0.048","0","False","1000","synth-org-beta","cc-eng","4.2","0.042"
+"2026-04-02","bob","copilot","coding_agent_premium_request","Coding Agent model","0.8","requests","0.04","0.032","0.032","0","False","300","synth-org-alpha","","2.5","0.025"
+"2026-04-02","bob","copilot","coding_agent_ai_credit","Coding Agent model","1.5","requests","0.04","0.06","0.06","0","False","300","synth-org-alpha","","5.0","0.05"
+"2026-04-03","alice","copilot","copilot_premium_request","Code Review model","0.5","requests","0.04","0.02","0.02","0","False","1000","synth-org-alpha","cc-eng","1.8","0.018"
+"2026-04-03","charlie","copilot","copilot_premium_request","Auto: GPT-5.4","3.1","requests","0.04","0.124","0.0","0.124","True","1000","","","11.0","0.11"
+"2026-04-04","dora","copilot","coding_agent_premium_request","Auto: Coding Agent model","0.6","requests","0.04","0.024","0.024","0","False","300","synth-org-gamma","cc-platform","2.0","0.02"

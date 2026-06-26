@@ -1,0 +1,2814 @@
+"""FastAPI server that serves the Claude-Design 'cost-forecaster' bundle as the
+canonical UI, with real data wired in from the existing aeuf.* Python modules.
+
+The bundle's JS expects a `window.AEUF` global populated with data + helpers.
+We inject the data via a `<script>window.AEUF_BOOT = {...}</script>` block
+right above the bundle's `<script src="assets/data.js">` tag; the (modified)
+data.js consumes AEUF_BOOT instead of generating fake data.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import statistics
+import sys
+import time
+import uuid
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any, get_args
+
+import duckdb
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from slowapi import Limiter
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
+from slowapi.util import get_remote_address
+from starlette.middleware.base import BaseHTTPMiddleware
+
+from aeuf.adapters.claude_code import CcusageSchemaError, consolidate_ccusage
+from aeuf.adapters.claude_code import ingest as cc_ingest
+from aeuf.adapters.copilot import ingest as cp_ingest
+from aeuf.core import bu_role_mapping as bu_role_mapping_store
+from aeuf.core import department_to_practice as dept_practice_store
+from aeuf.core.billing import (
+    compute_bill,
+    ensure_licenses_seed,
+    forecast_overage,
+    list_periods,
+    period_bounds,
+)
+from aeuf.core.billing import (
+    load_config as load_billing_config,
+)
+from aeuf.core.billing import (
+    save_config as save_billing_config,
+)
+from aeuf.core.billing import (
+    to_dict as billing_to_dict,
+)
+from aeuf.core.capabilities import (
+    CapabilityCatalog,
+    blended_cost_per_turn_usd,
+    find_best_swap,
+)
+from aeuf.core.forecast import OPTIMISATIONS
+from aeuf.core.github_billing import (
+    ingest_copilot_billing_day,
+    sync_copilot_licence_count,
+)
+from aeuf.core.github_identity import (
+    sync_github_identities,
+    sync_identities_from_file,
+)
+from aeuf.core.graph_practices import sync_practices_from_graph
+from aeuf.core.identity import (
+    auto_create_users_from_events,
+    ensure_identity_schema,
+    record_ingest_run,
+    upsert_user,
+)
+from aeuf.core.nightly import (
+    catchup_days,
+    nightly_enabled,
+    nightly_hour_utc,
+    seconds_until_hour,
+)
+from aeuf.core.normalise import normalise
+from aeuf.core.patterns import Severity, detect_patterns
+from aeuf.core.pricing import refresh as pricing_refresh
+from aeuf.core.store import (
+    check_events_hash_scheme,
+    connect,
+    ensure_events_schema,
+    insert_events,
+)
+from design_app.auth import (  # noqa: E402
+    auth_middleware,
+    get_user,
+    require_admin,
+)
+
+STATIC_DIR = Path(__file__).parent / "static"
+# AEUF_DB is set to /data/events.duckdb by the bicep — the Azure Files mount.
+# Without honouring this env var, the relative path resolves to
+# /app/data/events.duckdb from WORKDIR=/app, which is on the container's
+# ephemeral filesystem and gets wiped on every revision restart. This was a
+# silent data-loss bug from day one of the dev deploy until the empty-practices
+# dropdown in PR #11's new admin UI surfaced it. aeuf.core.auth already reads
+# the same env var for its bu_role_mapping read-only conn fallback; keep these
+# two in sync.
+DB_PATH = Path(os.environ.get("AEUF_DB", "data/events.duckdb"))
+# Uploads stay ephemeral by design — each ingest writes its CSV/JSON to a
+# per-ingest subdir, then never reads it back. Losing them on revision
+# restart is fine and avoids filling Azure Files with stale uploads.
+UPLOAD_ROOT = Path("data/uploads")
+
+# Map our practice slugs ↔ design's pill IDs so the CSS pill-pr-* classes apply unchanged.
+PRACTICE_PILL = {
+    "engineering": "pr_aibt",
+    "product":     "pr_aibs",
+    "data-and-ai": "pr_aiad",
+    "platform":    "pr_mpo",
+    "operations":  "pr_ops",
+    "cto":         "pr_cto",
+    "pmo":         "pr_pmo",
+    "sales":       "pr_sales",
+}
+
+# Explicit short labels for the example practice taxonomy. Slugs not listed
+# here fall back to a derived label (see PRACTICE_SHORT.get below), so an
+# operator can add practices via Admin → Practices without editing code.
+PRACTICE_SHORT = {
+    "engineering": "ENG",
+    "data-and-ai": "Data & AI",
+    "product":     "Product",
+    "cto":         "CTO",
+    "platform":    "Platform",
+    "operations":  "OPS",
+    "pmo":         "PMO",
+    "sales":       "SALES",
+}
+
+
+def _get_conn() -> duckdb.DuckDBPyConnection:
+    """Read-only DuckDB connection for serving."""
+    return duckdb.connect(str(DB_PATH), read_only=True)
+
+
+def _get_rw_conn() -> duckdb.DuckDBPyConnection:
+    """Read-write DuckDB connection for ingest."""
+    return connect(DB_PATH)
+
+
+def _build_capabilities_section(conn: duckdb.DuckDBPyConnection) -> list[dict]:
+    """Build the model-capability list for AEUF_BOOT.
+
+    Loads the YAML capability catalog, joins per-token rates from the
+    LiteLLM-derived ``pricing`` table, computes a typical-turn blended
+    cost for each entry, and finds a best-swap suggestion for every
+    frontier-tier entry whose source + target both have prices AND
+    SWE-Verified scores.
+
+    Shipped to the client so the R1 ("Heavy Opus skew") recommendation
+    can produce concrete substitution advice with capability and cost
+    deltas, rather than the generic "use Sonnet" message.
+
+    Failure mode: an unreadable / missing catalog must NOT 500 the entire
+    bootstrap (the whole page goes down). Log and return an empty list;
+    R1 falls back to its generic-advice path. This guard caught the
+    PR #33 incident where the new YAML was not shipped in the image.
+    """
+    try:
+        catalog = CapabilityCatalog.load()
+    except FileNotFoundError:
+        log.warning(
+            "model_capabilities.yaml not found — R1 will fall back to generic advice. "
+            "Check Dockerfile + .dockerignore allow-list the file."
+        )
+        return []
+    except Exception as exc:  # pragma: no cover — defensive
+        log.warning("capability catalog failed to load (%s) — R1 falls back", exc)
+        return []
+    # Build a lower-cased model_name → rates index from the pricing table.
+    # The same name can appear under multiple vendors; prefer the first non-null.
+    # The table may not exist in fresh / test DBs — degrade gracefully: ship
+    # the catalog without blended costs (and therefore without swap advice).
+    pricing_index: dict[str, tuple[float | None, float | None, float | None]] = {}
+    try:
+        rows = conn.execute(
+            "SELECT model, input_cost_per_token, "
+            "       cache_read_cost_per_token, output_cost_per_token "
+            "FROM pricing"
+        ).fetchall()
+    except duckdb.CatalogException:
+        rows = []
+    for row in rows:
+        model_name, inp, cached, outp = row
+        key = (model_name or "").lower()
+        existing = pricing_index.get(key)
+        if existing is None or existing[0] is None:
+            pricing_index[key] = (inp, cached, outp)
+
+    # For each catalog entry, find rates by trying canonical_name + aliases.
+    cost_by_key: dict[str, float] = {}
+    for m in catalog.all():
+        for cand in (m.canonical_name, *m.aliases):
+            rates = pricing_index.get(cand.lower())
+            if rates and rates[0] is not None and rates[2] is not None:
+                cost = blended_cost_per_turn_usd(*rates)
+                if cost:
+                    cost_by_key[m.key] = cost
+                break
+
+    # Build the shipped list. Swap suggestions only on frontier tier.
+    out: list[dict] = []
+    for m in catalog.all():
+        cost = cost_by_key.get(m.key)
+        swap = find_best_swap(catalog, m.key, cost_by_key) if m.tier == "frontier" else None
+        out.append({
+            "key":               m.key,
+            "canonical_name":    m.canonical_name,
+            "aliases":           list(m.aliases),
+            "family":            m.family,
+            "tier":              m.tier,
+            "swe_verified":      m.swe_verified,
+            "swe_pro_public":    m.swe_pro_public,
+            "confidence":        m.confidence,
+            "blended_cost_per_turn_usd": cost,
+            "suggested_swap": ({
+                "to_key":               swap.to_key,
+                "to_name":              swap.to_name,
+                "capability_delta_pp":  swap.capability_delta_pp,
+                "cost_ratio":           swap.cost_ratio,
+                "rationale":            swap.rationale,
+            } if swap else None),
+        })
+    return out
+
+
+# ── Bootstrap data builder ──────────────────────────────────────────────────
+def build_bootstrap_data(
+    period: str | None = None,
+    today: date | None = None,
+    practice: str | None = None,
+) -> dict[str, Any]:
+    """Produce the shape that window.AEUF_BOOT needs to satisfy the bundle's JS.
+
+    `period` is a YYYY-MM string (e.g. "2026-04") to scope every aggregate
+    to a single billing month, or None / "all" for the full data window.
+    `today` overrides the reference date for the `last_complete` period
+    anchor — tests use it; production callers pass None and get date.today().
+    `practice` is an optional BU slug (e.g. "cto") that narrows the
+    GitHub-tool parity aggregates (cumulative_aic, organizations,
+    spend_insights) — when set, only events whose user belongs to that
+    practice contribute. Other aggregates (billing, users) stay org-wide
+    and are filtered client-side by the existing practice-scope mechanism.
+    """
+    conn = _get_conn()
+    try:
+        # Resolve the period filter once; every query then reuses it. Empty
+        # bounds (full window) → SQL predicates fall back to no-op.
+        #
+        # Default (no param) and explicit "last30" = a ROLLING 30-day window anchored on the
+        # latest day WITH data (not calendar today — the nightly sync lags, so "today" is all
+        # zeros). "all" → full window. "YYYY-MM" → that calendar month.
+        if period in (None, "", "last30"):
+            period = "last30"
+            _maxd = conn.execute("SELECT MAX(event_date) FROM events").fetchone()[0]
+            if _maxd is not None:
+                _anchor = _maxd if isinstance(_maxd, date) else date.fromisoformat(str(_maxd)[:10])
+                p_start, p_end = _anchor - timedelta(days=29), _anchor
+            else:
+                p_start, p_end = None, None
+        elif period == "all":
+            p_start, p_end = None, None
+        else:
+            p_start, p_end = period_bounds(period)
+        period_clause   = "(? IS NULL OR event_date >= ?) AND (? IS NULL OR event_date <= ?)"
+        period_params   = [p_start, p_start, p_end, p_end]
+        # Resolve practice once. None / "all" / "" all mean org-wide.
+        practice_slug = (practice or "").strip() or None
+        if practice_slug == "all":
+            practice_slug = None
+        all_periods     = list_periods(conn)
+        # Practices (with colours + design pill classes)
+        practices = []
+        for r in conn.execute(
+            "SELECT name, display_name, colour FROM practices ORDER BY display_name"
+        ).fetchall():
+            slug, display, colour = r[0], r[1], (r[2] or "#94A3B8")
+            practices.append({
+                "id":         PRACTICE_PILL.get(slug, slug),
+                "slug":       slug,
+                "name":       display,
+                "short":      PRACTICE_SHORT.get(slug, slug.upper().replace("-", "")[:4]),
+                "color":      colour,
+                "pillClass":  f"pill-{PRACTICE_PILL.get(slug, slug)}",
+            })
+        slug_to_id = {p["slug"]: p["id"] for p in practices}
+        id_to_slug = {p["id"]: p["slug"] for p in practices}
+        # Practice arg may arrive as either the DB slug (e.g. "ai-business-
+        # transformation") or the UI id (e.g. "aibu" or "aibt"). Normalise
+        # to the DB slug for the WHERE clauses below; ignore unknown values.
+        practice_db_slug = None
+        if practice_slug:
+            practice_db_slug = id_to_slug.get(practice_slug, practice_slug)
+            if practice_db_slug not in slug_to_id:
+                practice_db_slug = None
+
+        # Top totals — scoped to the selected period if one is set.
+        totals_row = conn.execute(
+            f"""
+            SELECT
+                COUNT(DISTINCT canonical_user_key)               AS users,
+                COALESCE(SUM(native_cost_usd), 0)                AS native_usd,
+                COALESCE(SUM(normalised_cost_usd), 0)            AS norm_usd,
+                MIN(event_date)                                  AS d0,
+                MAX(event_date)                                  AS d1
+            FROM unified_user_costs
+            WHERE {period_clause}
+            """, period_params,
+        ).fetchone()
+        total_users   = int(totals_row[0] or 0)
+        native_total  = float(totals_row[1] or 0)
+        norm_total    = float(totals_row[2] or 0)
+        d0, d1        = totals_row[3], totals_row[4]
+
+        # Per-vendor totals (scoped)
+        vendor_split = []
+        for r in conn.execute(
+            f"""
+            SELECT vendor,
+                   COUNT(DISTINCT canonical_user_key) AS users,
+                   COUNT(*) AS events,
+                   COALESCE(SUM(native_cost_usd), 0) AS spend
+            FROM unified_user_costs WHERE {period_clause}
+            GROUP BY vendor ORDER BY 4 DESC
+            """, period_params,
+        ).fetchall():
+            vendor_split.append({
+                "vendor": r[0], "users": int(r[1] or 0),
+                "events": int(r[2] or 0), "spend": float(r[3] or 0),
+            })
+        copilot_users = next((v["users"] for v in vendor_split if v["vendor"] == "copilot"), 0)
+        cc_users      = next((v["users"] for v in vendor_split if v["vendor"] == "claude-code"), 0)
+        spend_copilot = next((v["spend"] for v in vendor_split if v["vendor"] == "copilot"), 0.0)
+        spend_cc      = next((v["spend"] for v in vendor_split if v["vendor"] == "claude-code"), 0.0)
+
+        # Plan mix (CC only) — scoped
+        plan_mix = []
+        for r in conn.execute(
+            f"""
+            SELECT u.plan_type AS plan,
+                   COUNT(DISTINCT u.user_key) AS users,
+                   COALESCE(SUM(e.native_cost_usd), 0) AS spend
+            FROM users u
+            LEFT JOIN events e ON e.actor_id = u.actor_id AND e.vendor = u.vendor
+                AND {period_clause}
+            WHERE u.vendor = 'claude-code' AND u.plan_type IS NOT NULL
+            GROUP BY u.plan_type ORDER BY 3 DESC
+            """, period_params,
+        ).fetchall():
+            plan_mix.append({
+                "plan": r[0], "users": int(r[1] or 0), "spend": float(r[2] or 0),
+            })
+
+        # Models (top by spend across both vendors) — scoped
+        models = []
+        for r in conn.execute(
+            f"""
+            SELECT vendor, model, COALESCE(SUM(native_cost_usd),0) AS spend
+            FROM unified_user_costs WHERE {period_clause}
+            GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 16
+            """, period_params,
+        ).fetchall():
+            models.append({"vendor": r[0], "model": r[1], "spend": float(r[2] or 0)})
+
+        # Weekly trend — honours the period scope. When scoped to a month
+        # we show every week in that month; when unscoped we show the last
+        # 14 weeks of available data. Crucially, weeks beyond a vendor's
+        # last event_date get `null` (not 0) for that vendor — Plotly skips
+        # nulls, so each vendor's line stops cleanly at its real last
+        # data-point instead of dropping to zero (the "cliff" misread:
+        # Copilot CSV ends mid-month and the chart showed it crashing to
+        # $0, when in fact the data simply hadn't been exported yet).
+        weekly_rows = conn.execute(
+            f"""
+            SELECT date_trunc('week', event_date)::DATE AS w,
+                   vendor,
+                   COALESCE(SUM(native_cost_usd),0) AS spend
+            FROM unified_user_costs
+            WHERE {period_clause}
+            GROUP BY 1, 2 ORDER BY 1
+            """, period_params,
+        ).fetchall()
+
+        by_week: dict[str, dict[str, float | None]] = {}
+        for w, v, s in weekly_rows:
+            wk = w.isoformat() if hasattr(w, "isoformat") else str(w)
+            # Default both vendor cells to None (no data) — only the vendors
+            # that actually have a row for this week get a numeric value.
+            by_week.setdefault(wk, {"week": wk, "copilot": None, "claude-code": None})
+            by_week[wk][v] = float(s or 0)
+
+        all_weekly = list(by_week.values())
+        weeks = all_weekly if (period and period != "all") else all_weekly[-14:]
+
+        # Per-practice rollup — scoped
+        practice_rollup = []
+        rollup_rows = conn.execute(
+            f"""
+            SELECT practice,
+                   vendor,
+                   COUNT(DISTINCT canonical_user_key) AS users,
+                   COALESCE(SUM(native_cost_usd),0) AS spend
+            FROM unified_user_costs
+            WHERE practice IS NOT NULL AND {period_clause}
+            GROUP BY 1, 2
+            """, period_params,
+        ).fetchall()
+        per_practice: dict[str, dict] = {}
+        for prac, vendor, _u, s in rollup_rows:
+            d = per_practice.setdefault(prac, {"slug": prac, "users": 0, "spend": 0.0,
+                                               "spend_copilot": 0.0, "spend_cc": 0.0,
+                                               "user_keys": set()})
+            d[f"spend_{'copilot' if vendor=='copilot' else 'cc'}"] += float(s or 0)
+            d["spend"] += float(s or 0)
+        # distinct user counts per practice (use canonical key from the view
+        # so duplicate Copilot+Claude users for the same person count once)
+        user_count_rows = conn.execute(
+            f"SELECT practice, COUNT(DISTINCT canonical_user_key) FROM unified_user_costs "
+            f"WHERE practice IS NOT NULL AND {period_clause} GROUP BY 1",
+            period_params,
+        ).fetchall()
+        for prac, n in user_count_rows:
+            if prac in per_practice:
+                per_practice[prac]["users"] = int(n or 0)
+            else:
+                per_practice[prac] = {"slug": prac, "users": int(n or 0), "spend": 0.0,
+                                      "spend_copilot": 0.0, "spend_cc": 0.0, "user_keys": set()}
+        for slug, d in per_practice.items():
+            p_info = next((p for p in practices if p["slug"] == slug), None)
+            practice_rollup.append({
+                "id":   p_info["id"]   if p_info else slug,
+                "slug": slug,
+                "name": p_info["name"] if p_info else slug,
+                "color":     p_info["color"] if p_info else "#94A3B8",
+                "pillClass": p_info["pillClass"] if p_info else "pill-slate",
+                "short":     p_info["short"] if p_info else slug.upper()[:4],
+                "users": d["users"],
+                "spend": d["spend"],
+                "spend_copilot": d["spend_copilot"],
+                "spend_cc":      d["spend_cc"],
+            })
+
+        # Users — every PERSON (collapsed across vendors/orgs by canonical_user_key)
+        # with rolled-up totals + token shape, scoped to period. unified_user_costs
+        # is an INNER join, so users with no events in the period drop out — which
+        # is the desired behaviour for the user list.
+        user_rows = conn.execute(
+            f"""
+            SELECT canonical_user_key                                            AS user_key,
+                   -- Prefer the Claude Code display_name (operator-supplied at
+                   -- ccusage upload) over the auto-derived Copilot one.
+                   COALESCE(
+                     MAX(CASE WHEN vendor='claude-code' THEN display_name END),
+                     MAX(display_name)
+                   )                                                             AS display_name,
+                   MAX(practice)                                                 AS practice_slug,
+                   STRING_AGG(DISTINCT vendor, ',')                              AS vendors,
+                   MAX(CASE WHEN vendor='claude-code' THEN plan_type END)        AS plan_cc,
+                   COALESCE(SUM(native_cost_usd), 0)                             AS spend_total,
+                   COALESCE(SUM(CASE WHEN vendor='copilot'     THEN native_cost_usd END), 0) AS spend_copilot,
+                   COALESCE(SUM(CASE WHEN vendor='claude-code' THEN native_cost_usd END), 0) AS spend_cc,
+                   COUNT(source_row_hash)                                        AS events,
+                   COALESCE(SUM(input_tokens), 0)                                AS input_tokens,
+                   COALESCE(SUM(output_tokens), 0)                               AS output_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0)                           AS cache_read,
+                   COALESCE(SUM(cache_creation_tokens), 0)                       AS cache_creation
+            FROM unified_user_costs
+            WHERE {period_clause}
+            GROUP BY canonical_user_key
+            """, period_params,
+        ).fetchall()
+
+        # Per-user model + agent_kind splits from real events. agent_kind for
+        # Copilot is the closest signal to "where the request came from" since
+        # the CSV doesn't expose IDE/editor source per row — it distinguishes
+        # interactive / coding-agent / code-review / auto-routed.
+        per_user_model_rows = conn.execute(
+            f"""
+            SELECT canonical_user_key, vendor, model,
+                   COALESCE(SUM(native_cost_usd), 0) AS spend,
+                   COUNT(*) AS events
+            FROM unified_user_costs
+            WHERE {period_clause}
+            GROUP BY 1, 2, 3
+            """, period_params,
+        ).fetchall()
+        per_user_models: dict[str, list[dict]] = {}
+        for uk, vendor, model, spend, evs in per_user_model_rows:
+            per_user_models.setdefault(uk, []).append({
+                "model": model, "vendor": vendor,
+                "spend": float(spend or 0), "events": int(evs or 0),
+            })
+
+        per_user_agent_rows = conn.execute(
+            f"""
+            SELECT canonical_user_key, vendor, agent_kind,
+                   COALESCE(SUM(native_cost_usd), 0) AS spend,
+                   COUNT(*) AS events
+            FROM unified_user_costs
+            WHERE {period_clause}
+            GROUP BY 1, 2, 3
+            """, period_params,
+        ).fetchall()
+        per_user_agents: dict[str, list[dict]] = {}
+        for uk, vendor, agent, spend, evs in per_user_agent_rows:
+            per_user_agents.setdefault(uk, []).append({
+                "agent_kind": agent, "vendor": vendor,
+                "spend": float(spend or 0), "events": int(evs or 0),
+            })
+        users = []
+        for r in user_rows:
+            (uk, dn, pr_slug, vendors_s, plan_cc, st_total, st_cp, st_cc, evs,
+             inp, outp, cr, cc) = r
+            vendor_list = [v for v in (vendors_s or "").split(",") if v]
+            # opus_share: per-user fraction of TOTAL inference spend on Opus
+            # models. Spans all vendors — GitHub Copilot now routes to Claude
+            # Opus/Sonnet, so a Copilot-only user can still be Opus-heavy and
+            # we want the dashboard + recommendations to surface that.
+            # MUST share the outer query's period filter, otherwise the
+            # numerator sums all-time Opus against a period-scoped denominator
+            # and ratios can exceed 100% for long-tenured users.
+            opus_share = 0.0
+            if st_total and st_total > 0:
+                op_row = conn.execute(
+                    f"""
+                    SELECT COALESCE(SUM(native_cost_usd),0)
+                    FROM unified_user_costs
+                    WHERE canonical_user_key = ? AND lower(model) LIKE '%opus%'
+                      AND {period_clause}
+                    """, [uk, *period_params],
+                ).fetchone()
+                opus_share = float(op_row[0] or 0) / float(st_total)
+            users.append({
+                "user_key":      uk,
+                "display_name":  dn,
+                "practice_id":   slug_to_id.get(pr_slug or "", pr_slug),
+                "practice_slug": pr_slug,
+                "vendors":       vendor_list,
+                "plan_cc":       plan_cc,
+                "spend_total":   float(st_total or 0),
+                "spend_copilot": float(st_cp or 0),
+                "spend_cc":      float(st_cc or 0),
+                "events":        int(evs or 0),
+                "input_tokens":  int(inp or 0),
+                "output_tokens": int(outp or 0),
+                "cache_read":    int(cr or 0),
+                "cache_creation": int(cc or 0),
+                "opus_share":    opus_share,
+                # Real per-user breakdowns from events (replaces the hard-coded
+                # split that used to live in data.js).
+                "model_split":   sorted(per_user_models.get(uk, []), key=lambda m: -m["spend"]),
+                "agent_split":   sorted(per_user_agents.get(uk, []), key=lambda a: -a["spend"]),
+            })
+        # Compute per-user daily CV for the variance signal
+        daily_rows = conn.execute(
+            """
+            SELECT canonical_user_key, event_date, SUM(native_cost_usd) AS daily
+            FROM unified_user_costs
+            GROUP BY 1, 2
+            """
+        ).fetchall()
+        per_user_daily: dict[str, list[float]] = {}
+        for uk, _d, daily in daily_rows:
+            per_user_daily.setdefault(uk, []).append(float(daily or 0))
+        for u in users:
+            arr = per_user_daily.get(u["user_key"], [])
+            if len(arr) >= 2 and statistics.mean(arr) > 0:
+                u["variance_cv"] = statistics.stdev(arr) / statistics.mean(arr)
+            else:
+                u["variance_cv"] = 0.0
+        users.sort(key=lambda u: -u["spend_total"])
+
+        # Recent uploads (real ingest history if any)
+        uploads = []
+        for r in conn.execute(
+            """
+            SELECT started_at, file_name, vendor, rows_ingested, status, error_msg
+            FROM ingest_runs
+            ORDER BY started_at DESC LIMIT 12
+            """
+        ).fetchall():
+            uploads.append({
+                "ts":     r[0].strftime("%Y-%m-%d %H:%M") if r[0] else "",
+                "file":   r[1],
+                "vendor": r[2],
+                "rows":   int(r[3] or 0),
+                "status": r[4],
+                "note":   r[5] or "",
+            })
+
+        # Billing breakdown (current model + usage-based model) — the headline
+        # cost numbers. native/normalised stay available as diagnostics. The
+        # bill is computed for the selected period so per-period overrides
+        # (e.g. consumed_aics_override) apply.
+        # The bill tracks the MONTHLY pool, not the rolling usage window. A specific month uses
+        # that month; last30/all use the current (in-flight) month anchored on the latest data —
+        # so pool/overage stay monthly even when the usage charts show a 30-day window.
+        if period not in ("last30", "all"):
+            bill_start, bill_end = p_start, p_end
+        else:
+            _ba = p_end or (today or date.today())
+            bill_start, bill_end = period_bounds(_ba.strftime("%Y-%m"))
+        billing = billing_to_dict(compute_bill(conn, period_start=bill_start, period_end=bill_end))
+
+        # Overage forecast — run-rate projection of billable ai-credit
+        # consumption vs the pooled allowance. Always the LATEST (in-progress)
+        # month, independent of the page period filter: "are we heading into
+        # overage THIS month?" is the question, not "did a closed month breach".
+        # The org/pool-level signal + per-user drivers; no-pool vendors excluded.
+        from dataclasses import asdict as _asdict
+        _ov = forecast_overage(conn, period=None)
+        # Overage is always a calendar month (the pool month). When there's no forecast to take
+        # the month from, fall back to the current month — NOT the page period, which may be the
+        # rolling "last30"/"all" and would leak into the UI.
+        _ov_period = _ov[0].period if _ov else (p_end or (today or date.today())).strftime("%Y-%m")
+        _drivers = []
+        _cp_fc = next((f for f in _ov if f.vendor == "copilot"), None)
+        if _cp_fc is not None:
+            _os, _oe = period_bounds(_ov_period)
+            _factor = _cp_fc.days_in_month / _cp_fc.days_elapsed if _cp_fc.days_elapsed else 1.0
+            _per_seat = _cp_fc.per_seat_aics or 0.0
+            for r in conn.execute(
+                """
+                SELECT COALESCE(u.display_name, e.actor_id) AS who, e.org,
+                       SUM(CASE WHEN e.unit_type = 'ai-credits' THEN e.quantity_requests ELSE 0 END) AS credits
+                FROM events e
+                LEFT JOIN users u ON u.actor_id = e.actor_id AND u.vendor = e.vendor
+                WHERE e.vendor = 'copilot' AND e.event_date BETWEEN ? AND ?
+                GROUP BY 1, 2 HAVING credits > 0
+                ORDER BY credits DESC LIMIT 25
+                """,
+                [_os, _oe],
+            ).fetchall():
+                _credits = float(r[2] or 0.0)
+                _proj = _credits * _factor
+                _drivers.append({
+                    "who": r[0], "org": r[1], "credits": _credits, "projected": _proj,
+                    "pct_of_seat": (_proj / _per_seat * 100.0) if _per_seat else None,
+                })
+        overage = {
+            "period": _ov_period,
+            "forecasts": [_asdict(f) for f in _ov],
+            "drivers": _drivers,
+        }
+
+        # Per-vendor data freshness — max event_date per vendor. Surfaces in
+        # the UI as a "Copilot @ date · Claude @ date" provenance row so the
+        # admin can see which vendor is behind. Copilot CSV typically lags
+        # by ~a week post-month-close; Claude (ccusage) is whatever the user
+        # last uploaded — often same-day.
+        freshness = {}
+        for row in conn.execute(
+            "SELECT vendor, MAX(event_date) FROM events GROUP BY vendor"
+        ).fetchall():
+            freshness[row[0]] = str(row[1]) if row[1] else None
+
+        # Last fully-completed calendar month with data — used as the default
+        # period anchor. "Completed" = NOT the current calendar month (today's
+        # month is by definition still accumulating). The period selector
+        # defaults to this so the headline numbers reflect a closed billing
+        # window instead of mid-month flux. Falls back to None when only the
+        # current month has data.
+        ref_today = today if today is not None else date.today()
+        current_yyyymm = ref_today.strftime("%Y-%m")
+        last_complete_period = None
+        for p in all_periods:  # all_periods is sorted; latest first
+            # Skip the in-flight current month AND any future-dated months
+            # (test fixtures, clock skew, malformed imports — anchoring the
+            # dashboard to a fabricated future month would be worse than the
+            # bug we're fixing). ISO YYYY-MM strings sort lexicographically.
+            if p["period"] >= current_yyyymm:
+                continue
+            last_complete_period = p["period"]
+            break
+
+        # ───────────────────────────────────────────────────────────────────
+        # Forecaster anchor — the LAST COMPLETE calendar month's real usage + bill, so the
+        # forecaster projects forward from a closed month (not mid-month flux or a window-
+        # mismatched run-rate that inflated seats). Reuses the reconciled compute_bill so the
+        # baseline bill == the real invoice. Carries per-user spend (tool-by-tool ULB caps) and
+        # the observed Claude mix (observation-based optimisation savings).
+        # ───────────────────────────────────────────────────────────────────
+        _fc_period = last_complete_period or (all_periods[0]["period"] if all_periods else None)
+        forecast_baseline = None
+        if _fc_period:
+            _fb_start, _fb_end = period_bounds(_fc_period)
+            _fb_bill = billing_to_dict(compute_bill(conn, period_start=_fb_start, period_end=_fb_end))
+            _fb_users = [
+                {"user_key": r[0], "name": r[1], "copilot": float(r[2] or 0), "claude": float(r[3] or 0)}
+                for r in conn.execute(
+                    "SELECT canonical_user_key, MAX(display_name) AS nm, "
+                    "SUM(CASE WHEN vendor='copilot' THEN native_cost_usd ELSE 0 END) AS cp, "
+                    "SUM(CASE WHEN vendor='claude-code' THEN native_cost_usd ELSE 0 END) AS cc "
+                    "FROM unified_user_costs WHERE event_date BETWEEN ? AND ? "
+                    "GROUP BY canonical_user_key HAVING (cp + cc) > 0 ORDER BY (cp + cc) DESC",
+                    [_fb_start, _fb_end],
+                ).fetchall()
+            ]
+            _op = conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN lower(model) LIKE '%opus%' THEN native_cost_usd ELSE 0 END),0), "
+                "COALESCE(SUM(native_cost_usd),0), COALESCE(SUM(output_tokens),0), "
+                "COALESCE(SUM(input_tokens),0)+COALESCE(SUM(output_tokens),0)"
+                "+COALESCE(SUM(cache_read_tokens),0)+COALESCE(SUM(cache_creation_tokens),0), "
+                "COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0) "
+                "FROM events WHERE vendor='claude-code' AND event_date BETWEEN ? AND ?",
+                [_fb_start, _fb_end],
+            ).fetchone()
+            _cc_spend, _tok = float(_op[1] or 0), float(_op[3] or 0)
+            _out, _cr, _cc_tok = float(_op[2] or 0), float(_op[4] or 0), float(_op[5] or 0)
+            _inp = max(0.0, _tok - _out - _cr - _cc_tok)
+            forecast_baseline = {
+                "period": _fc_period,
+                "billing": _fb_bill,
+                "users": _fb_users,
+                "claude_mix": {
+                    "opus_spend":     float(_op[0] or 0),
+                    "total_spend":    _cc_spend,
+                    "opus_share":     (float(_op[0] or 0) / _cc_spend) if _cc_spend else 0.0,
+                    "output_share":   (_out / _tok) if _tok else 0.0,
+                    "cache_hit":      (_cr / (_inp + _cr)) if (_inp + _cr) else 0.0,
+                    "cache_rw_ratio": (_cc_tok / _cr) if _cr else 0.0,
+                },
+            }
+
+        # ───────────────────────────────────────────────────────────────────
+        # GitHub-tool parity aggregates. Match the views in GitHub's premium-
+        # request billing preview so admins can see the same numbers without
+        # bouncing tabs. See research note + the screenshots in the PR body.
+        # ───────────────────────────────────────────────────────────────────
+
+        # 1. Cumulative AIC chart data — per-day cumulative AICs (Copilot
+        # only; this is the Copilot pool view that GitHub shows). Each day
+        # carries the running total in $; the UI then splits the line at the
+        # pool threshold (green within, red above).
+        #
+        # When `practice` is set, only events whose user belongs to that BU
+        # contribute (joined via unified_user_costs), AND the pool threshold
+        # scales down proportionally:
+        #     scoped_pool = org_pool × (users_in_BU / org_licence_count)
+        # This makes the chart answer "is THIS BU using more than its
+        # proportional share of the pool?" instead of "is the WHOLE org over
+        # pool?" (the latter is the All-practices view).
+        cumulative_aic = []
+        org_pool_usd = sum(
+            (v.get("pool_total_org_usd") or 0.0)
+            for v in billing.get("vendors", {}).values()
+            if v.get("vendor") == "copilot"
+        )
+        copilot_v = billing.get("vendors", {}).get("copilot", {})
+        org_licence_count = int(copilot_v.get("licence_count") or 0)
+        if practice_db_slug and org_licence_count > 0:
+            practice_user_count = conn.execute(
+                "SELECT COUNT(DISTINCT actor_id) FROM users "
+                "WHERE vendor = 'copilot' AND practice = ?",
+                [practice_db_slug],
+            ).fetchone()[0] or 0
+            pool_threshold_usd = round(
+                org_pool_usd * practice_user_count / org_licence_count, 2
+            )
+        else:
+            pool_threshold_usd = org_pool_usd
+        if practice_db_slug:
+            cum_query = f"""
+                SELECT event_date::DATE AS d,
+                       COALESCE(SUM(native_cost_usd), 0) AS daily_usd
+                FROM unified_user_costs
+                WHERE vendor = 'copilot' AND practice = ? AND {period_clause}
+                GROUP BY 1 ORDER BY 1
+            """
+            cum_params = [practice_db_slug, *period_params]
+        else:
+            cum_query = f"""
+                SELECT event_date::DATE AS d,
+                       COALESCE(SUM(native_cost_usd), 0) AS daily_usd
+                FROM events
+                WHERE vendor = 'copilot' AND {period_clause}
+                GROUP BY 1 ORDER BY 1
+            """
+            cum_params = period_params
+        running = 0.0
+        for row in conn.execute(cum_query, cum_params).fetchall():
+            d, daily_usd = row
+            running += float(daily_usd or 0)
+            cumulative_aic.append({
+                "date":           d.isoformat() if hasattr(d, "isoformat") else str(d),
+                "daily_usd":      float(daily_usd or 0),
+                "cumulative_usd": round(running, 2),
+                "within_pool":    running <= pool_threshold_usd,
+            })
+
+        # 2. Spend Insights — concentration + percentile segments across
+        # BOTH vendors (Copilot + Claude). Cross-vendor matches the user's
+        # spec that Cost Analysis sections should be cross-vendor where
+        # possible; previously this was Copilot-only.
+        si_practice_clause = "AND practice = ?" if practice_db_slug else ""
+        # Params order must match the clause order: period_params first, then
+        # the practice slug last (because si_practice_clause is appended).
+        si_params = [*period_params, practice_db_slug] if practice_db_slug else period_params
+        user_aic_rows = conn.execute(
+            f"""
+            SELECT canonical_user_key,
+                   MAX(display_name),
+                   COALESCE(SUM(native_cost_usd), 0) AS aic_gross_usd
+            FROM unified_user_costs
+            WHERE {period_clause} {si_practice_clause}
+            GROUP BY 1
+            HAVING aic_gross_usd > 0
+            ORDER BY aic_gross_usd DESC
+            """, si_params,
+        ).fetchall()
+        spend_insights: dict[str, Any] = {
+            "concentration":   [],
+            "top_drivers":     [],
+            "segments":        [],
+            "total_aic_gross": 0.0,
+            "active_users":    0,
+        }
+        if user_aic_rows:
+            total_gross = sum(float(r[2]) for r in user_aic_rows)
+            n_users     = len(user_aic_rows)
+            spend_insights["total_aic_gross"] = round(total_gross, 2)
+            spend_insights["active_users"]    = n_users
+
+            # Concentration: top-1, top-5, top-10%.
+            def _share(rows):
+                s = sum(float(r[2]) for r in rows)
+                return {"users": len(rows), "aic_gross": round(s, 2),
+                        "share_pct": round(100 * s / total_gross, 1) if total_gross else 0}
+            top1  = user_aic_rows[:1]
+            top5  = user_aic_rows[:5]
+            top10pct_n = max(1, int(round(n_users * 0.10)))
+            top10 = user_aic_rows[:top10pct_n]
+            spend_insights["concentration"] = [
+                {"label": "Top user",            **_share(top1)},
+                {"label": "Top 5 users",         **_share(top5)},
+                {"label": f"Top 10% ({top10pct_n} users)", **_share(top10)},
+            ]
+
+            # Top spend drivers (table).
+            spend_insights["top_drivers"] = [
+                {
+                    "rank":      i + 1,
+                    "user_key":  r[0],
+                    "display":   r[1] or r[0],
+                    "aic_gross": round(float(r[2]), 2),
+                    "share_pct": round(100 * float(r[2]) / total_gross, 1) if total_gross else 0,
+                }
+                for i, r in enumerate(user_aic_rows[:10])
+            ]
+
+            # Percentile segments — same boundaries as GitHub's tool (top 5%,
+            # next 15%, middle 55%, lowest 25%, zero).
+            def _segment(rows, label, desc):
+                if not rows:
+                    return {"label": label, "desc": desc, "users": 0, "aic_gross": 0,
+                            "share_pct": 0, "avg": 0, "median": 0}
+                vals  = [float(r[2]) for r in rows]
+                total = sum(vals)
+                vals_sorted = sorted(vals)
+                med = vals_sorted[len(vals_sorted) // 2] if vals_sorted else 0
+                return {
+                    "label":     label,
+                    "desc":      desc,
+                    "users":     len(rows),
+                    "aic_gross": round(total, 2),
+                    "share_pct": round(100 * total / total_gross, 1) if total_gross else 0,
+                    "avg":       round(total / len(rows), 2),
+                    "median":    round(med, 2),
+                }
+            n_power   = max(1, int(round(n_users * 0.05)))
+            n_heavy   = max(1, int(round(n_users * 0.15)))
+            n_light   = max(1, int(round(n_users * 0.25)))
+            # Top 5% (power), next 15% (heavy), middle 55% (typical),
+            # bottom 25% (light). Indices walk from the top of the
+            # sorted-DESC user_aic_rows list.
+            power_seg   = user_aic_rows[:n_power]
+            heavy_seg   = user_aic_rows[n_power:n_power + n_heavy]
+            typical_end = n_users - n_light
+            typical_seg = user_aic_rows[n_power + n_heavy:typical_end]
+            light_seg   = user_aic_rows[typical_end:]
+            spend_insights["segments"] = [
+                _segment(power_seg,   "Power users",   "Top 5% of active users by AIC gross cost."),
+                _segment(heavy_seg,   "Heavy users",   "Next 15% of active users by AIC gross cost."),
+                _segment(typical_seg, "Typical users", "Middle 55% of active users by AIC gross cost."),
+                _segment(light_seg,   "Light users",   "Lowest 25% of active users with AIC gross cost."),
+            ]
+
+        # 3. Per-organization breakdown — multi-org Copilot deployments need
+        # to see each org's PRU + AIC numbers independently (the demo data
+        # has 3 orgs; each is billed separately by GitHub). When practice
+        # is scoped, narrow to events whose user belongs to that BU; an org
+        # with no users in the scope drops out of the list.
+        organizations = []
+        if practice_db_slug:
+            org_query = f"""
+                SELECT COALESCE(NULLIF(e.org, ''), '(no org)') AS org_name,
+                       COUNT(DISTINCT e.actor_id)              AS users,
+                       COALESCE(SUM(e.quantity_requests), 0)   AS prus,
+                       COALESCE(SUM(e.native_cost_usd), 0)     AS aic_gross_usd
+                FROM events e
+                JOIN users u ON e.actor_id = u.actor_id AND e.vendor = u.vendor
+                WHERE e.vendor = 'copilot' AND u.practice = ? AND {period_clause.replace('event_date', 'e.event_date')}
+                GROUP BY 1
+                ORDER BY 4 DESC
+            """
+            org_params = [practice_db_slug, *period_params]
+        else:
+            org_query = f"""
+                SELECT COALESCE(NULLIF(org, ''), '(no org)') AS org_name,
+                       COUNT(DISTINCT actor_id)              AS users,
+                       COALESCE(SUM(quantity_requests), 0)   AS prus,
+                       COALESCE(SUM(native_cost_usd), 0)     AS aic_gross_usd
+                FROM events
+                WHERE vendor = 'copilot' AND {period_clause}
+                GROUP BY 1
+                ORDER BY 4 DESC
+            """
+            org_params = period_params
+        for r in conn.execute(org_query, org_params).fetchall():
+            organizations.append({
+                "org":           r[0],
+                "users":         int(r[1] or 0),
+                "prus":          float(r[2] or 0),
+                "aic_gross_usd": round(float(r[3] or 0), 2),
+            })
+
+        # 4. Per-product split (Copilot vs Copilot Cloud Agent vs others).
+        # GitHub's tool shows this — useful for catching service-account
+        # spend (Cloud Agent uses AICs but isn't a billed seat).
+        products = []
+        for r in conn.execute(
+            f"""
+            SELECT COALESCE(NULLIF(product, ''), '(unknown)') AS p,
+                   COUNT(*)                                   AS rows,
+                   COALESCE(SUM(quantity_requests), 0)        AS prus,
+                   COALESCE(SUM(native_cost_usd), 0)          AS aic_gross_usd
+            FROM events
+            WHERE vendor = 'copilot' AND {period_clause}
+            GROUP BY 1
+            ORDER BY 4 DESC
+            """, period_params,
+        ).fetchall():
+            products.append({
+                "product":       r[0],
+                "rows":          int(r[1] or 0),
+                "prus":          float(r[2] or 0),
+                "aic_gross_usd": round(float(r[3] or 0), 2),
+            })
+
+        return {
+            "practices": practices,
+            "totals": {
+                "users":          total_users,
+                "native_usd":     native_total,
+                "normalised_usd": norm_total,
+                "avg_per_user":   (native_total / total_users) if total_users else 0,
+                "period":         f"{d0} → {d1}" if d0 else "",
+                "spend_copilot":  spend_copilot,
+                "spend_cc":       spend_cc,
+                "copilot_users":  copilot_users,
+                "cc_users":       cc_users,
+            },
+            "billing":          billing,
+            "forecast_baseline": forecast_baseline,
+            "overage":          overage,
+            # Re-homed from the retired Streamlit upload page: warn (in the UI)
+            # when the events store predates the current identity hash scheme.
+            "hash_scheme_warning": check_events_hash_scheme(conn),
+            "vendor_split":     vendor_split,
+            "plan_mix":         plan_mix,
+            "models":           models,
+            "weeks":            weeks,
+            "practice_rollup":  practice_rollup,
+            "users":            users,
+            "uploads":          uploads,
+            "period":           {
+                "current":         period or "all",
+                "default":         "last30",
+                "options":         all_periods,
+                "last_complete":   last_complete_period,
+            },
+            "data_freshness":   freshness,
+            # GitHub-tool parity fields (see screenshots in PR #24).
+            # `practice_scope` echoes the active filter (None = org-wide).
+            "cumulative_aic":   cumulative_aic,
+            "pool_threshold_usd": round(pool_threshold_usd, 2),
+            "spend_insights":   spend_insights,
+            "organizations":    organizations,
+            "products":         products,
+            "practice_scope":   practice_db_slug,
+            "optimisations":    [
+                {"code": o.code, "label": o.label, "short": o.short,
+                 "default": o.default_savings, "applies": o.applies_to,
+                 "practice_group": o.practice_group}
+                for o in OPTIMISATIONS
+            ],
+            # Capabilities are a static catalog snapshot — they don't
+            # respond to the period filter. Detections DO honour the
+            # period filter (they're data-derived). The asymmetry is
+            # deliberate: the catalog is "what models are available";
+            # the detections are "what's happening in the data window".
+            "capabilities":     _build_capabilities_section(conn),
+            "detections":       detect_patterns(
+                conn, period_clause=period_clause, period_params=period_params,
+            ),
+            # Severities the client may receive on a detection. Derived
+            # from the ``Severity`` Literal in ``aeuf.core.patterns`` so
+            # the JS whitelist + class-name CSS guards never drift from
+            # what the server can actually emit. The Forecaster's
+            # ``ALLOWED_SEVERITIES`` set is built from this list.
+            "severities":       list(get_args(Severity)),
+        }
+    finally:
+        conn.close()
+
+
+# ── HTML page serving ───────────────────────────────────────────────────────
+_DATA_SCRIPT_RE   = re.compile(r'<script\s+src="assets/data\.js"[^>]*></script>', re.IGNORECASE)
+# Match every locally-served assets/<name>.js so we can append a cache-busting
+# query param. Without this, browsers happily hold the previous build's JS
+# after a server restart, which manifests as render() throwing when it tries
+# to call a function the old bundle never exported (e.g. F.billingForecast).
+_ASSET_SCRIPT_RE  = re.compile(r'<script\s+src="(assets/[^"?]+\.js)"\s*></script>', re.IGNORECASE)
+
+
+def _asset_version() -> str:
+    """Cache-bust key — newest mtime across the assets dir. Changes on every
+    deploy, but stays stable within a build so browsers can revalidate cleanly."""
+    try:
+        mt = max(p.stat().st_mtime for p in (STATIC_DIR / "assets").iterdir() if p.is_file())
+        return str(int(mt))
+    except (OSError, ValueError):
+        return str(int(time.time()))
+
+
+def _render_page(filename: str, period: str | None = None,
+                 practice: str | None = None,
+                 request: Request | None = None) -> str:
+    """Read a bundle HTML page, inject a bootstrap <script> block before data.js,
+    and append a cache-busting `?v=<asset-mtime>` to every local script tag.
+    `period` (YYYY-MM) scopes every bootstrap aggregate to a single month.
+    `practice` (BU slug or id) narrows the GitHub-parity aggregates to one BU.
+    `request` is the FastAPI Request, threaded through so we can resolve the
+    active user's identity + admin flag and ship them in AEUF_BOOT — the nav
+    in shell.js hides the Admin link when is_admin is false."""
+    html_path = STATIC_DIR / filename
+    if not html_path.exists():
+        raise HTTPException(404, f"page {filename} not found")
+    html = html_path.read_text(encoding="utf-8")
+    boot = build_bootstrap_data(period=period, practice=practice)
+    # User identity for client-side role-aware UI (e.g. hide Admin link from
+    # viewers). The page itself stays ungated — only API endpoints under
+    # /api/admin/* enforce role server-side. This just stops viewers from
+    # clicking a link that would land them on a broken-looking admin page
+    # full of 403 errors.
+    if request is not None:
+        try:
+            user = get_user(request)
+            boot["user"] = {"email": user.email, "is_admin": user.is_admin}
+        except Exception as exc:  # pragma: no cover — defensive
+            log.warning("could not resolve user for bootstrap: %s", exc)
+            boot["user"] = {"email": None, "is_admin": False}
+    else:
+        boot["user"] = {"email": None, "is_admin": False}
+    version = _asset_version()
+    # XSS defence: json.dumps does not escape `/`, so a DB-stored string
+    # containing `</script>` would break out of this inline script tag.
+    # Replace the close-tag sequence with the JS-equivalent before injection.
+    boot_json = json.dumps(boot, default=str).replace("</", "<\\/")
+    boot_js = (
+        '<script>'
+        f'window.AEUF_BOOT = {boot_json};'
+        '</script>\n  '
+    )
+    replacement = boot_js + f'<script src="assets/data.js?v={version}"></script>'
+    html, n = _DATA_SCRIPT_RE.subn(lambda _m: replacement, html)
+    # Stamp every other locally-loaded JS (charts, forecast, shell) with the
+    # same version so they all invalidate together.
+    html = _ASSET_SCRIPT_RE.sub(rf'<script src="\1?v={version}"></script>', html)
+    return html
+
+
+log = logging.getLogger("aeuf.server")
+
+# Route the app's own loggers (aeuf.*) to stdout at INFO so operational events are visible in
+# `az containerapp logs` — notably the nightly Copilot sync's "scheduler started" / catch-up /
+# "synced N rows". Without this, the logger has no handler and inherits root's WARNING, so a
+# routine nightly success was invisible (only a crash, via the done-callback ERROR, surfaced).
+# Level overridable via AEUF_LOG_LEVEL. Propagation is left on (root has no handler under
+# uvicorn, so no double-logging) so pytest caplog and any aggregator still see the records.
+_aeuf_logger = logging.getLogger("aeuf")
+if not any(isinstance(h, logging.StreamHandler) for h in _aeuf_logger.handlers):
+    _handler = logging.StreamHandler(sys.stdout)
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    _aeuf_logger.addHandler(_handler)
+_aeuf_logger.setLevel(getattr(logging, os.environ.get("AEUF_LOG_LEVEL", "INFO").upper(), logging.INFO))
+
+
+def _rate_limit_key(request: Request) -> str:
+    """Key rate limits by authenticated email when available, IP otherwise.
+
+    Per-user keying matters because every browser inside the corp NAT comes
+    from the same egress IP; without it, one heavy user would lock everyone
+    out. Falls back to remote address for the (rare) unauth paths like /health.
+    """
+    user = getattr(request.state, "user", None)
+    if user is not None and getattr(user, "email", None):
+        return user.email
+    return get_remote_address(request)
+
+
+# Global default per identity: enough headroom for the dashboard's burst of
+# 5-8 concurrent AJAX calls on page load plus rapid navigation across pages,
+# while still catching deliberate abuse. The two limits compose: a single
+# burst can be up to 30 within a second, but sustained ≥300/min still trips.
+# Mutating routes (ingest, pricing refresh, sync) get tighter per-route caps
+# via @limiter.limit("…") decorators on the handlers themselves.
+limiter = Limiter(key_func=_rate_limit_key, default_limits=["300/minute", "30/second"])
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """Attach baseline security headers to every response.
+
+    CSP keeps 'unsafe-inline' because the static UI inlines lots of small
+    bootstrap scripts and inline styles. A strict CSP would break the
+    landing page. Tighten this when the UI moves to nonce'd scripts.
+    """
+    async def dispatch(self, request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault(
+            "Strict-Transport-Security",
+            "max-age=63072000; includeSubDomains; preload",
+        )
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.plot.ly; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; "
+            "connect-src 'self'; "
+            "frame-ancestors 'none'; "
+            "base-uri 'self'",
+        )
+        response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        return response
+
+
+app = FastAPI(title="AEUF Cost Forecaster")
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, lambda req, exc: JSONResponse(
+    {"detail": f"rate limit exceeded: {exc.detail}"}, status_code=429,
+))
+# Middleware stack (Starlette is LIFO — last added runs OUTERMOST for the
+# request, INNERMOST for the response):
+#   auth_middleware     ← outermost: sets request.state.user before anything
+#   SecurityHeadersMW   ← adds response headers on the way out
+#   SlowAPIMiddleware   ← evaluates the rate-limit key, which reads
+#                          request.state.user; MUST stay below auth_middleware
+#                          in this file so it runs AFTER auth on the request.
+# Do not reorder without re-validating the rate-limit-key path; the existing
+# tests pin this order via the 429 test in tests/test_server.py.
+app.add_middleware(SlowAPIMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
+app.middleware("http")(auth_middleware)
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Catch-all so unhandled exceptions never leak a stack trace to the client.
+
+    HTTPException is handled by FastAPI's default handler and bypasses this one,
+    so the typed 4xx messages we raise on purpose still reach the user verbatim.
+    """
+    error_id = uuid.uuid4().hex[:12]
+    log.error(
+        "unhandled exception error_id=%s path=%s",
+        error_id, request.url.path, exc_info=exc,
+    )
+    return JSONResponse(
+        {"detail": "internal error", "error_id": error_id},
+        status_code=500,
+    )
+
+
+app.mount("/assets", StaticFiles(directory=str(STATIC_DIR / "assets")), name="assets")
+
+
+@app.get("/health")
+def health() -> dict:
+    """Container Apps readiness probe. Returns 200 once the events table is initialised."""
+    try:
+        conn = _get_conn()
+        try:
+            conn.execute("SELECT 1 FROM events LIMIT 1")
+        finally:
+            conn.close()
+        return {"status": "ok"}
+    except Exception as e:
+        return {"status": "starting", "detail": str(e)[:120]}
+
+
+@app.on_event("startup")
+def _ensure_schema_on_startup() -> None:
+    """Make sure events + identity + pricing tables exist before any request.
+
+    Also: copy the image-baked licences seed to the persistent /data mount on
+    first start (idempotent — no-ops if /data/licenses.yaml already exists).
+    """
+    ensure_licenses_seed()
+    conn = _get_rw_conn()
+    try:
+        ensure_events_schema(conn)
+        ensure_identity_schema(conn)
+    finally:
+        conn.close()
+
+
+@app.get("/", response_class=HTMLResponse)
+def root(request: Request, period: str | None = None, practice: str | None = None) -> str:
+    return _render_page("enterprise.html", period=period, practice=practice, request=request)
+
+
+@app.get("/{page_name}.html", response_class=HTMLResponse)
+def page(request: Request, page_name: str, period: str | None = None,
+         practice: str | None = None) -> str:
+    return _render_page(f"{page_name}.html", period=period, practice=practice, request=request)
+
+
+# ── Ingest endpoints (real backend) ─────────────────────────────────────────
+def _new_ingest_id() -> str:
+    return f"ts-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+
+
+# Vendor + model name pattern for `model:path` admin routes. Permissive enough
+# to cover real model strings ("anthropic/claude-sonnet-4-5", "gpt-4o-2024-08-06",
+# "openai/o3-mini") and the colon-prefixed bedrock variants
+# ("anthropic.claude-3-5-sonnet-20240620-v1:0") but tight enough that a hostile
+# admin can't smuggle path segments or SQL meta-chars through the URL. Length
+# cap keeps the attack surface bounded.
+_MODEL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9._:/+-]{1,120}$")
+_VENDOR_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def _validate_pricing_route(vendor: str, model: str) -> None:
+    """Reject malformed vendor/model path segments before they hit the DB."""
+    if not _VENDOR_PATTERN.match(vendor):
+        raise HTTPException(400, "invalid vendor")
+    if not _MODEL_NAME_PATTERN.match(model):
+        raise HTTPException(400, "invalid model name")
+
+
+def _safe_upload_target(upload_dir: Path, raw_filename: str | None) -> Path:
+    """Resolve `upload_dir / raw_filename` safely against path traversal.
+
+    Strips any path components from the client-supplied filename, then
+    verifies the resolved target stays under `upload_dir`. Defends against
+    `file.filename = "../../app/data/events.duckdb"` style attacks.
+    """
+    safe_name = Path(raw_filename or "upload.bin").name or "upload.bin"
+    target = (upload_dir / safe_name).resolve()
+    if not target.is_relative_to(upload_dir.resolve()):
+        raise HTTPException(400, "invalid filename")
+    return target
+
+
+@app.post("/api/ingest/copilot", dependencies=[Depends(require_admin)])
+@limiter.limit("5/minute")
+async def ingest_copilot(request: Request, file: UploadFile = File(...)) -> dict:
+    """Ingest a Copilot CSV via the existing adapter."""
+    ingest_id = _new_ingest_id()
+    upload_dir = UPLOAD_ROOT / ingest_id
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    target = _safe_upload_target(upload_dir, file.filename)
+    content = await file.read()
+    target.write_bytes(content)
+    started = datetime.now()
+    conn = _get_rw_conn()
+    try:
+        ensure_events_schema(conn)
+        ensure_identity_schema(conn)
+        df = cp_ingest(target, source=f"copilot:{file.filename}:{ingest_id}")
+        new_rows, _ = insert_events(conn, df, staging=f"staging_{ingest_id.replace('-', '_')}")
+        cost = float(df["native_cost_usd"].sum())
+        # Auto-create users for any new actor_ids — Copilot CSVs carry many
+        # users per file, so the endpoint reconciles the users table to events.
+        new_users = auto_create_users_from_events(conn, vendor="copilot")
+        record_ingest_run(
+            conn, ingest_id=ingest_id, file_index=0,
+            started_at=started, completed_at=datetime.now(),
+            vendor="copilot", file_name=file.filename, file_path=str(target),
+            user_key=None, display_name=None, plan_type=None, practice=None,
+            rows_ingested=len(df), new_rows=new_rows,
+            native_cost_usd=cost, status="success", error_msg=None,
+        )
+        # Refresh + normalise
+        pricing_refresh(conn)
+        normalise(conn)
+    finally:
+        conn.close()
+    return {"ingest_id": ingest_id, "rows": len(df), "new_rows": new_rows,
+            "cost": cost, "new_users": new_users}
+
+
+@app.post("/api/ingest/ccusage")
+@limiter.limit("10/minute")
+async def ingest_ccusage(
+    request: Request,
+    file: UploadFile = File(...),
+    user_key: str | None = Form(None),
+    display_name: str | None = Form(None),
+    plan_type: str = Form("max"),
+    practice: str | None = Form(None),
+    email: str | None = Form(None),
+) -> dict:
+    """Ingest a ccusage JSON. Two paths based on the caller's role:
+
+    - **Admin**: full form-field override. user_key / display_name / practice
+      / email all come from the form. Used for bulk-uploading colleagues'
+      JSON files from one admin session.
+    - **Non-admin (any authenticated user)**: attribution is FORCED from the
+      caller's Entra principal regardless of what the form fields say.
+      user_key + display_name + email all come from the auth identity. The
+      practice field is honoured if supplied (the user may know their own
+      practice slug); admin override remains for cases where a user joins a
+      new practice and the admin reassigns.
+
+    Non-admin path is the self-service flow surfaced in the upload page's
+    "Upload your own Claude Code usage" card; admin path is "Bulk upload
+    on behalf of a teammate".
+
+    Plan tier defaults to `max` either way; admin or user can pick another
+    via the form (api / pro / max20 / max).
+    """
+    auth_user = get_user(request)
+    is_admin = auth_user.is_admin
+
+    if is_admin:
+        # Admin path requires the form fields (used to ingest a colleague's
+        # file with explicit attribution).
+        if not user_key or not display_name or not practice:
+            raise HTTPException(
+                400,
+                "admin upload requires user_key, display_name, and practice form fields",
+            )
+        # Normalise email — admin can clear by sending blank.
+        norm_email = (email or "").strip().lower() or None
+    else:
+        # Non-admin path: ignore form fields that would let a user impersonate.
+        # user_key comes from email (lowered local-part-only is too lossy; use
+        # the email itself so it's stable across renames and unambiguous).
+        if not auth_user.email:
+            raise HTTPException(401, "authenticated principal has no email")
+        user_key = auth_user.email
+        display_name = auth_user.name or auth_user.email
+        norm_email = auth_user.email.strip().lower()
+        # The user may know their practice — accept it. If they don't supply
+        # one, leave practice as-is (don't wipe a previously-assigned one).
+
+    ingest_id = _new_ingest_id()
+    upload_dir = UPLOAD_ROOT / ingest_id
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    target = _safe_upload_target(upload_dir, file.filename)
+    content = await file.read()
+    target.write_bytes(content)
+    started = datetime.now()
+    conn = _get_rw_conn()
+    try:
+        ensure_events_schema(conn)
+        ensure_identity_schema(conn)
+        df = cc_ingest(target, actor=user_key, source=f"claude-code:{file.filename}:{ingest_id}")
+        new_rows, _ = insert_events(conn, df, staging=f"staging_{ingest_id.replace('-', '_')}")
+        cost = float(df["native_cost_usd"].sum())
+        # Preserve previously-set email if the upload omitted it (e.g., a
+        # non-admin re-upload where get_user.email is still None for a corp
+        # principal without a verified mail claim — defensive).
+        if norm_email is None:
+            prev = conn.execute(
+                "SELECT email FROM users WHERE user_key = ? AND vendor = 'claude-code'",
+                [user_key],
+            ).fetchone()
+            norm_email = prev[0] if prev else None
+        # Preserve previously-set practice if non-admin upload didn't supply one.
+        effective_practice = practice
+        if not is_admin and not effective_practice:
+            prev = conn.execute(
+                "SELECT practice FROM users WHERE user_key = ? AND vendor = 'claude-code'",
+                [user_key],
+            ).fetchone()
+            effective_practice = prev[0] if prev else None
+        upsert_user(
+            conn,
+            user_key=user_key, display_name=display_name,
+            vendor="claude-code", actor_id=f"claude-code:_:{user_key}",
+            plan_type=plan_type, practice=effective_practice, email=norm_email,
+        )
+        record_ingest_run(
+            conn, ingest_id=ingest_id, file_index=0,
+            started_at=started, completed_at=datetime.now(),
+            vendor="claude-code", file_name=file.filename, file_path=str(target),
+            user_key=user_key, display_name=display_name,
+            plan_type=plan_type, practice=effective_practice,
+            rows_ingested=len(df), new_rows=new_rows,
+            native_cost_usd=cost, status="success", error_msg=None,
+        )
+        pricing_refresh(conn)
+        normalise(conn)
+    finally:
+        conn.close()
+    return {
+        "ingest_id": ingest_id, "rows": len(df), "new_rows": new_rows,
+        "cost": cost, "self_service": not is_admin,
+        "attributed_to": user_key,
+    }
+
+
+@app.post("/api/ingest/ccusage-consolidated")
+@limiter.limit("10/minute")
+async def ingest_ccusage_consolidated(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    email: str | None = Form(None),
+    absorb: str = Form(""),
+    plan_type: str | None = Form(None),  # None → preserve existing (or default 'max' for new)
+    practice: str | None = Form(None),
+    same_machine: bool = Form(True),  # True → most-complete merge; False → sum (diff machines)
+) -> JSONResponse:
+    """Consolidate a person's Claude usage from one-or-more `ccusage daily --json` files into
+    a single email-attributed identity (`claude-code:_:<email>`), summing across files (one
+    export per machine) and REPLACING that identity's data in the covered date range — so
+    re-uploads never accumulate and mistakes are recoverable. Rejects `--group-by-project`.
+
+    Self-service (any authenticated user): attribution is FORCED to the caller's own email;
+    the `email`/`absorb` fields are ignored (a user cannot attribute to, or delete, anyone
+    else). Admins may set `email` (upload on a teammate's behalf) and `absorb` (comma-separated
+    old actor_ids to delete as part of a cleanup)."""
+    auth_user = get_user(request)
+    if auth_user.is_admin:
+        email = (email or auth_user.email or "").strip().lower()
+        absorb_actors = [a.strip() for a in (absorb or "").split(",") if a.strip()]
+    else:
+        if not auth_user.email:
+            raise HTTPException(401, "your sign-in has no email; cannot attribute your usage")
+        email = auth_user.email.strip().lower()
+        absorb_actors = []  # never honour for non-admins
+    if not email or "@" not in email:
+        raise HTTPException(400, "a valid email is required (the identity to attribute to)")
+    actor_id = f"claude-code:_:{email}"
+
+    payloads, names = [], []
+    for f in files:
+        raw = await f.read()
+        try:
+            payloads.append(json.loads(raw))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise HTTPException(400, f"{f.filename}: not valid JSON ({e})") from e
+        names.append(f.filename)
+    try:
+        df = consolidate_ccusage(
+            payloads, email=email, source=f"claude-code-consolidated:{email}",
+            merge="max" if same_machine else "sum",
+        )
+    except CcusageSchemaError as e:
+        raise HTTPException(400, f"consolidation rejected: {e}") from e
+
+    rows_in = len(df)
+    lo = df["event_date"].min().date().isoformat() if rows_in else None
+    hi = df["event_date"].max().date().isoformat() if rows_in else None
+
+    started = datetime.now()
+    ingest_id = _new_ingest_id()
+    conn = _get_rw_conn()
+    deleted: dict[str, int] = {}
+    warnings: list[str] = []
+    new_rows = 0
+    cost = 0.0
+    try:
+        ensure_events_schema(conn)
+        ensure_identity_schema(conn)
+        # Atomic: the absorb-delete + range-delete + insert must all-or-nothing, else an
+        # insert failure after the deletes would lose data (DuckDB autocommits per statement).
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            # Absorb (delete) old mislabelled actors. Warn if any had data OUTSIDE the upload's
+            # range — that history is removed and NOT refilled (the lose-Mar-Apr trap).
+            for a in absorb_actors:
+                if a == actor_id:
+                    continue  # never delete the very identity we're writing
+                n = conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE vendor='claude-code' AND actor_id=?", [a]
+                ).fetchone()[0]
+                if not n:
+                    warnings.append(f"absorb actor {a!r} had no rows (typo?)")
+                    continue
+                if lo is not None:
+                    outside = conn.execute(
+                        "SELECT COUNT(*) FROM events WHERE vendor='claude-code' AND actor_id=? AND "
+                        "(CAST(event_date AS DATE) < CAST(? AS DATE) OR CAST(event_date AS DATE) > CAST(? AS DATE))",
+                        [a, lo, hi],
+                    ).fetchone()[0]
+                    if outside:
+                        warnings.append(
+                            f"absorbed {a}: {outside} of {n} rows were OUTSIDE your upload range "
+                            f"{lo}..{hi} and are now gone — ensure your files cover them"
+                        )
+                conn.execute("DELETE FROM events WHERE vendor='claude-code' AND actor_id=?", [a])
+                deleted[a] = int(n)
+            # Replace this identity's data within the covered range (idempotent re-upload).
+            if rows_in:
+                nrep = conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE vendor='claude-code' AND actor_id=? "
+                    "AND CAST(event_date AS DATE) BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)",
+                    [actor_id, lo, hi],
+                ).fetchone()[0]
+                conn.execute(
+                    "DELETE FROM events WHERE vendor='claude-code' AND actor_id=? "
+                    "AND CAST(event_date AS DATE) BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)",
+                    [actor_id, lo, hi],
+                )
+                if nrep:
+                    deleted[f"{actor_id} (replaced {lo}..{hi})"] = int(nrep)
+                new_rows, _ = insert_events(conn, df, staging=f"cons_{ingest_id.replace('-', '_')}")
+                cost = float(df["native_cost_usd"].sum())
+            # upsert_user is DELETE+INSERT (overwrites). PRESERVE the user's existing name /
+            # practice / plan so a re-upload never silently wipes their BU or display name.
+            prev = conn.execute(
+                "SELECT display_name, practice, plan_type FROM users "
+                "WHERE user_key = ? AND vendor = 'claude-code'", [email],
+            ).fetchone()
+            prev_name, prev_practice, prev_plan = prev if prev else (None, None, None)
+            # Inherit the person's BU + name from ANY existing user_key sharing this SSO email
+            # (e.g. their Copilot identity). Without this, a brand-new Claude key lands with no
+            # practice and the person's Claude spend drops out of their business unit.
+            kin = conn.execute(
+                "SELECT MAX(practice), MAX(display_name) FROM users "
+                "WHERE LOWER(email) = LOWER(?) AND vendor <> 'claude-code'", [email],
+            ).fetchone()
+            kin_practice, kin_name = (kin or (None, None))
+            own_name = auth_user.name if (auth_user.email and email == auth_user.email.strip().lower()) else None
+            eff_name = own_name or prev_name or kin_name or email
+            eff_practice = practice or prev_practice or kin_practice
+            eff_plan = plan_type or prev_plan or "max"
+            upsert_user(
+                conn, user_key=email, display_name=eff_name, vendor="claude-code",
+                actor_id=actor_id, plan_type=eff_plan, practice=eff_practice, email=email,
+            )
+            record_ingest_run(
+                conn, ingest_id=ingest_id, file_index=0,
+                started_at=started, completed_at=datetime.now(),
+                vendor="claude-code", file_name=", ".join(names) or "(none)",
+                file_path=f"(consolidated: {len(names)} file(s))",
+                user_key=email, display_name=eff_name, plan_type=eff_plan, practice=eff_practice,
+                rows_ingested=rows_in, new_rows=new_rows, native_cost_usd=cost,
+                status="success", error_msg="; ".join(warnings) or None,
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        pricing_refresh(conn)
+        normalise(conn)
+    finally:
+        conn.close()
+    log.warning("CONSOLIDATED ccusage by admin=%s -> %s: %d rows from %s; deleted=%s; warnings=%s",
+                get_user(request).email, email, rows_in, names, deleted, warnings)
+    return JSONResponse({
+        "status": "success", "attributed_to": email, "files": names,
+        "rows": rows_in, "new_rows": new_rows, "cost": round(cost, 2),
+        "deleted": deleted, "warnings": warnings,
+    })
+
+
+@app.get("/api/bootstrap")
+def api_bootstrap(period: str | None = None,
+                  practice: str | None = None) -> JSONResponse:
+    """JSON-only data feed (alternative to the in-HTML inline)."""
+    return JSONResponse(build_bootstrap_data(period=period, practice=practice))
+
+
+@app.get("/api/periods")
+def api_periods() -> JSONResponse:
+    """List every billing period (YYYY-MM) with data in the events table.
+    Used by the period picker in the global nav."""
+    conn = _get_conn()
+    try:
+        return JSONResponse({"periods": list_periods(conn)})
+    finally:
+        conn.close()
+
+
+@app.get("/api/comparison")
+def api_comparison() -> JSONResponse:
+    """Per-period bill breakdown for the comparison view: every YYYY-MM in
+    the data + a totals row. Reuses compute_bill so per-period overrides
+    (consumed_aics_override, etc.) apply."""
+    conn = _get_conn()
+    try:
+        periods = list_periods(conn)
+        rows = []
+        for p in periods:
+            p_start, p_end = period_bounds(p["period"])
+            b = billing_to_dict(compute_bill(conn, period_start=p_start, period_end=p_end))
+            rows.append({"period": p["period"], **b, "events": p["events"]})
+        # Roll-up across all periods (uses full window, no period filter).
+        all_b = billing_to_dict(compute_bill(conn))
+        return JSONResponse({"periods": rows, "all": all_b})
+    finally:
+        conn.close()
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Admin API — users / files / pricing
+# ═════════════════════════════════════════════════════════════════════════════
+from pydantic import BaseModel  # noqa: E402
+
+from aeuf.core.normalise import normalise as _normalise_events  # noqa: E402
+from aeuf.core.pricing import ensure_pricing_schema_migration  # noqa: E402
+
+
+@app.get("/api/admin/claude-labels", dependencies=[Depends(require_admin)])
+def admin_claude_labels() -> JSONResponse:
+    """List each Claude-Code label (actor) with a friendly name, events, spend, and date span —
+    powers the 'tidy duplicate Claude labels' cleanup. Deleting one removes ONLY that label's
+    Claude rows; Copilot is never touched (the delete is vendor-scoped)."""
+    conn = _get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT e.actor_id, COALESCE(MAX(u.display_name), e.actor_id) AS name, "
+            "       COUNT(*) AS events, ROUND(SUM(e.native_cost_usd), 2) AS spend, "
+            "       MIN(e.event_date) AS first_day, MAX(e.event_date) AS last_day, MAX(u.email) AS email "
+            "FROM events e LEFT JOIN users u ON u.actor_id = e.actor_id "
+            "WHERE e.vendor = 'claude-code' GROUP BY e.actor_id ORDER BY spend DESC NULLS LAST"
+        ).fetchall()
+        return JSONResponse({"labels": [
+            {"actor_id": r[0], "name": r[1], "events": int(r[2]),
+             "spend": float(r[3] or 0), "first_day": str(r[4]), "last_day": str(r[5]), "email": r[6]}
+            for r in rows
+        ]})
+    finally:
+        conn.close()
+
+
+class ClaudeLabelDelete(BaseModel):
+    actor_id: str
+
+
+@app.post("/api/admin/claude-labels/delete", dependencies=[Depends(require_admin)])
+@limiter.limit("10/minute")
+def admin_delete_claude_label(request: Request, req: ClaudeLabelDelete) -> JSONResponse:
+    """Delete ONE Claude-Code label's rows. Vendor-scoped: it can only ever touch
+    `vendor='claude-code'`, so Copilot data is physically unaffected."""
+    actor_id = (req.actor_id or "").strip()
+    if not actor_id:
+        raise HTTPException(400, "actor_id is required")
+    conn = _get_rw_conn()
+    try:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE vendor='claude-code' AND actor_id=?", [actor_id]
+        ).fetchone()[0]
+        conn.execute("DELETE FROM events WHERE vendor='claude-code' AND actor_id=?", [actor_id])
+        # No pricing_refresh / normalise: a delete creates no rows that need pricing, and the
+        # surviving rows keep their normalised cost (the dashboard re-aggregates from `events`
+        # each load). The existing per-user delete omits them too — and pricing_refresh does a
+        # LiteLLM *network* fetch that can blip and 500 a delete that should never need the net.
+    except Exception as e:  # surface the real cause instead of a bare "internal error"
+        log.exception("claude-label delete failed for %s", actor_id)
+        raise HTTPException(500, f"delete failed: {e}") from e
+    finally:
+        conn.close()
+    log.warning("CLAUDE LABEL DELETE by admin=%s: %s (%d events)",
+                get_user(request).email, actor_id, n)
+    return JSONResponse({"status": "success", "actor_id": actor_id, "events_deleted": int(n)})
+
+
+class UserPatch(BaseModel):
+    display_name: str | None = None
+    plan_type:    str | None = None
+    practice:     str | None = None
+    email:        str | None = None  # empty string clears; null leaves unchanged
+    # Optional vendor scope: when set (e.g. "claude-code"), the PATCH only
+    # updates rows for that vendor. Used by the Admin → Users tab's Claude
+    # plan editor — setting plan_type=max20 should only touch the Claude
+    # row, never the Copilot row (which is always 'enterprise').
+    vendor:       str | None = None
+
+
+class PricingPatch(BaseModel):
+    input_cost_per_token:          float | None = None
+    output_cost_per_token:         float | None = None
+    cache_read_cost_per_token:     float | None = None
+    cache_creation_cost_per_token: float | None = None
+
+
+class DiscountPatch(BaseModel):
+    discount_pct: float    # e.g. 22.0 means 22% off the LiteLLM rate
+
+
+@app.get("/api/admin/practice-coverage", dependencies=[Depends(require_admin)])
+def admin_practice_coverage() -> JSONResponse:
+    """Per-vendor breakdown of users with a business unit assigned vs none.
+
+    Surfaces a stat the Cost Analysis page silently depends on: when
+    most users have practice=NULL, the BU filter returns "No data"
+    everywhere even though the events exist. The Admin → Users tab
+    uses this to render a banner pointing the admin at People Sync.
+    Returned shape: {vendor: {with_practice: int, no_practice: int,
+    coverage_pct: float}}.
+    """
+    conn = _get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT vendor,
+                   SUM(CASE WHEN practice IS NOT NULL AND practice <> '' THEN 1 ELSE 0 END) AS with_practice,
+                   SUM(CASE WHEN practice IS NULL OR practice = '' THEN 1 ELSE 0 END)       AS no_practice
+            FROM users
+            GROUP BY vendor
+            """
+        ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            vendor, withp, nop = r[0], int(r[1] or 0), int(r[2] or 0)
+            total = withp + nop
+            out[vendor] = {
+                "with_practice": withp,
+                "no_practice":   nop,
+                "total":         total,
+                "coverage_pct":  round(100 * withp / total, 1) if total else 0,
+            }
+        return JSONResponse({"vendors": out})
+    finally:
+        conn.close()
+
+
+@app.get("/api/admin/users", dependencies=[Depends(require_admin)])
+def admin_list_users(q: str = "", practice: str = "", limit: int = 1000) -> JSONResponse:
+    """Canonical-user list — one row per actual person, NOT per user_key.
+
+    Why: the Copilot CSV's actor_id is `copilot:<org>:<username>`, so the
+    same human reporting under multiple orgs (or one with a blank org →
+    `_` placeholder) produces multiple user_key rows pointing at the same
+    person. The dashboard's unified_user_costs view already collapses them
+    by email; this endpoint mirrors that grouping so the Admin → Users tab
+    and the dashboard cards always show the same person count and spend.
+
+    Grouping key: COALESCE(LOWER(email), user_key) — same canonical_user_key
+    expression used by unified_user_costs. Users without an email collapse
+    on their own user_key (no false-positive merges).
+
+    Each canonical row carries an `underlying_keys` array listing every
+    user_key that rolled up into it, so admin save/delete actions can
+    propagate cleanly and the UI can show "appears under N rows" detail.
+    """
+    conn = _get_conn()
+    try:
+        where = []
+        params: list = []
+        if q:
+            where.append("(LOWER(u.display_name) LIKE ? OR LOWER(u.user_key) LIKE ?)")
+            params += [f"%{q.lower()}%", f"%{q.lower()}%"]
+        if practice:
+            where.append("u.practice = ?")
+            params.append(practice)
+        clause = ("WHERE " + " AND ".join(where)) if where else ""
+        rows = conn.execute(
+            f"""
+            SELECT
+                -- canonical key: lowercased email if set, else user_key
+                COALESCE(LOWER(u.email), u.user_key)             AS canonical_key,
+                MAX(u.display_name)                              AS display_name,
+                STRING_AGG(DISTINCT u.user_key, ',')             AS underlying_keys,
+                STRING_AGG(DISTINCT u.vendor, ',')               AS vendors,
+                STRING_AGG(DISTINCT u.plan_type || ' (' || u.vendor || ')', ', ') AS plans_full,
+                MAX(u.practice)                                  AS practice,
+                MAX(u.email)                                     AS email,
+                -- Claude-vendor plan specifically (Pro/Max/Max20/API) — the
+                -- only vendor whose plan is admin-editable today; Copilot is
+                -- always 'enterprise'. NULL when the user has no Claude row.
+                MAX(CASE WHEN u.vendor = 'claude-code' THEN u.plan_type END) AS plan_type_cc,
+                COALESCE(SUM(e.native_cost_usd), 0)              AS spend_total,
+                COUNT(e.source_row_hash)                         AS events,
+                MIN(e.event_date)                                AS first_seen,
+                MAX(e.event_date)                                AS last_seen
+            FROM users u
+            LEFT JOIN events e ON e.actor_id = u.actor_id AND e.vendor = u.vendor
+            {clause}
+            GROUP BY canonical_key
+            ORDER BY spend_total DESC
+            LIMIT {int(limit)}
+            """,
+            params,
+        ).fetchall()
+        out = [{
+            "canonical_key":   r[0],
+            "display_name":    r[1],
+            "underlying_keys": (r[2] or "").split(",") if r[2] else [],
+            "user_key":        (r[2] or "").split(",")[0] if r[2] else r[0],
+            "vendors":         (r[3] or "").split(",") if r[3] else [],
+            "plans":           r[4],
+            "practice":        r[5],
+            "email":           r[6],
+            "plan_type_cc":    r[7],                # null if no Claude row
+            "spend_total":     float(r[8] or 0),
+            "events":          int(r[9] or 0),
+            "first_seen":      str(r[10]) if r[10] else None,
+            "last_seen":       str(r[11]) if r[11] else None,
+        } for r in rows]
+        return JSONResponse({"users": out})
+    finally:
+        conn.close()
+
+
+@app.patch("/api/admin/users/{user_key}", dependencies=[Depends(require_admin)])
+def admin_patch_user(user_key: str, patch: UserPatch) -> JSONResponse:
+    conn = _get_rw_conn()
+    try:
+        # Update each vendor-row's editable fields.
+        updates, params = [], []
+        if patch.display_name is not None:
+            updates.append("display_name = ?")
+            params.append(patch.display_name)
+        if patch.plan_type is not None:
+            updates.append("plan_type = ?")
+            params.append(patch.plan_type)
+        if patch.practice is not None:
+            updates.append("practice = ?")
+            params.append(patch.practice)
+        if patch.email is not None:
+            # Empty string clears (NULL); otherwise lowercased + stripped to
+            # keep cross-vendor collapse case-insensitive.
+            normalised = patch.email.strip().lower() or None
+            updates.append("email = ?")
+            params.append(normalised)
+        if not updates:
+            return JSONResponse({"updated": 0})
+        # Vendor scope (optional) — restrict the UPDATE to one vendor's rows.
+        # Used by the Claude plan editor; plan_type=max20 must not bleed into
+        # the Copilot row (which is always 'enterprise').
+        vendor_clause = ""
+        params.append(user_key)
+        if patch.vendor:
+            vendor_clause = " AND vendor = ?"
+            params.append(patch.vendor)
+        conn.execute(
+            f"UPDATE users SET {', '.join(updates)} WHERE user_key = ?{vendor_clause}",
+            params,
+        )
+        return JSONResponse({"updated": "ok"})
+    finally:
+        conn.close()
+
+
+@app.delete("/api/admin/users/{user_key}", dependencies=[Depends(require_admin)])
+def admin_delete_user(user_key: str, drop_events: bool = True) -> JSONResponse:
+    conn = _get_rw_conn()
+    try:
+        if drop_events:
+            conn.execute(
+                "DELETE FROM events WHERE actor_id IN "
+                "(SELECT actor_id FROM users WHERE user_key = ?)",
+                [user_key],
+            )
+        conn.execute("DELETE FROM users WHERE user_key = ?", [user_key])
+        return JSONResponse({"deleted": user_key, "events_dropped": bool(drop_events)})
+    finally:
+        conn.close()
+
+
+# ── Canonical-user endpoints (PATCH + DELETE propagate to every underlying
+#    user_key sharing the same email). Used by the grouped Admin → Users UI.
+@app.patch("/api/admin/users/by-email/{email}", dependencies=[Depends(require_admin)])
+def admin_patch_user_by_email(email: str, patch: UserPatch) -> JSONResponse:
+    """Apply the patch to every users row whose email matches (case-insensitive).
+    For grouped UI rows: when the admin edits the canonical Ada row, the
+    patch propagates to all N underlying user_keys (one per Copilot org).
+    """
+    norm_email = (email or "").strip().lower()
+    if not norm_email:
+        raise HTTPException(400, "email path param is required")
+    conn = _get_rw_conn()
+    try:
+        updates, params = [], []
+        if patch.display_name is not None:
+            updates.append("display_name = ?")
+            params.append(patch.display_name)
+        if patch.plan_type is not None:
+            updates.append("plan_type = ?")
+            params.append(patch.plan_type)
+        if patch.practice is not None:
+            updates.append("practice = ?")
+            params.append(patch.practice)
+        if patch.email is not None:
+            normalised = patch.email.strip().lower() or None
+            updates.append("email = ?")
+            params.append(normalised)
+        if not updates:
+            return JSONResponse({"updated_rows": 0})
+        # Vendor scope (optional) — see admin_patch_user; same semantics.
+        vendor_clause = ""
+        vendor_count_clause = ""
+        count_params = [norm_email]
+        params.append(norm_email)
+        if patch.vendor:
+            vendor_clause = " AND vendor = ?"
+            vendor_count_clause = " AND vendor = ?"
+            params.append(patch.vendor)
+            count_params.append(patch.vendor)
+        n_before = conn.execute(
+            f"SELECT COUNT(*) FROM users WHERE LOWER(email) = ?{vendor_count_clause}",
+            count_params,
+        ).fetchone()[0]
+        if n_before == 0:
+            raise HTTPException(404, f"no users with email {norm_email!r}"
+                                     f"{f' for vendor {patch.vendor!r}' if patch.vendor else ''}")
+        conn.execute(
+            f"UPDATE users SET {', '.join(updates)} WHERE LOWER(email) = ?{vendor_clause}",
+            params,
+        )
+        return JSONResponse({"updated_rows": int(n_before)})
+    finally:
+        conn.close()
+
+
+@app.delete("/api/admin/users/by-email/{email}", dependencies=[Depends(require_admin)])
+def admin_delete_user_by_email(email: str, drop_events: bool = True) -> JSONResponse:
+    """Delete every user row + its events for the given email. Propagates
+    across all underlying user_keys, mirroring the grouped UI's intent that
+    'delete Ada' wipes all her rows, not just one of N."""
+    norm_email = (email or "").strip().lower()
+    if not norm_email:
+        raise HTTPException(400, "email path param is required")
+    conn = _get_rw_conn()
+    try:
+        # Snapshot affected rows for the response + events drop
+        user_rows = conn.execute(
+            "SELECT user_key, actor_id FROM users WHERE LOWER(email) = ?",
+            [norm_email],
+        ).fetchall()
+        if not user_rows:
+            raise HTTPException(404, f"no users with email {norm_email!r}")
+        events_dropped = 0
+        if drop_events:
+            actor_ids = [r[1] for r in user_rows]
+            placeholders = ",".join(["?"] * len(actor_ids))
+            n = conn.execute(
+                f"SELECT COUNT(*) FROM events WHERE actor_id IN ({placeholders})",
+                actor_ids,
+            ).fetchone()[0]
+            conn.execute(
+                f"DELETE FROM events WHERE actor_id IN ({placeholders})",
+                actor_ids,
+            )
+            events_dropped = int(n)
+        conn.execute(
+            "DELETE FROM users WHERE LOWER(email) = ?", [norm_email],
+        )
+        return JSONResponse({
+            "deleted_users":   len(user_rows),
+            "deleted_keys":    [r[0] for r in user_rows],
+            "events_dropped":  events_dropped,
+        })
+    finally:
+        conn.close()
+
+
+@app.get("/api/admin/ingests", dependencies=[Depends(require_admin)])
+def admin_list_ingests(limit: int = 200) -> JSONResponse:
+    conn = _get_conn()
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT ingest_id, file_index, started_at, completed_at,
+                   vendor, file_name, file_path, user_key, display_name, plan_type, practice,
+                   rows_ingested, new_rows, native_cost_usd, status, error_msg
+            FROM ingest_runs
+            ORDER BY started_at DESC
+            LIMIT {int(limit)}
+            """
+        ).fetchall()
+        out = [{
+            "ingest_id": r[0], "file_index": r[1],
+            "started_at": str(r[2]) if r[2] else None,
+            "completed_at": str(r[3]) if r[3] else None,
+            "vendor": r[4], "file_name": r[5], "file_path": r[6],
+            "user_key": r[7], "display_name": r[8], "plan_type": r[9], "practice": r[10],
+            "rows_ingested": int(r[11] or 0), "new_rows": int(r[12] or 0),
+            "native_cost_usd": float(r[13] or 0),
+            "status": r[14], "error_msg": r[15],
+        } for r in rows]
+        return JSONResponse({"ingests": out})
+    finally:
+        conn.close()
+
+
+@app.delete("/api/admin/ingests/{ingest_id}", dependencies=[Depends(require_admin)])
+def admin_delete_ingest(ingest_id: str) -> JSONResponse:
+    """Delete every event whose source mentions this ingest_id, plus the ingest record."""
+    conn = _get_rw_conn()
+    try:
+        events_deleted = conn.execute(
+            "DELETE FROM events WHERE source LIKE ?", [f"%{ingest_id}%"]
+        ).fetchall()
+        conn.execute("DELETE FROM ingest_runs WHERE ingest_id = ?", [ingest_id])
+        return JSONResponse({"deleted_ingest": ingest_id})
+    finally:
+        conn.close()
+
+
+@app.get("/api/admin/pricing", dependencies=[Depends(require_admin)])
+def admin_list_pricing() -> JSONResponse:
+    conn = _get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT vendor, model,
+                   input_cost_per_token, output_cost_per_token,
+                   cache_read_cost_per_token, cache_creation_cost_per_token,
+                   original_input_cost_per_token, original_output_cost_per_token,
+                   original_cache_read_cost_per_token, original_cache_creation_cost_per_token,
+                   source_kind, discount_pct,
+                   matched_litellm_key, source, updated_at
+            FROM pricing
+            ORDER BY vendor, model
+            """
+        ).fetchall()
+        out = []
+        for r in rows:
+            out.append({
+                "vendor": r[0], "model": r[1],
+                "input_cost_per_token":          r[2],
+                "output_cost_per_token":         r[3],
+                "cache_read_cost_per_token":     r[4],
+                "cache_creation_cost_per_token": r[5],
+                "original_input_cost_per_token":          r[6],
+                "original_output_cost_per_token":         r[7],
+                "original_cache_read_cost_per_token":     r[8],
+                "original_cache_creation_cost_per_token": r[9],
+                "source_kind":         r[10] or "litellm",
+                "discount_pct":        float(r[11] or 0),
+                "matched_litellm_key": r[12],
+                "source":              r[13],
+                "updated_at":          str(r[14]) if r[14] else None,
+            })
+        return JSONResponse({"pricing": out})
+    finally:
+        conn.close()
+
+
+@app.patch("/api/admin/pricing/{vendor}/{model:path}", dependencies=[Depends(require_admin)])
+def admin_patch_pricing(vendor: str, model: str, patch: PricingPatch) -> JSONResponse:
+    _validate_pricing_route(vendor, model)
+    conn = _get_rw_conn()
+    try:
+        ensure_pricing_schema_migration(conn)
+        updates, params = [], []
+        for col in ("input_cost_per_token", "output_cost_per_token",
+                    "cache_read_cost_per_token", "cache_creation_cost_per_token"):
+            v = getattr(patch, col)
+            if v is not None:
+                updates.append(f"{col} = ?")
+                params.append(float(v))
+        if not updates:
+            return JSONResponse({"updated": 0})
+        updates += ["source_kind = ?", "discount_pct = ?", "updated_at = ?"]
+        params  += ["manual", 0.0, datetime.now()]
+        params  += [vendor, model]
+        conn.execute(
+            f"UPDATE pricing SET {', '.join(updates)} WHERE vendor = ? AND model = ?", params
+        ).fetchall()
+        # Auto-renormalise so events reflect the new rate immediately.
+        _normalise_events(conn)
+        return JSONResponse({"updated": "ok", "vendor": vendor, "model": model})
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/pricing/{vendor}/{model:path}/reset", dependencies=[Depends(require_admin)])
+def admin_pricing_reset(vendor: str, model: str) -> JSONResponse:
+    """Reset a row back to the LiteLLM-fetched original rates."""
+    _validate_pricing_route(vendor, model)
+    conn = _get_rw_conn()
+    try:
+        conn.execute(
+            """
+            UPDATE pricing SET
+                input_cost_per_token          = original_input_cost_per_token,
+                output_cost_per_token         = original_output_cost_per_token,
+                cache_read_cost_per_token     = original_cache_read_cost_per_token,
+                cache_creation_cost_per_token = original_cache_creation_cost_per_token,
+                source_kind = 'litellm',
+                discount_pct = 0.0,
+                updated_at  = ?
+            WHERE vendor = ? AND model = ?
+            """, [datetime.now(), vendor, model],
+        )
+        _normalise_events(conn)
+        return JSONResponse({"reset": "ok"})
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/pricing/refresh", dependencies=[Depends(require_admin)])
+@limiter.limit("3/minute")
+def admin_pricing_refresh(request: Request) -> JSONResponse:
+    conn = _get_rw_conn()
+    try:
+        pricing_refresh(conn)
+        _normalise_events(conn)
+        return JSONResponse({"refreshed": "ok"})
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/pricing/discount/{vendor}", dependencies=[Depends(require_admin)])
+def admin_pricing_vendor_discount(vendor: str, patch: DiscountPatch) -> JSONResponse:
+    """Apply an enterprise discount % to every LiteLLM-sourced row for `vendor`.
+    Manual overrides are left untouched."""
+    conn = _get_rw_conn()
+    try:
+        ensure_pricing_schema_migration(conn)
+        disc = max(0.0, min(float(patch.discount_pct), 100.0))
+        factor = 1.0 - disc / 100.0
+        conn.execute(
+            """
+            UPDATE pricing SET
+                input_cost_per_token          = COALESCE(original_input_cost_per_token, input_cost_per_token) * ?,
+                output_cost_per_token         = COALESCE(original_output_cost_per_token, output_cost_per_token) * ?,
+                cache_read_cost_per_token     = COALESCE(original_cache_read_cost_per_token, cache_read_cost_per_token) * ?,
+                cache_creation_cost_per_token = COALESCE(original_cache_creation_cost_per_token, cache_creation_cost_per_token) * ?,
+                source_kind  = 'discount',
+                discount_pct = ?,
+                updated_at   = ?
+            WHERE vendor = ? AND source_kind != 'manual'
+            """,
+            [factor, factor, factor, factor, disc, datetime.now(), vendor],
+        )
+        _normalise_events(conn)
+        return JSONResponse({"vendor": vendor, "discount_pct": disc})
+    finally:
+        conn.close()
+
+
+# ── Licences config (admin editor) ──────────────────────────────────────────
+class VendorLicenceUpdate(BaseModel):
+    plan_label:                 str | None   = None
+    monthly_fee_per_seat_usd:   float | None = None
+    licence_count:              int   | None = None
+    cost_per_aic_overage_usd:   float | None = None
+    pool_promo:                 int   | None = None
+    pool_standard:              int   | None = None
+    consumed_aics_override:     float | None = None
+    notes:                      str   | None = None
+
+
+class PeriodOverrideUpdate(BaseModel):
+    licence_count:              int   | None = None
+    consumed_aics_override:     float | None = None
+
+
+@app.get("/api/admin/licences", dependencies=[Depends(require_admin)])
+def admin_get_licences() -> JSONResponse:
+    """Return the full licences config (defaults + per-period overrides)."""
+    return JSONResponse(load_billing_config())
+
+
+@app.patch("/api/admin/licences/{vendor}", dependencies=[Depends(require_admin)])
+def admin_patch_licence_defaults(vendor: str, patch: VendorLicenceUpdate) -> JSONResponse:
+    """Update a vendor's *default* config. Per-period overrides go via the
+    sibling endpoint."""
+    cfg = load_billing_config()
+    vendors = cfg.setdefault("vendors", {})
+    v = vendors.setdefault(vendor, {"usage_model": {"pool_per_seat": {}}})
+    if patch.plan_label is not None:
+        v["plan_label"] = patch.plan_label
+    if patch.monthly_fee_per_seat_usd is not None:
+        v["monthly_fee_per_seat_usd"] = patch.monthly_fee_per_seat_usd
+    if patch.licence_count is not None:
+        v["licence_count"] = patch.licence_count
+    if patch.notes is not None:
+        v["notes"] = patch.notes
+    um = v.setdefault("usage_model", {})
+    if patch.cost_per_aic_overage_usd is not None:
+        um["cost_per_aic_overage_usd"] = patch.cost_per_aic_overage_usd
+    pool = um.setdefault("pool_per_seat", {})
+    if patch.pool_promo is not None:
+        pool["promo_through_2026_09_01"] = patch.pool_promo
+    if patch.pool_standard is not None:
+        pool["standard_after_2026_09_01"] = patch.pool_standard
+    if patch.consumed_aics_override is not None:
+        um["consumed_aics_override"] = patch.consumed_aics_override
+    save_billing_config(cfg)
+    return JSONResponse({"updated": vendor, "config": cfg})
+
+
+@app.patch("/api/admin/licences/{vendor}/periods/{period}", dependencies=[Depends(require_admin)])
+def admin_patch_licence_period(vendor: str, period: str, patch: PeriodOverrideUpdate) -> JSONResponse:
+    """Set per-period overrides for a vendor. `period` is a YYYY-MM key."""
+    cfg = load_billing_config()
+    v = cfg.setdefault("vendors", {}).setdefault(vendor, {})
+    periods = v.setdefault("periods", {})
+    p = periods.setdefault(period, {})
+    if patch.licence_count is not None:
+        p["licence_count"] = patch.licence_count
+    if patch.consumed_aics_override is not None:
+        p["consumed_aics_override"] = patch.consumed_aics_override
+    save_billing_config(cfg)
+    return JSONResponse({"updated": f"{vendor}/{period}", "config": cfg})
+
+
+@app.delete("/api/admin/licences/{vendor}/periods/{period}", dependencies=[Depends(require_admin)])
+def admin_delete_licence_period(vendor: str, period: str) -> JSONResponse:
+    """Remove a per-period override so the vendor defaults apply again."""
+    cfg = load_billing_config()
+    periods = ((cfg.get("vendors") or {}).get(vendor) or {}).get("periods") or {}
+    periods.pop(period, None)
+    save_billing_config(cfg)
+    return JSONResponse({"deleted": f"{vendor}/{period}"})
+
+
+# ── GitHub SAML identity sync ───────────────────────────────────────────────
+class IdentitySyncRequest(BaseModel):
+    scope:       str = "org"           # "org" or "enterprise"
+    slug:        str                   # e.g. "acme-apac"
+    token:       str | None = None     # if omitted, falls back to env var
+
+
+@app.post("/api/admin/sync/github-identities", dependencies=[Depends(require_admin)])
+@limiter.limit("3/minute")
+def admin_sync_github_identities(request: Request, req: IdentitySyncRequest) -> JSONResponse:
+    """Pull (login → SSO email) mappings from GitHub SAML and stamp them on
+    the users table. Once synced, the unified_user_costs view treats users
+    sharing an email as one person across Copilot + Claude Code."""
+    token = req.token or os.environ.get("AEUF_GITHUB_ADMIN_TOKEN")
+    if not token:
+        return JSONResponse(
+            {"error": "no token: supply one in the request body or set "
+                      "AEUF_GITHUB_ADMIN_TOKEN in the Container App env"},
+            status_code=400,
+        )
+    conn = _get_rw_conn()
+    try:
+        result = sync_github_identities(conn, scope=req.scope, slug=req.slug, token=token)
+    finally:
+        conn.close()
+    status = 200 if result.get("status") == "success" else 500
+    return JSONResponse(result, status_code=status)
+
+
+class CopilotBillingSyncRequest(BaseModel):
+    enterprise: str | None = None          # falls back to AEUF_GITHUB_ENTERPRISE_SLUG
+    day:        str | None = None          # 'YYYY-MM-DD'; default = yesterday
+    token:      str | None = None          # admin endpoint only; falls back to AEUF_GITHUB_ADMIN_TOKEN
+    sync_licence_count: bool = False        # opt-in: rewrites licenses.yaml (drops comments)
+
+
+def _resolve_sync_day(day_str: str | None) -> date:
+    """'YYYY-MM-DD' or None (= yesterday). Raises ValueError on a bad string."""
+    return date.fromisoformat(day_str) if day_str else (date.today() - timedelta(days=1))
+
+
+def _run_copilot_billing_sync(
+    *, token: str, enterprise: str, day: date, sync_licence_count: bool = False,
+) -> dict:
+    """Shared by the admin + cron endpoints: ingest a day of Copilot AI-credit usage
+    via the API, optionally refresh the seat count, then pricing + normalise.
+
+    The APP is the sole DuckDB writer: the store is on an SMB-mounted Azure File, so
+    a separate job process must NEVER open it for writing (advisory locks aren't
+    reliable over SMB). Both triggers therefore run this in-process."""
+    conn = _get_rw_conn()
+    try:
+        result = ingest_copilot_billing_day(conn, token, enterprise=enterprise, day=day)
+        ok = result.get("status") in ("success", "partial")
+        if sync_licence_count and ok:
+            result["licence_count"] = sync_copilot_licence_count(conn, token, enterprise=enterprise)
+        if ok and result.get("new_rows", 0) > 0:
+            try:
+                pricing_refresh(conn)
+                normalise(conn)
+            except Exception as e:  # noqa: BLE001 — rows already committed
+                result["normalise_warning"] = str(e)
+    finally:
+        conn.close()
+    return result
+
+
+@app.post("/api/admin/sync/copilot-billing", dependencies=[Depends(require_admin)])
+@limiter.limit("3/minute")
+def admin_sync_copilot_billing(request: Request, req: CopilotBillingSyncRequest) -> JSONResponse:
+    """On-demand (admin UI): pull a day of per-user Copilot AI-credit usage from the
+    GitHub enterprise billing API and upsert it. Token reads from
+    AEUF_GITHUB_ADMIN_TOKEN (Key-Vault-backed) unless supplied in the body."""
+    enterprise = req.enterprise or os.environ.get("AEUF_GITHUB_ENTERPRISE_SLUG")
+    token = req.token or os.environ.get("AEUF_GITHUB_ADMIN_TOKEN")
+    if not enterprise:
+        return JSONResponse({"error": "no enterprise: supply 'enterprise' or set AEUF_GITHUB_ENTERPRISE_SLUG"}, status_code=400)
+    if not token:
+        return JSONResponse({"error": "no token: supply 'token' or set AEUF_GITHUB_ADMIN_TOKEN"}, status_code=400)
+    try:
+        day = _resolve_sync_day(req.day)
+    except ValueError:
+        return JSONResponse({"error": f"bad day {req.day!r}; expected YYYY-MM-DD"}, status_code=400)
+    result = _run_copilot_billing_sync(
+        token=token, enterprise=enterprise, day=day, sync_licence_count=req.sync_licence_count,
+    )
+    return JSONResponse(result, status_code=200 if result.get("status") in ("success", "partial") else 500)
+
+
+# ── In-process nightly Copilot billing sync ─────────────────────────────────
+# No external trigger, no cron secret, no Easy-Auth exclusion: the app is always-on
+# (minReplicas=1), the sole DuckDB writer, and reads the token from Key Vault, so it
+# schedules itself. Gated by AEUF_NIGHTLY_SYNC_ENABLED.
+def _last_synced_day(conn: duckdb.DuckDBPyConnection) -> date | None:
+    """Most recent day with a successful/partial ai_credit sync (from billing_sync_log)."""
+    try:
+        row = conn.execute(
+            "SELECT max(CAST(period AS DATE)) FROM billing_sync_log "
+            "WHERE kind = 'ai_credit_day' AND status IN ('success', 'partial')"
+        ).fetchone()
+        return row[0] if row and row[0] else None
+    except Exception:  # noqa: BLE001 — table may not exist on a fresh DB
+        return None
+
+
+def _nightly_sync_one(day: date) -> dict:
+    """Run one day's sync in-process (the app is the sole writer)."""
+    enterprise = os.environ.get("AEUF_GITHUB_ENTERPRISE_SLUG")
+    token = os.environ.get("AEUF_GITHUB_ADMIN_TOKEN")
+    if not enterprise or not token:
+        return {"status": "error", "day": day.isoformat(),
+                "error": "AEUF_GITHUB_ENTERPRISE_SLUG / AEUF_GITHUB_ADMIN_TOKEN not set"}
+    return _run_copilot_billing_sync(token=token, enterprise=enterprise, day=day)
+
+
+async def _nightly_scheduler_loop() -> None:
+    """Daily at AEUF_NIGHTLY_SYNC_HOUR_UTC: sync yesterday, after catching up any days
+    missed while the app was down. The blocking ingestion runs in a thread so the event
+    loop stays free."""
+    hour = nightly_hour_utc()
+    log.info("nightly copilot sync scheduler started (fires %02d:00 UTC)", hour)
+    try:  # startup catch-up (bounded)
+        conn = _get_conn()
+        try:
+            last = _last_synced_day(conn)
+        finally:
+            conn.close()
+        for day in catchup_days(last, datetime.now(UTC).date()):
+            log.info("nightly catch-up %s: %s", day, await asyncio.to_thread(_nightly_sync_one, day))
+    except Exception as e:  # noqa: BLE001 — never let catch-up kill the loop
+        log.warning("nightly catch-up failed: %s", e)
+    while True:
+        await asyncio.sleep(seconds_until_hour(hour, datetime.now(UTC)))
+        day = datetime.now(UTC).date() - timedelta(days=1)
+        try:
+            log.info("nightly sync %s: %s", day, await asyncio.to_thread(_nightly_sync_one, day))
+        except Exception as e:  # noqa: BLE001
+            log.warning("nightly sync %s failed: %s", day, e)
+
+
+def _log_scheduler_exit(task: asyncio.Task) -> None:
+    """Surface a silent scheduler death: a create_task'd loop that raises otherwise only
+    logs on GC, and the nightly would stop with no signal."""
+    if task.cancelled():
+        return  # expected on shutdown
+    exc = task.exception()
+    if exc is not None:
+        log.error("nightly scheduler task crashed: %r", exc)
+    else:
+        log.warning("nightly scheduler task exited unexpectedly (the loop should run forever)")
+
+
+@app.on_event("startup")
+async def _start_nightly_scheduler() -> None:
+    if not nightly_enabled():
+        log.info("nightly copilot sync disabled (set AEUF_NIGHTLY_SYNC_ENABLED=true to enable)")
+        return
+    task = asyncio.create_task(_nightly_scheduler_loop())
+    task.add_done_callback(_log_scheduler_exit)
+    app.state.nightly_task = task
+
+
+@app.on_event("shutdown")
+async def _stop_nightly_scheduler() -> None:
+    task = getattr(app.state, "nightly_task", None)
+    if task:
+        task.cancel()
+
+
+@app.get("/api/admin/sync/github-identities/log", dependencies=[Depends(require_admin)])
+def admin_sync_log(limit: int = 25) -> JSONResponse:
+    """Most-recent identity sync runs (audit trail).
+
+    `limit` is clamped to [1, 200]; defends against `?limit=999999` rendering
+    the entire audit log into JSON for a malicious-admin (or just a typo).
+    """
+    safe_limit = max(1, min(int(limit), 200))
+    conn = _get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT sync_id, started_at, completed_at, source, scope, target_slug, "
+            "       fetched, matched, updated, status, error_msg "
+            "FROM identity_sync_log "
+            "ORDER BY started_at DESC LIMIT ?",
+            [safe_limit],
+        ).fetchall()
+        return JSONResponse({"runs": [{
+            "sync_id":      r[0],
+            "started_at":   str(r[1]) if r[1] else None,
+            "completed_at": str(r[2]) if r[2] else None,
+            "source":       r[3], "scope": r[4], "target_slug": r[5],
+            "fetched": int(r[6] or 0), "matched": int(r[7] or 0),
+            "updated": int(r[8] or 0), "status": r[9], "error_msg": r[10],
+        } for r in rows]})
+    finally:
+        conn.close()
+
+
+# ── Member-CSV identity import (no GitHub PAT path) ─────────────────────────
+@app.post("/api/admin/import/identity-csv", dependencies=[Depends(require_admin)])
+@limiter.limit("10/minute")
+async def admin_import_identity_csv(
+    request: Request,
+    file: UploadFile = File(...),
+) -> JSONResponse:
+    """Upload an exported GitHub member CSV (login,email rows) and stamp
+    matching Copilot users' email column. Same end result as the SAML sync,
+    no PAT required — the CSV is the export GitHub offers from Enterprise
+    Settings → Members.
+    """
+    ingest_id = f"members-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+    upload_dir = UPLOAD_ROOT / ingest_id
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    target = _safe_upload_target(upload_dir, file.filename)
+    content = await file.read()
+    target.write_bytes(content)
+    conn = _get_rw_conn()
+    try:
+        result = sync_identities_from_file(conn, path=target, slug=file.filename or "member-csv-upload")
+    finally:
+        conn.close()
+    status = 200 if result.get("status") == "success" else 500
+    return JSONResponse(result, status_code=status)
+
+
+# ── Graph email → department → practice sync (no PAT path) ──────────────────
+class GraphPracticeSyncRequest(BaseModel):
+    dry_run: bool = False
+
+
+@app.post("/api/admin/sync/graph-practices", dependencies=[Depends(require_admin)])
+@limiter.limit("3/minute")
+def admin_sync_graph_practices(
+    request: Request, req: GraphPracticeSyncRequest
+) -> JSONResponse:
+    """Fetch each emailed user's Entra `department` via Microsoft Graph, map
+    to a practice via the `department_to_practice` table, stamp `users.practice`
+    where it's NULL. Manual assignments are never overwritten.
+
+    Credentials come from the Container App env (AEUF_ENTRA_CLIENT_ID,
+    AEUF_ENTRA_TENANT_ID, AEUF_ENTRA_CLIENT_SECRET). Refuses with 400 if any
+    are missing — surfaces which one rather than failing cryptically inside
+    the Graph token call.
+    """
+    tenant = os.environ.get("AEUF_ENTRA_TENANT_ID")
+    client_id = os.environ.get("AEUF_ENTRA_CLIENT_ID")
+    client_secret = os.environ.get("AEUF_ENTRA_CLIENT_SECRET")
+    missing = [
+        name for name, v in (
+            ("AEUF_ENTRA_TENANT_ID", tenant),
+            ("AEUF_ENTRA_CLIENT_ID", client_id),
+            ("AEUF_ENTRA_CLIENT_SECRET", client_secret),
+        ) if not v
+    ]
+    if missing:
+        return JSONResponse(
+            {"error": f"missing credential(s) in Container App env: {', '.join(missing)}"},
+            status_code=400,
+        )
+    conn = _get_rw_conn()
+    try:
+        mapping = dept_practice_store.load_mapping(conn)
+        result = sync_practices_from_graph(
+            conn,
+            tenant_id=tenant,
+            client_id=client_id,
+            client_secret=client_secret,
+            mapping=mapping,
+            apply=not req.dry_run,
+        )
+    finally:
+        conn.close()
+    status = 200 if result.get("status") == "success" else 500
+    return JSONResponse(result, status_code=status)
+
+
+# ── BU role mapping (email → practice) CRUD ─────────────────────────────────
+class BuRoleMappingPatch(BaseModel):
+    email:    str
+    practice: str
+
+
+def _known_practice_slugs(conn) -> set[str]:
+    """All practice slugs currently in the practices table. Used to reject
+    upserts pointing at a non-existent practice — a typo'd practice slug
+    silently default-denies the bu_owner, which is hard to debug."""
+    return {r[0] for r in conn.execute("SELECT name FROM practices").fetchall()}
+
+
+@app.get("/api/admin/bu-roles", dependencies=[Depends(require_admin)])
+def admin_bu_roles_list() -> JSONResponse:
+    conn = _get_conn()
+    try:
+        rows = bu_role_mapping_store.list_mappings(conn)
+        return JSONResponse({"mappings": [
+            {**r, "created_at": str(r["created_at"]) if r["created_at"] else None,
+                  "updated_at": str(r["updated_at"]) if r["updated_at"] else None}
+            for r in rows
+        ]})
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/bu-roles", dependencies=[Depends(require_admin)])
+def admin_bu_roles_upsert(patch: BuRoleMappingPatch) -> JSONResponse:
+    conn = _get_rw_conn()
+    try:
+        known = _known_practice_slugs(conn)
+        if known and patch.practice.strip().lower() not in known:
+            raise HTTPException(
+                400,
+                f"unknown practice {patch.practice!r}; valid: {sorted(known)}",
+            )
+        try:
+            bu_role_mapping_store.upsert_mapping(conn, patch.email, patch.practice)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        return JSONResponse({"upserted": patch.email.strip().lower()})
+    finally:
+        conn.close()
+
+
+@app.delete("/api/admin/bu-roles/{email}", dependencies=[Depends(require_admin)])
+def admin_bu_roles_delete(email: str) -> JSONResponse:
+    conn = _get_rw_conn()
+    try:
+        removed = bu_role_mapping_store.delete_mapping(conn, email)
+        if removed == 0:
+            raise HTTPException(404, f"no mapping for {email!r}")
+        return JSONResponse({"deleted": email.strip().lower()})
+    finally:
+        conn.close()
+
+
+# ── Department → practice mapping CRUD ──────────────────────────────────────
+class DepartmentMappingPatch(BaseModel):
+    department:    str
+    practice_slug: str
+
+
+@app.get("/api/admin/department-mappings", dependencies=[Depends(require_admin)])
+def admin_dept_mappings_list() -> JSONResponse:
+    conn = _get_conn()
+    try:
+        rows = dept_practice_store.list_mappings(conn)
+        return JSONResponse({"mappings": [
+            {**r, "created_at": str(r["created_at"]) if r["created_at"] else None,
+                  "updated_at": str(r["updated_at"]) if r["updated_at"] else None}
+            for r in rows
+        ]})
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/department-mappings", dependencies=[Depends(require_admin)])
+def admin_dept_mappings_upsert(patch: DepartmentMappingPatch) -> JSONResponse:
+    conn = _get_rw_conn()
+    try:
+        known = _known_practice_slugs(conn)
+        if known and patch.practice_slug.strip().lower() not in known:
+            raise HTTPException(
+                400,
+                f"unknown practice_slug {patch.practice_slug!r}; valid: {sorted(known)}",
+            )
+        try:
+            dept_practice_store.upsert_mapping(
+                conn, patch.department, patch.practice_slug,
+            )
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        return JSONResponse({"upserted": patch.department.strip().lower()})
+    finally:
+        conn.close()
+
+
+@app.delete("/api/admin/department-mappings", dependencies=[Depends(require_admin)])
+def admin_dept_mappings_delete(department: str) -> JSONResponse:
+    """Delete by `?department=...` query param, not a path segment.
+
+    Path-param delete (the obvious shape) doesn't work for department names
+    containing `/` because Starlette doesn't URL-decode `%2F` in path
+    segments — `Engineering/IT` would never match the route. Query-param
+    delete sidesteps the encoding rule entirely.
+    """
+    conn = _get_rw_conn()
+    try:
+        removed = dept_practice_store.delete_mapping(conn, department)
+        if removed == 0:
+            raise HTTPException(404, f"no mapping for department {department!r}")
+        return JSONResponse({"deleted": department.strip().lower()})
+    finally:
+        conn.close()
+
+
+# ── Practices CRUD — N managers per practice via practice_managers table ────
+class PracticeManagersPatch(BaseModel):
+    emails: list[str]  # atomic replace of the full list; empty list clears
+
+
+@app.get("/api/admin/practices", dependencies=[Depends(require_admin)])
+def admin_practices_list() -> JSONResponse:
+    """List every practice with its current managers list (zero-or-more emails)
+    + other admin-relevant fields. Drives the Practices admin tab. Practices
+    themselves are seeded from data/practices.csv via ensure_identity_schema's
+    one-time migration; this endpoint is read + edit only (no create/delete
+    yet — practice slugs are referenced from too many places to safely delete
+    from the UI). Managers are loaded from the practice_managers join table.
+    """
+    conn = _get_conn()
+    try:
+        # Single query: LEFT JOIN to pick up zero-manager practices too.
+        rows = conn.execute(
+            "SELECT p.name, p.display_name, p.colour, p.owner_name, "
+            "       pm.manager_email "
+            "FROM practices p "
+            "LEFT JOIN practice_managers pm ON pm.practice_slug = p.name "
+            "ORDER BY p.display_name, pm.manager_email"
+        ).fetchall()
+        # Fold the join back into one-row-per-practice with a managers list.
+        out: dict[str, dict] = {}
+        for slug, display, colour, owner, mgr in rows:
+            if slug not in out:
+                out[slug] = {
+                    "slug": slug, "display_name": display, "colour": colour,
+                    "owner_name": owner, "managers": [],
+                }
+            if mgr:
+                out[slug]["managers"].append(mgr)
+        return JSONResponse({"practices": list(out.values())})
+    finally:
+        conn.close()
+
+
+# ── DANGER zone: typed-confirm full-data wipe ───────────────────────────────
+_DANGER_RESET_PHRASE = "WIPE_ALL_DATA"  # client must echo this literally
+
+
+class DangerResetRequest(BaseModel):
+    confirm: str   # must equal _DANGER_RESET_PHRASE
+    scope:   str   # "events" | "users" | "ingest_log" | "all"
+
+
+@app.post("/api/admin/danger/reset", dependencies=[Depends(require_admin)])
+@limiter.limit("3/minute")
+def admin_danger_reset(request: Request, req: DangerResetRequest) -> JSONResponse:
+    """Wipe selected tables. Admin-only, rate-limited, typed-confirm.
+
+    Scopes:
+      events      — DELETE FROM events (rows preserved in users, mappings, etc.)
+      copilot     — DELETE only copilot rows (keep claude-code data + config)
+      claude-code — DELETE only claude-code rows (keep copilot data + config)
+      users       — DELETE FROM users AND events (events join on user actor_id)
+      ingest_log  — DELETE FROM ingest_runs + identity_sync_log
+      all         — events + users + ingest_log + uploads dir contents
+
+    The vendor-scoped deletes exist so a hash-scheme rebuild can re-ingest the
+    org-wide copilot data WITHOUT touching the per-user (often unrecoverable)
+    claude-code data — re-hash that in place via /api/admin/migrate/rehash-claude.
+
+    The typed `confirm` field defends against accidental fat-finger calls
+    (the client MUST send the literal string \"WIPE_ALL_DATA\"). Practices,
+    bu_role_mapping, department_to_practice, pricing are NEVER touched —
+    those are admin-curated config, not ingested data.
+    """
+    if req.confirm != _DANGER_RESET_PHRASE:
+        raise HTTPException(
+            400,
+            f"confirm field must equal {_DANGER_RESET_PHRASE!r} — refusing destructive op",
+        )
+    scope = req.scope.strip().lower()
+    # Vendor-scoped deletes use the canonical vendor strings; 'claude_code' aliases the hyphen form.
+    vendor_scopes = {"copilot": "copilot", "claude-code": "claude-code", "claude_code": "claude-code"}
+    valid_scopes = ("events", "users", "ingest_log", "all", *vendor_scopes)
+    if scope not in valid_scopes:
+        raise HTTPException(400, f"invalid scope {scope!r}; must be one of {', '.join(valid_scopes)}")
+
+    conn = _get_rw_conn()
+    counts: dict[str, int] = {}
+    try:
+        if scope in vendor_scopes:
+            vendor = vendor_scopes[scope]
+            n = conn.execute("SELECT COUNT(*) FROM events WHERE vendor = ?", [vendor]).fetchone()[0]
+            conn.execute("DELETE FROM events WHERE vendor = ?", [vendor])
+            counts[f"events:{vendor}"] = int(n)
+        if scope in ("events", "users", "all"):
+            n = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            conn.execute("DELETE FROM events")
+            counts["events"] = int(n)
+        if scope in ("users", "all"):
+            n = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            conn.execute("DELETE FROM users")
+            counts["users"] = int(n)
+        if scope in ("ingest_log", "all"):
+            n = conn.execute("SELECT COUNT(*) FROM ingest_runs").fetchone()[0]
+            conn.execute("DELETE FROM ingest_runs")
+            counts["ingest_runs"] = int(n)
+            n = conn.execute("SELECT COUNT(*) FROM identity_sync_log").fetchone()[0]
+            conn.execute("DELETE FROM identity_sync_log")
+            counts["identity_sync_log"] = int(n)
+        if scope == "all":
+            # Best-effort wipe of the uploads scratch dir; missing dir is fine.
+            try:
+                import shutil
+                if UPLOAD_ROOT.exists():
+                    shutil.rmtree(UPLOAD_ROOT)
+                    UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+                    counts["uploads_dir"] = 1
+            except OSError as e:
+                log.warning("danger reset: uploads dir cleanup failed: %s", e)
+    finally:
+        conn.close()
+    log.warning(
+        "DANGER RESET executed: scope=%s by admin=%s counts=%s",
+        scope, get_user(request).email, counts,
+    )
+    return JSONResponse({"scope": scope, "deleted": counts})
+
+
+@app.post("/api/admin/migrate/rehash-claude", dependencies=[Depends(require_admin)])
+@limiter.limit("3/minute")
+def admin_rehash_claude(request: Request) -> JSONResponse:
+    """Re-hash existing claude-code events to the current (v2) scheme IN PLACE, preserving
+    the per-user data (no re-upload needed). Deterministic + idempotent. Stamps claude-code
+    as v2 so the hash-scheme banner clears for that vendor. Use this instead of wiping when
+    the ccusage data can't be re-collected; copilot uses delete + re-ingest instead."""
+    from aeuf.adapters import claude_code
+    from aeuf.core.store import stamp_vendor_scheme
+    conn = _get_rw_conn()
+    try:
+        updated = claude_code.rehash_canonical_rows(conn)
+        stamp_vendor_scheme(conn, claude_code.VENDOR)
+        remaining = check_events_hash_scheme(conn)
+    finally:
+        conn.close()
+    log.warning(
+        "REHASH claude-code executed by admin=%s: %d rows re-hashed to v2 (project='' assumed)",
+        get_user(request).email, updated,
+    )
+    return JSONResponse({
+        "status": "success",
+        "rehashed": updated,
+        "hash_scheme_warning": remaining,
+        "note": "re-hashed assuming project='' (standard ccusage --json; NOT --group-by-project)",
+    })
+
+
+@app.put("/api/admin/practices/{slug}/managers", dependencies=[Depends(require_admin)])
+def admin_practices_replace_managers(slug: str, patch: PracticeManagersPatch) -> JSONResponse:
+    """Atomic replace of the full manager list for one practice.
+
+    Body: `{"emails": ["sandra@example.com", "lesley@example.com"]}`.
+    Empty list clears all managers (practice still exists; just has zero
+    leaders for the chain walk — same effect as never setting one).
+
+    Atomicity matters because the UI shows the list as chips and the user
+    expects a save to reflect EXACTLY what they typed, not a diff against
+    server state. Truncate + insert keeps the contract simple.
+    """
+    # Normalise: lowercase, strip, deduplicate, drop blanks
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in patch.emails:
+        email = (raw or "").strip().lower()
+        if email and email not in seen:
+            seen.add(email)
+            cleaned.append(email)
+    conn = _get_rw_conn()
+    try:
+        existing = conn.execute(
+            "SELECT 1 FROM practices WHERE name = ?", [slug],
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, f"no practice with slug {slug!r}")
+        conn.execute(
+            "DELETE FROM practice_managers WHERE practice_slug = ?", [slug],
+        )
+        if cleaned:
+            conn.executemany(
+                "INSERT INTO practice_managers (practice_slug, manager_email) "
+                "VALUES (?, ?)",
+                [(slug, e) for e in cleaned],
+            )
+        return JSONResponse({"slug": slug, "managers": cleaned})
+    finally:
+        conn.close()

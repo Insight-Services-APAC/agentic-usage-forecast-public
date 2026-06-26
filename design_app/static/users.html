@@ -1,0 +1,603 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>AEUF — User Detail</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <style>
+    .user-picker {
+      position: relative; max-width: 580px;
+    }
+    .user-picker .input { width: 100%; padding-left: 38px; padding-right: 14px; }
+    .user-picker svg.search {
+      position: absolute; left: 12px; top: 50%; transform: translateY(-50%);
+      width: 16px; height: 16px; color: var(--t-muted); pointer-events: none;
+    }
+    .user-picker .results {
+      position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 30;
+      max-height: 360px; overflow: auto;
+      /* Force a fully opaque white so the gradient avatar behind doesn't
+         show through; --s-card-solid is sometimes glass-toned. */
+      background: #ffffff; border: 1px solid var(--b-medium);
+      border-radius: var(--r-card); box-shadow: var(--sh-deep);
+      display: none;
+    }
+    [data-theme="dark"] .user-picker .results { background: #0d1117; }
+    .user-picker.open .results { display: block; }
+    .user-picker .results .item {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 10px 14px; cursor: pointer; border-bottom: 1px solid var(--b-light);
+    }
+    .user-picker .results .item:last-child { border-bottom: none; }
+    .user-picker .results .item:hover, .user-picker .results .item.focus { background: var(--harmony-sheer); }
+    .user-picker .results .item .nm { color: var(--t-primary); font-weight: 600; }
+    .user-picker .results .item .pr { font-size: 0.78rem; color: var(--t-muted); }
+    .user-picker .results .item .sp { color: var(--t-primary); font-weight: 700; font-variant-numeric: tabular-nums; }
+
+    .uhdr {
+      display: flex; justify-content: space-between; align-items: flex-start;
+      gap: 24px; flex-wrap: wrap;
+      background: var(--s-card-glass); backdrop-filter: blur(8px);
+      border: 1px solid var(--b-light); border-radius: var(--r-card);
+      padding: 22px 26px; box-shadow: var(--sh-card);
+    }
+    .uhdr .avatar {
+      width: 56px; height: 56px; border-radius: 16px;
+      background: var(--grad-brand-135); color: white;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-weight: 700; font-size: 1.2rem;
+      flex-shrink: 0;
+    }
+    .uhdr .name { font-size: 1.4rem; font-weight: 700; color: var(--t-primary); letter-spacing: -0.02em; }
+    .uhdr .meta { font-size: 0.85rem; color: var(--t-muted); margin-top: 6px; display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+    .uhdr .right { text-align: right; }
+    .uhdr .right .big { font-size: 2rem; font-weight: 700; letter-spacing: -0.025em; color: var(--t-primary); font-variant-numeric: tabular-nums; }
+    .uhdr .right .sub { font-size: 0.78rem; color: var(--t-muted); }
+
+    .token-tbl td { font-variant-numeric: tabular-nums; }
+    .token-tbl .pct {
+      display: inline-block; width: 80px; height: 6px; border-radius: 3px;
+      background: var(--b-light); overflow: hidden; vertical-align: middle; margin-right: 8px;
+    }
+    .token-tbl .pct .fill { height: 100%; background: var(--harmony); }
+
+    .diag-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 1080px) { .diag-grid { grid-template-columns: 1fr; } }
+
+    /* Practice-scope chip row — mirrors the Forecaster + Business Units pattern. */
+    .prac-scope-tabs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+      padding: 6px; border-radius: var(--r-pill); background: var(--s-overlay);
+      border: 1px solid var(--b-light); max-width: max-content; }
+    .prac-scope-tabs button { display: inline-flex; align-items: center; gap: 8px;
+      background: transparent; border: 0; padding: 6px 14px; border-radius: var(--r-pill);
+      color: var(--t-muted); font-weight: 600; font-size: 0.85rem; cursor: pointer;
+      transition: background .15s, color .15s, box-shadow .15s; }
+    .prac-scope-tabs button:hover { color: var(--t-primary); }
+    .prac-scope-tabs button .swatch { width: 10px; height: 10px; border-radius: 3px; }
+    .prac-scope-tabs button.active { background: var(--s-card-solid); color: var(--t-primary);
+      box-shadow: 0 1px 3px rgba(0,0,0,0.06); }
+    .prac-scope-tabs button .scope-amt { color: var(--t-muted); font-weight: 500; font-size: 0.8rem; }
+  </style>
+</head>
+<body data-screen-label="02 User Detail">
+  <header id="app-nav"></header>
+
+  <main class="page">
+    <section class="page-header">
+      <div class="titlebox">
+        <div class="crumb">User detail · diagnostic</div>
+        <h1>Who's driving spend - and how to optimise it</h1>
+        <div class="divider-bar"></div>
+        <p class="subtitle">
+          Inspect a single user's spend shape and run the rule-based optimisation diagnostic.
+          The recommendations carry through to the Forecaster as pre-checked R-codes.
+        </p>
+      </div>
+    </section>
+
+    <!-- Practice scope chips + period selector. Without these, the user
+         picker silently scopes to whatever sticky practice + period was last
+         set elsewhere, with no on-page indication. -->
+    <section class="mb-6 flex items-center gap-3" style="flex-wrap: wrap; justify-content: space-between;">
+      <div class="prac-scope-tabs" id="prac-scope-tabs"></div>
+      <label class="scope-select" title="Billing period (drives the user list aggregation)" style="background: var(--harmony-sheer); border-color: var(--harmony);">
+        <span class="dot" style="background: var(--harmony);"></span>
+        <select id="hero-period-scope"></select>
+      </label>
+    </section>
+
+    <!-- Searchable user picker. position:relative + high z-index on the
+         card so the dropdown that overflows downward sits ABOVE the
+         user-detail card below (which has its own backdrop-filter stacking
+         context). overflow:visible defeats any card-default clipping. -->
+    <section class="card mb-6" style="padding: 18px 22px; position: relative; z-index: 50; overflow: visible;">
+      <div class="flex items-center between gap-4" style="flex-wrap: wrap;">
+        <div style="flex:1; min-width: 280px;">
+          <div class="text-xs text-muted fw-700 mb-2" style="letter-spacing:0.08em; text-transform:uppercase;">Pick a user</div>
+          <div class="user-picker" id="user-picker">
+            <svg class="search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input id="user-search" class="input" placeholder="Search by name or practice…" autocomplete="off">
+            <div class="results" id="user-results"></div>
+          </div>
+        </div>
+        <div class="text-xs text-muted">
+          Sorted by spend desc · <span id="user-count">—</span> users in scope
+        </div>
+      </div>
+    </section>
+
+    <!-- User header -->
+    <section class="uhdr mb-6" id="uhdr">
+      <!-- filled by JS -->
+    </section>
+
+    <!-- Headline metrics -->
+    <section class="grid g-4 mb-6" id="metrics"></section>
+    <!-- Value lens (honest proxy): AEUF measures cost + activity, not delivered value. -->
+    <section class="card mb-6" id="value-lens" style="display:none; background: var(--vision-sheer);">
+      <div class="text-xs" style="color:var(--t-primary);" id="value-lens-text"></div>
+    </section>
+
+    <!-- Vendor donut + Model bar -->
+    <section class="grid mb-6" style="grid-template-columns: 1fr 1.4fr; gap: 20px;">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Spend by vendor</h2>
+            <div class="text-xs text-muted mt-2">Native cost, period-to-date</div>
+          </div>
+        </div>
+        <div id="vendor-donut" style="height: 220px;"></div>
+        <div id="vendor-rows" class="mt-3"></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Spend by model</h2>
+            <div class="text-xs text-muted mt-2">Coloured by vendor · Opus share gets diagnostic attention</div>
+          </div>
+        </div>
+        <div id="model-bar"></div>
+      </div>
+    </section>
+
+    <!-- Agent-kind breakdown (Copilot: where the usage came from) -->
+    <section class="card mb-6">
+      <div class="card-head">
+        <div>
+          <h2>Spend by usage type</h2>
+          <div class="text-xs text-muted mt-2">
+            Closest signal to "where" the request came from. The Copilot CSV
+            doesn't expose IDE/editor source per row — this categorises by
+            <code>agent_kind</code> (interactive, coding-agent, code-review, auto-routed).
+          </div>
+        </div>
+      </div>
+      <div id="agent-split"></div>
+    </section>
+
+    <!-- Daily area chart -->
+    <section class="card mb-6">
+      <div class="card-head">
+        <div>
+          <h2>Daily spend, last 60 days</h2>
+          <div class="text-xs text-muted mt-2">Stacked by vendor</div>
+        </div>
+      </div>
+      <div id="daily-area" style="height: 240px;"></div>
+    </section>
+
+    <!-- Optimisation diagnostic -->
+    <section class="mb-6">
+      <div class="flex items-center between mb-3">
+        <div>
+          <h2 style="margin:0;">Optimisation diagnostic</h2>
+          <div class="text-xs text-muted mt-2">Rule-based signals — each card maps to an R-code lever in the Forecaster</div>
+        </div>
+        <a href="#" id="open-forecaster" class="btn btn-primary">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><polyline points="14 7 21 7 21 14"/></svg>
+          Apply in forecaster
+        </a>
+      </div>
+      <div class="diag-grid" id="diag-grid"></div>
+    </section>
+
+    <!-- Token shape -->
+    <section class="card mb-6" id="token-card">
+      <div class="card-head">
+        <div>
+          <h2>Token shape · Claude Code</h2>
+          <div class="text-xs text-muted mt-2">Four billable classes — cache reads dominate well-run sessions</div>
+        </div>
+      </div>
+      <table class="tbl token-tbl" id="token-tbl"></table>
+    </section>
+  </main>
+
+  <script src="assets/data.js"></script>
+  <script src="assets/charts.js"></script>
+  <script src="assets/shell.js"></script>
+  <script>
+    AEUFShell.mount({ page: "users", periodPicker: false });
+    const A = window.AEUF, C = window.AEUFCharts;
+
+    // ─── User picker (autocomplete) ───
+    const picker = document.getElementById("user-picker");
+    const input = document.getElementById("user-search");
+    const results = document.getElementById("user-results");
+    let activeUser = null;
+
+    function scopedUsers() {
+      const p = AEUFShell.getPractice();
+      return p === "all" ? A.USERS : A.USERS.filter(u => u.practice_id === p);
+    }
+    function renderPickerResults(q) {
+      const all = scopedUsers();
+      document.getElementById("user-count").textContent = all.length;
+      const Q = (q || "").toLowerCase();
+      // Fallback pill when a user has no practice assigned (most auto-created
+      // Copilot users until admin maps them in Admin > Users).
+      const prOrFallback = u => A.practiceById(u.practice_id) || { short: "—", name: "Unassigned" };
+      const filtered = !Q ? all : all.filter(u => {
+        const pr = prOrFallback(u);
+        return u.display_name.toLowerCase().includes(Q) ||
+               u.user_key.toLowerCase().includes(Q) ||         // search also matches actor_id
+               pr.name.toLowerCase().includes(Q) ||
+               pr.short.toLowerCase().includes(Q);
+      });
+      results.innerHTML = filtered.slice(0, 60).map(u => {
+        const pr = prOrFallback(u);
+        return `<div class="item" data-key="${u.user_key}">
+          <div>
+            <div class="nm">${u.display_name}</div>
+            <div class="pr">${pr.short} · ${u.vendors.map(v => A.VENDORS[v].short).join(" + ")}${u.plan_cc ? " · " + A.PLANS[u.plan_cc].label : ""}</div>
+          </div>
+          <div class="sp">${A.fmtUsd(u.spend_total)}</div>
+        </div>`;
+      }).join("") || `<div class="empty">No matches</div>`;
+      results.querySelectorAll(".item").forEach(it => {
+        it.addEventListener("click", () => selectUser(it.dataset.key));
+      });
+    }
+
+    input.addEventListener("focus", () => { picker.classList.add("open"); renderPickerResults(input.value); });
+    input.addEventListener("input", () => renderPickerResults(input.value));
+    document.addEventListener("click", e => { if (!picker.contains(e.target)) picker.classList.remove("open"); });
+
+    function selectUser(key) {
+      activeUser = A.userById(key);
+      if (!activeUser) return;
+      picker.classList.remove("open");
+      input.value = activeUser.display_name;
+      // Reflect in URL for shareability
+      const url = new URL(location.href); url.searchParams.set("u", key); history.replaceState(null, "", url);
+      render();
+    }
+
+    // ─── Render user view ───
+    function render() {
+      if (!activeUser) {
+        const us = scopedUsers();
+        if (!us.length) return;
+        activeUser = us[0];
+      }
+      const u = activeUser;
+      const pr = A.practiceById(u.practice_id) || { pillClass: "pill-slate", short: "—", name: "Unassigned", color: "#94A3B8" };
+
+      // Header
+      const initials = u.display_name.split(" ").map(s => s[0]).slice(0,2).join("").toUpperCase();
+      const planChip = u.plan_cc ? `<span class="pill" style="background:rgba(212,14,140,0.10); color:var(--harmony);"><span class="dot"></span>${A.PLANS[u.plan_cc].label}${A.PLANS[u.plan_cc].price ? " · $" + A.PLANS[u.plan_cc].price + "/mo" : ""}</span>` : "";
+      const vendorChips = u.vendors.map(v => `<span class="pill ${v==='copilot'?'indigo':'magenta'}"><span class="vsw vsw-${v==='copilot'?'copilot':'cc'}"></span>${A.VENDORS[v].label}</span>`).join(" ");
+
+      document.getElementById("uhdr").innerHTML = `
+        <div class="flex gap-4" style="align-items:flex-start;">
+          <div class="avatar">${initials}</div>
+          <div>
+            <div class="name">${u.display_name}</div>
+            <div class="meta">
+              <span class="pill ${pr.pillClass}"><span class="dot"></span>${pr.name}</span>
+              ${vendorChips}
+              ${planChip}
+            </div>
+            <div class="meta">
+              <span>Period · Feb 9 → May 12, 2026</span>
+              <span>·</span>
+              <span>${A.fmtInt(u.events)} events</span>
+            </div>
+          </div>
+        </div>
+        <div class="right">
+          <div class="text-xs text-muted fw-700" style="letter-spacing:0.1em; text-transform:uppercase;">Inference cost</div>
+          <div class="big">${A.fmtUsd(u.spend_total)}</div>
+          <div class="sub">${(() => {
+            const pRoll = A.PRACTICE_ROLLUP.find(p => p.id === u.practice_id);
+            return pRoll ? `vs practice avg ${A.fmtUsd(pRoll.spend / pRoll.users, 0)}` : 'no practice assigned';
+          })()}</div>
+        </div>`;
+
+      // Metrics
+      const totalT = u.input_tokens + u.output_tokens + u.cache_read + u.cache_creation;
+      const cacheHit = totalT ? u.cache_read / totalT : 0;
+      const opus = u.opus_share;
+      // Per-user "share of bill" is an estimate — licence fees are pooled at
+      // the org level, so we attribute by inference share. The headline number
+      // stays the user's inference cost (most useful per-user signal); the
+      // sub-line surfaces the dollar share of the org's bill.
+      const orgInf = A.BILLING.inference_total_usd || A.totals.native_usd || 1;
+      const shareOfBill = (u.spend_total / orgInf) * (A.BILLING.current_total_usd || 0);
+      const shareLabel  = `≈ ${A.fmtUsd(shareOfBill, 0)} attributable share of org bill`;
+      // Third metric card is vendor-aware: Copilot-only users get an "Above
+      // allotment" view (their Copilot spend vs the per-seat pooled allotment),
+      // since the cache_hit fields aren't populated for Copilot rows.
+      const hasClaude = u.vendors.includes("claude-code");
+      let thirdCard;
+      if (hasClaude) {
+        thirdCard = metric("Cache hit", (cacheHit*100).toFixed(0) + "%",
+          cacheHit > 0.6 ? "excellent" : cacheHit > 0.4 ? "healthy" : "low",
+          "zap", cacheHit > 0.6 ? "ok" : cacheHit > 0.4 ? "warn" : "alert");
+      } else {
+        const cpv = (A.BILLING.vendors && A.BILLING.vendors.copilot) || {};
+        const months = cpv.months || A.BILLING.months || 1;
+        const seats  = cpv.licence_count || 1;
+        const allotPerSeatMonth = (cpv.pool_total_org_usd || 0) / seats / months;
+        const userMonthlyCp     = (u.spend_copilot || 0) / months;
+        const overMonthly       = userMonthlyCp - allotPerSeatMonth;
+        const sub = `vs ${A.fmtUsd(allotPerSeatMonth, 0)}/mo per-seat allotment ($70 promo · $39 from Sep 2026)`;
+        if (overMonthly > 0) {
+          thirdCard = metric("Above allotment",
+            "+" + A.fmtUsd(overMonthly, 0) + "/mo", sub, "zap",
+            overMonthly > allotPerSeatMonth ? "alert" : "warn");
+        } else {
+          thirdCard = metric("Above allotment",
+            A.fmtUsd(overMonthly, 0) + "/mo", sub, "zap", "ok");
+        }
+      }
+      document.getElementById("metrics").innerHTML = `
+        ${metric("Inference cost", A.fmtUsd(u.spend_total), shareLabel, "dollar", "brand")}
+        ${metric("Vendors", String(u.vendors.length), u.vendors.map(v => A.VENDORS[v].short).join(" + "), "layers")}
+        ${thirdCard}
+        ${metric("Opus share", (opus*100).toFixed(0) + "%", opus > 0.45 ? "Opus-heavy" : opus > 0.25 ? "moderate" : "lean", "brain", opus > 0.45 ? "alert" : opus > 0.25 ? "warn" : "ok")}
+      `;
+
+      // Value lens — surface activity proxies + an explicit disclaimer that AEUF measures cost,
+      // not delivered value, so a cost owner can frame the spend-vs-value conversation honestly.
+      const vlEl = document.getElementById("value-lens");
+      if (vlEl) {
+        vlEl.style.display = "";
+        document.getElementById("value-lens-text").innerHTML =
+          `<strong>Value lens:</strong> AEUF measures <em>cost + activity</em>, not delivered value. `
+          + `Activity: <strong>${A.fmtInt(u.events || 0)}</strong> events · `
+          + `<strong>${A.fmtInt(u.output_tokens || 0)}</strong> output tokens. `
+          + `Pair this with delivered value (PRs, features shipped, time saved) for a fair spend-vs-value conversation.`;
+      }
+
+      // Vendor donut
+      const vSplit = A.userVendorSplit(u);
+      C.donut(document.getElementById("vendor-donut"), vSplit, { height: 220 });
+      document.getElementById("vendor-rows").innerHTML = vSplit.map(d => `
+        <div class="row-line">
+          <span class="name"><span class="vsw vsw-${d.vendor === 'copilot' ? 'copilot' : 'cc'}"></span>${A.VENDORS[d.vendor].label}</span>
+          <span class="meta">${A.fmtInt(d.events)} events</span>
+          <span class="val">${A.fmtUsd(d.spend)}</span>
+        </div>`).join("");
+
+      // Model bar — real per-user split from events
+      const ms = A.userModelSplit(u);
+      C.modelBar(document.getElementById("model-bar"), ms);
+
+      // Agent-kind breakdown (where Copilot usage came from: interactive vs
+      // coding-agent vs code-review vs auto-routed). The CSV doesn't expose
+      // IDE source per row, so this is the closest "app" signal available.
+      const agentHost = document.getElementById("agent-split");
+      if (agentHost) {
+        const as = A.userAgentSplit(u);
+        if (!as.length) {
+          agentHost.innerHTML = `<div class="text-xs text-muted">No event data in this period.</div>`;
+        } else {
+          const totalSpend = as.reduce((s, a) => s + a.spend, 0) || 1;
+          agentHost.innerHTML = as.map(a => {
+            const pct = (a.spend / totalSpend * 100).toFixed(0);
+            return `<div class="row-line">
+              <span class="name">${a.agent_kind || '—'}</span>
+              <span class="meta">${A.fmtInt(a.events)} events</span>
+              <span class="val">${A.fmtUsd(a.spend)} <span class="text-xs text-muted">(${pct}%)</span></span>
+            </div>`;
+          }).join("");
+        }
+      }
+
+      // Daily area
+      const dd = A.userDaily(u);
+      C.dailyArea(document.getElementById("daily-area"), dd);
+
+      // Diagnostic
+      const signals = A.diagnose(u);
+      const grid = document.getElementById("diag-grid");
+      if (!signals.length) {
+        grid.innerHTML = `<div class="diag info" style="grid-column: 1 / -1;"><div class="ico">i</div><div><div class="title">No Claude Code data</div><p class="verdict">Diagnostic signals are computed from token-level data. This user has Copilot-only usage; the Forecaster still projects scenarios for them.</p></div></div>`;
+      } else {
+        grid.innerHTML = signals.map(s => {
+          // Inline rough savings estimate for actionable (warn/alert) signals: the lever's
+          // default savings fraction applied to the spend it touches (R1 = the Opus portion
+          // across vendors; the token-hygiene levers = Claude spend). Clearly an estimate — the
+          // Forecaster computes the exact scenario. Spend is the page window (~30 days ≈ a month).
+          let estHtml = "";
+          if (s.level === "warn" || s.level === "alert") {
+            const opt = (A.OPTIMISATIONS || []).find(o => o.code === s.code);
+            const base = s.code === "R1" ? (u.spend_total || 0) * (u.opus_share || 0) : (u.spend_cc || 0);
+            const est = opt ? base * (opt.default || 0) : 0;
+            if (est >= 1) {
+              estHtml = `<span class="pill" style="background:var(--success-lite); color:var(--success); margin-left:8px;" title="Rough estimate — the Forecaster computes the exact scenario">≈ ${A.fmtUsd(est)}/mo potential</span>`;
+            }
+          }
+          const icoMap = {
+            ok:    `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>`,
+            warn:  `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 9v4M12 17h.01M10.3 3.86l-8.5 14.7A2 2 0 0 0 3.5 22h17a2 2 0 0 0 1.7-3.44l-8.5-14.7a2 2 0 0 0-3.4 0z"/></svg>`,
+            alert: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="13"/><circle cx="12" cy="17" r="0.5" fill="currentColor"/></svg>`,
+            info:  `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`,
+          };
+          return `<div class="diag ${s.level}">
+            <div class="ico">${icoMap[s.level] || icoMap.info}</div>
+            <div style="flex:1;">
+              <div class="head">
+                <span class="title">${s.name} · <span class="text-magenta">${s.headline}</span></span>
+                <span class="metric-val">${s.metric}</span>
+              </div>
+              <p class="verdict">${s.verdict}</p>
+              <p class="advice"><span class="pill outline" style="margin-right:8px;">${s.code}</span>${s.advice}${estHtml}</p>
+            </div>
+          </div>`;
+        }).join("");
+      }
+
+      // Token shape
+      const tokenCard = document.getElementById("token-card");
+      const rows = [
+        { label: "Input",          v: u.input_tokens,    color: "#5990f0" },
+        { label: "Output",         v: u.output_tokens,   color: "#d40e8c" },
+        { label: "Cache read",     v: u.cache_read,      color: "#22c55e" },
+        { label: "Cache creation", v: u.cache_creation,  color: "#f59e0b" },
+      ];
+      if (totalT === 0) {
+        tokenCard.style.display = "none";
+      } else {
+        tokenCard.style.display = "";
+        document.getElementById("token-tbl").innerHTML = `
+          <thead><tr><th>Token class</th><th>Share</th><th class="right">Tokens</th><th class="right">Note</th></tr></thead>
+          <tbody>
+            ${rows.map(r => `<tr>
+              <td><span class="vsw" style="background:${r.color}"></span><b style="color:var(--t-primary);">${r.label}</b></td>
+              <td><span class="pct"><span class="fill" style="width:${totalT?((r.v/totalT)*100).toFixed(1):0}%; background:${r.color};"></span></span>${totalT?((r.v/totalT)*100).toFixed(1):0}%</td>
+              <td class="right">${A.fmtTokens(r.v)}</td>
+              <td class="right text-muted text-xs">${tokenNote(r.label, r.v, totalT)}</td>
+            </tr>`).join("")}
+          </tbody>`;
+      }
+
+      // Forecaster link
+      document.getElementById("open-forecaster").href = "forecaster.html?scope=user&u=" + u.user_key;
+    }
+    function tokenNote(label, v, total) {
+      const share = total ? v / total : 0;
+      if (label === "Cache read")     return share > 0.6 ? "warm cache" : share > 0.4 ? "OK" : "cold sessions";
+      if (label === "Cache creation") return share > 0.15 ? "rewrites" : "stable";
+      if (label === "Output")         return share > 0.12 ? "verbose" : "tight";
+      if (label === "Input")          return share > 0.2 ? "large prompts" : "lean";
+      return "";
+    }
+
+    function metric(label, value, sub, icon, mod) {
+      const icons = {
+        users: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="7" r="4"/><path d="M5 21a7 7 0 0 1 14 0"/></svg>`,
+        dollar: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>`,
+        zap:   `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
+        brain: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.5 2a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 1 5 3 3 0 0 0 4 4 3 3 0 0 0 5 0 3 3 0 0 0 4-4 3 3 0 0 0 1-5 3 3 0 0 0-2-5 3 3 0 0 0-3-3 3 3 0 0 0-5 0z"/></svg>`,
+        layers: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>`,
+      };
+      const modClass = mod === "alert" ? "metric-alert" : mod === "warn" ? "metric-warn" : mod === "ok" ? "metric-ok" : mod === "brand" ? "brand" : "";
+      return `<div class="card metric ${modClass}">
+        <div class="label"><span class="ico">${icons[icon] || ""}</span><span>${label}</span></div>
+        <div class="value">${value}</div>
+        <div class="sub">${sub}</div>
+      </div>`;
+    }
+
+    // Default selection: a non-admin lands on THEMSELVES (self-service: "show me my usage"),
+    // an admin lands on the top spender (analysing others). The canonical user_key is the
+    // lowercased SSO email for email-having users, so it matches AEUF_BOOT.user.email.
+    function defaultUser(list) {
+      const me = ((window.AEUF_BOOT && window.AEUF_BOOT.user && window.AEUF_BOOT.user.email) || "").toLowerCase();
+      const isAdmin = !!(window.AEUF_BOOT && window.AEUF_BOOT.user && window.AEUF_BOOT.user.is_admin);
+      if (!isAdmin && me) {
+        const self = list.find(x => (x.user_key || "").toLowerCase() === me);
+        if (self) return self;
+      }
+      return list[0];  // admins, or no self match → top spender (list is spend-desc)
+    }
+
+    // ─── Init ───
+    (function init() {
+      // Try ?u= from URL first
+      const u = new URLSearchParams(location.search).get("u");
+      const us = scopedUsers();
+      activeUser = u ? A.userById(u) : defaultUser(us);
+      if (!activeUser) activeUser = us[0];
+      input.value = activeUser ? activeUser.display_name : "";
+      renderPickerResults("");
+      renderScopeChips();
+      wirePeriodDropdown();
+      render();
+    })();
+
+    // Period dropdown — drives server-side aggregation, so changing it reloads
+    // the page via AEUFShell.setPeriod(). Mirrors the Cost Analysis hero.
+    function wirePeriodDropdown() {
+      const pSel = document.getElementById("hero-period-scope");
+      const meta = (window.AEUF_BOOT && window.AEUF_BOOT.period) || { options: [], current: "all" };
+      const monthFmt = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" });
+      pSel.innerHTML = `<option value="last30">Last 30 days</option>`
+        + (meta.options || []).map(p => {
+            const [y, m] = (p.period || "").split("-");
+            const label = y && m ? monthFmt.format(new Date(Number(y), Number(m) - 1, 1)) : p.period;
+            return `<option value="${p.period}">${label}</option>`;
+          }).join("")
+        + `<option value="all">All periods</option>`;
+      pSel.value = AEUFShell.getPeriodFromUrl();
+      pSel.addEventListener("change", () => AEUFShell.setPeriod(pSel.value));
+    }
+
+    // Practice-scope chip row (mirror of Forecaster + Business Units). Without
+    // it the user picker was silently narrowing to whichever scope was last
+    // sticky from another page, with no on-page indication.
+    function renderScopeChips() {
+      const host = document.getElementById("prac-scope-tabs");
+      const active = AEUFShell.getPractice();
+      const totalUsers = A.USERS.length;
+      const chips = [
+        `<button data-id="all" class="${active === 'all' ? 'active' : ''}">
+          <span class="swatch" style="background: var(--grad-brand-135);"></span>All practices
+          <span class="scope-amt">${A.fmtInt(totalUsers)}</span>
+        </button>`
+      ];
+      for (const p of A.PRACTICES) {
+        const cnt = A.USERS.filter(u => u.practice_id === p.id).length;
+        chips.push(`<button data-id="${p.id}" class="${active === p.id ? 'active' : ''}">
+          <span class="swatch" style="background:${p.color}"></span>${p.short || p.name}
+          <span class="scope-amt">${A.fmtInt(cnt)}</span>
+        </button>`);
+      }
+      host.innerHTML = chips.join("");
+      host.querySelectorAll("button").forEach(b => {
+        b.addEventListener("click", () => {
+          if (AEUFShell.getPractice() === b.dataset.id) return;
+          AEUFShell.setPractice(b.dataset.id);
+        });
+      });
+    }
+
+    window.addEventListener("aeuf:practice", () => {
+      const us = scopedUsers();
+      if (!us.find(x => x.user_key === (activeUser && activeUser.user_key))) {
+        activeUser = defaultUser(us) || null;
+        input.value = activeUser ? activeUser.display_name : "";
+      }
+      renderScopeChips();
+      renderPickerResults("");
+      if (activeUser) render();
+    });
+    window.addEventListener("aeuf:theme", render);
+    window.addEventListener("aeuf:tweaks", render);
+  </script>
+
+  <style>
+    .metric.metric-alert .label .ico { background: var(--error-lite); color: var(--error); }
+    .metric.metric-warn  .label .ico { background: var(--warning-lite); color: var(--warning); }
+    .metric.metric-ok    .label .ico { background: var(--success-lite); color: var(--success); }
+  </style>
+</body>
+</html>

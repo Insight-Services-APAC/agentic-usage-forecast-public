@@ -1,0 +1,6 @@
+title: AEUF — Agentic Engineering Usage & Forecast
+description: >-
+  Cross-vendor usage, cost reconciliation, and forecasting for agentic developer
+  tools (GitHub Copilot + Claude Code).
+theme: jekyll-theme-cayman
+# GitHub Pages serves this folder (Settings → Pages → Source: main /docs).

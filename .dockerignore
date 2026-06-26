@@ -1,0 +1,32 @@
+# Don't ship local state into the image
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+node_modules/
+.git/
+.github/
+dist/
+build/
+*.egg-info/
+
+# Data: practices.csv + licenses.yaml are image-baked seeds (read once on
+# first start). bu_role_mapping + department_to_practice are DB-backed
+# admin-editable from empty. Keep this allow-list in lockstep with the
+# COPY lines in Dockerfile.
+data/*
+!data/practices.csv
+!data/licenses.yaml
+!data/model_capabilities.yaml
+
+# Local-only docs / screenshots
+docs/
+.streamlit/
+src/aeuf/dashboard/   # the Streamlit dashboard isn't shipped; design_app is canonical
+
+# Tests + dev artefacts
+tests/
+scripts/
+.aider*
+.env*

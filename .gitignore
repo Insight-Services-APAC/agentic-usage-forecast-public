@@ -1,0 +1,61 @@
+# ─── Python ──────────────────────────────────────────────────────────────
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# ─── Node ────────────────────────────────────────────────────────────────
+node_modules/
+
+# ─── DuckDB / runtime ────────────────────────────────────────────────────
+*.duckdb
+*.duckdb.wal
+.streamlit/secrets.toml
+
+# ─── data/ ───────────────────────────────────────────────────────────────
+# Everything under data/ is runtime/user-uploaded by default. Allow-list the
+# small set of seed files the app needs to boot cleanly out of the box.
+data/*
+!data/synthetic.csv
+!data/practices.csv
+!data/licenses.yaml
+!data/model_capabilities.yaml
+!data/bu_role_mapping.csv
+!data/department_to_practice.csv
+!data/claude_code/
+
+# Inside data/claude_code only the synth_*.json samples are tracked
+data/claude_code/*
+!data/claude_code/synth_*.json
+
+# ─── Tooling / IDE / sessions ────────────────────────────────────────────
+.playwright-cli/
+.idea/
+.vscode/
+.DS_Store
+*.log
+nohup.out
+
+# ─── Local secrets / env ─────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ─── Generated docs / audit screenshots ──────────────────────────────────
+docs/screenshots/audit/
+
+# Local security audit blackboard
+.claude-audit/
+
+# Scratch / drop-in code from external sources we're reading, not shipping
+tmp/
+
+# ─── Local agent / scratch artifacts (not shipped) ───────────────────────
+.claude/
+docs/screenshots/

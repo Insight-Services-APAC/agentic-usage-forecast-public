@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AEUF — Overage</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap">
+<link rel="stylesheet" href="assets/styles.css">
+<script src="https://cdn.plot.ly/plotly-2.27.1.min.js"></script>
+</head>
+<body>
+  <header id="app-nav"></header>
+  <main class="page" id="page-root">
+
+    <section class="page-header">
+      <div class="titlebox">
+        <div class="crumb">Billing · Pooled credits</div>
+        <h1>Overage forecast</h1>
+        <div class="divider-bar"></div>
+        <p class="subtitle">
+          Is the org projected to breach its pooled AI-credit allowance this
+          month? Run-rate projection of billable consumption against the
+          included pool, with the per-user drivers consuming it.
+          <span id="overage-period" class="text-muted"></span>
+        </p>
+      </div>
+    </section>
+
+    <section id="overage-empty" class="card mt-6" style="display:none;">
+      <p class="text-muted">No pool-based usage to forecast yet. Upload a Copilot
+      <code>AIUsageReport</code> for the current month.</p>
+    </section>
+
+    <!-- Headline: org/pool-level forecast per vendor -->
+    <section id="overage-cards" class="grid mt-6 anim-fade" style="gap:20px;"></section>
+
+    <!-- Drivers: who is consuming the pool -->
+    <section id="drivers-section" class="card mt-6" style="display:none;">
+      <div class="card-head">
+        <div>
+          <h2>Top drivers (per user)</h2>
+          <div class="text-xs text-muted mt-2" id="drivers-sub">Billable ai-credits this month, projected to month-end</div>
+        </div>
+      </div>
+      <table class="tbl" id="drivers-tbl"></table>
+    </section>
+
+    <section class="mt-6">
+      <p class="text-xs text-muted" id="overage-provenance"></p>
+    </section>
+
+  </main>
+
+  <script src="assets/data.js"></script>
+  <script src="assets/charts.js"></script>
+  <script src="assets/shell.js"></script>
+  <script>
+    const A = window.AEUF;
+    const OV = (window.AEUF_BOOT && window.AEUF_BOOT.overage) || { forecasts: [], drivers: [], period: null };
+
+    // Render the shared nav (this page previously never mounted it, so it lost the top bar).
+    // Month-fixed page (always the latest pool month) → no period picker.
+    AEUFShell.mount({ page: "overage", periodPicker: false });
+
+    function pct(v) { return (v == null) ? "—" : `${Math.round(v)}%`; }
+    // Credits are fractional in the data; display as whole numbers (fmtInt only
+    // adds separators, it does not round).
+    const cr = v => A.fmtInt(Math.round(Number(v) || 0));
+
+    function card(f) {
+      const over = f.will_overage;
+      const status = over
+        ? `<span class="pill error">Projected overage</span>`
+        : `<span class="pill success">Within pool</span>`;
+      const util = Math.min(100, Math.round(f.pool_utilisation_pct));
+      const barColour = over ? "var(--error, #e5484d)" : "var(--success, #2bb673)";
+      return `
+        <div class="card">
+          <div class="card-head">
+            <div><h2>${f.plan_label} ${status}</h2>
+              <div class="text-xs text-muted mt-2">
+                Month-to-date ${cr(f.mtd_aics)} cr over ${f.days_elapsed} of ${f.days_in_month} days
+              </div>
+            </div>
+          </div>
+          <div class="grid" style="grid-template-columns: repeat(3, 1fr); gap:16px; margin-top:8px;">
+            <div><div class="text-xs text-muted">Projected month-end</div>
+              <div style="font-size:1.6rem;font-weight:700;">${cr(f.projected_aics)} cr</div></div>
+            <div><div class="text-xs text-muted">Included pool</div>
+              <div style="font-size:1.6rem;font-weight:700;">${cr(f.pool_aics)} cr</div>
+              <div class="text-xs text-muted">${f.licence_count} seats × ${cr(f.per_seat_aics)}</div></div>
+            <div><div class="text-xs text-muted">Projected overage</div>
+              <div style="font-size:1.6rem;font-weight:700;">${A.fmtUsd(f.projected_overage_usd)}</div>
+              <div class="text-xs text-muted">${over ? "+" + cr(f.projected_overage_aics) + " cr" : "—"}</div></div>
+          </div>
+          <div style="margin-top:14px;height:10px;border-radius:6px;background:var(--harmony-sheer);overflow:hidden;">
+            <div style="height:100%;width:${util}%;background:${barColour};"></div>
+          </div>
+          <div class="text-xs text-muted mt-2">${pct(f.pool_utilisation_pct)} of pool projected used.</div>
+        </div>`;
+    }
+
+    function render() {
+      const periodEl = document.getElementById("overage-period");
+      if (OV.period) {
+        const [y, m] = OV.period.split("-");
+        const lbl = (y && m)
+          ? new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" }).format(new Date(Number(y), Number(m) - 1, 1))
+          : OV.period;
+        periodEl.textContent = `· ${lbl} (current month)`;
+      }
+
+      const cards = document.getElementById("overage-cards");
+      if (!OV.forecasts || OV.forecasts.length === 0) {
+        document.getElementById("overage-empty").style.display = "";
+        cards.style.display = "none";
+      } else {
+        cards.style.display = "";
+        cards.style.gridTemplateColumns = OV.forecasts.length > 1 ? "1fr 1fr" : "1fr";
+        cards.innerHTML = OV.forecasts.map(card).join("");
+      }
+
+      const drivers = OV.drivers || [];
+      const dSection = document.getElementById("drivers-section");
+      if (drivers.length) {
+        dSection.style.display = "";
+        document.getElementById("drivers-tbl").innerHTML = `
+          <thead><tr><th>User</th><th>Org</th><th class="right">MTD credits</th>
+            <th class="right">Projected</th><th class="right">% of per-seat share</th></tr></thead>
+          <tbody>${drivers.map(d => `
+            <tr>
+              <td><strong>${d.who}</strong></td>
+              <td>${d.org || "—"}</td>
+              <td class="right">${cr(d.credits)}</td>
+              <td class="right">${cr(d.projected)}</td>
+              <td class="right">${pct(d.pct_of_seat)}</td>
+            </tr>`).join("")}</tbody>`;
+      }
+
+      document.getElementById("overage-provenance").textContent =
+        "Provenance: consumption = billable ai-credits (the quantity GitHub counts " +
+        "against the pool, validated to ~0.06% against GitHub's billing UI; the aic_*/" +
+        "native-cost view runs ~22% higher and is not the billable number). Pool = seats × " +
+        "per-seat allotment from licenses.yaml (promo 7,000 through 2026-09-01, then 3,900). " +
+        "Per-seat share is informational — billing is against the pooled allowance, not per user. " +
+        "Projection is linear run-rate; GitHub's export reports total_monthly_quota=3,900 (the " +
+        "post-promo nominal figure) — confirm the live allotment with your GitHub CSM.";
+    }
+
+    render();
+  </script>
+</body>
+</html>

@@ -1,0 +1,971 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>AEUF — Forecaster</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <style>
+    .fc-layout { display: grid; grid-template-columns: 1fr 360px; gap: 24px; align-items: start; }
+    @media (max-width: 1180px) { .fc-layout { grid-template-columns: 1fr; } }
+
+    .ctrl-rail {
+      position: sticky; top: calc(var(--nav-h) + 24px);
+      background: var(--s-card-glass); backdrop-filter: blur(12px);
+      border: 1px solid var(--b-light); border-radius: var(--r-card);
+      box-shadow: var(--sh-card); padding: 18px 20px;
+      max-height: calc(100vh - var(--nav-h) - 48px); overflow: auto;
+    }
+    .ctrl-rail h3 { font-size: 0.82rem; font-weight: 700; color: var(--t-primary); letter-spacing: -0.005em; }
+    .ctrl-section { padding: 16px 0; border-bottom: 1px dashed var(--b-light); }
+    .ctrl-section:first-child { padding-top: 4px; }
+    .ctrl-section:last-child { border-bottom: none; padding-bottom: 0; }
+    .ctrl-section .lbl { font-size: 0.7rem; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--t-muted); margin-bottom: 8px; }
+    .ctrl-section .hint { font-size: 0.72rem; color: var(--t-muted); margin-top: 6px; line-height: 1.5; }
+
+    .mix-display {
+      display: flex; justify-content: space-between; align-items: baseline;
+      margin-bottom: 6px;
+    }
+    .mix-display .left  { color: var(--vision); font-weight: 600; font-size: 0.92rem; }
+    .mix-display .right { color: var(--harmony); font-weight: 600; font-size: 0.92rem; }
+    .mix-bar {
+      width: 100%; height: 8px; border-radius: 4px;
+      background: var(--vision); position: relative; overflow: hidden;
+    }
+    .mix-bar .cc { position: absolute; top: 0; right: 0; bottom: 0; background: var(--harmony); }
+
+    /* R-card list */
+    .rcard {
+      border: 1px solid var(--b-light); border-radius: 12px;
+      padding: 12px 14px; margin-bottom: 10px;
+      background: var(--s-surface);
+      transition: border-color .15s, box-shadow .15s, background .15s;
+    }
+    .rcard.active { border-color: var(--harmony); background: linear-gradient(180deg, var(--harmony-sheer), var(--s-surface)); }
+    .rcard.suggested .rcode { background: var(--success-lite); color: var(--success); }
+    .rcard .top { display: flex; align-items: flex-start; gap: 10px; }
+    .rcard .rcode {
+      flex: 0 0 32px; width: 32px; height: 32px; border-radius: 8px;
+      background: var(--s-overlay); color: var(--t-muted);
+      display: inline-flex; align-items: center; justify-content: center;
+      font-weight: 700; font-size: 0.78rem;
+    }
+    .rcard.active .rcode { background: var(--harmony); color: white; }
+    .rcard .nameline { font-weight: 600; color: var(--t-primary); font-size: 0.88rem; line-height: 1.25; }
+    .rcard .desc { color: var(--t-muted); font-size: 0.74rem; margin-top: 3px; line-height: 1.45; }
+    .rcard .impact {
+      display: inline-flex; align-items: center; gap: 4px;
+      font-size: 0.78rem; font-weight: 700; color: var(--success);
+      padding: 3px 8px; border-radius: 6px; background: var(--success-lite);
+      margin-left: auto; flex-shrink: 0; font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .rcard.suggested .badge-suggested {
+      display: inline-block; font-size: 0.62rem; font-weight: 700;
+      letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--success); background: var(--success-lite);
+      padding: 2px 6px; border-radius: 4px; margin-left: 6px; vertical-align: 1px;
+    }
+    /* "Observed" pill — empirical evidence from aeuf.core.patterns. Distinct
+       from "suggested" (which is recommendation-engine output, not data-driven). */
+    .rcard .badge-observed {
+      display: inline-block; font-size: 0.62rem; font-weight: 700;
+      letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--warning); background: var(--warning-lite);
+      padding: 2px 6px; border-radius: 4px; margin-left: 6px; vertical-align: 1px;
+    }
+
+    /* Observations card — lists triggered detections from aeuf.core.patterns. */
+    .obs-list { display: flex; flex-direction: column; gap: 12px; }
+    .obs-item {
+      display: grid; grid-template-columns: auto 1fr auto;
+      gap: 12px; align-items: start; padding: 12px 14px;
+      border: 1px solid var(--b-light); border-radius: 10px;
+      background: var(--s-surface);
+    }
+    .obs-item .obs-dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      margin-top: 6px; background: var(--t-muted);
+    }
+    .obs-item.sev-low    .obs-dot { background: var(--t-muted); }
+    .obs-item.sev-medium .obs-dot { background: var(--warning); }
+    .obs-item .obs-body .obs-title { font-weight: 600; color: var(--t-primary); font-size: 0.88rem; }
+    .obs-item .obs-body .obs-meta {
+      font-size: 0.68rem; letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--t-muted); margin-top: 2px;
+    }
+    .obs-item .obs-body .obs-headline { color: var(--t-secondary, var(--t-primary)); font-size: 0.8rem; margin-top: 6px; line-height: 1.45; }
+    .obs-item .obs-rcodes { display: flex; flex-direction: column; gap: 4px; align-items: flex-end; }
+    .obs-item .obs-rcode {
+      font-size: 0.7rem; font-weight: 700; color: var(--harmony);
+      background: var(--harmony-sheer); padding: 2px 8px; border-radius: 6px;
+    }
+    .obs-empty {
+      padding: 14px 16px; border: 1px dashed var(--b-light); border-radius: 10px;
+      color: var(--t-muted); font-size: 0.82rem; text-align: center;
+    }
+    .rcard .saver { padding: 8px 0 0; display: none; }
+    .rcard.active .saver { display: block; }
+    .rcard .saver .row { display: flex; justify-content: space-between; align-items: center; font-size: 0.74rem; color: var(--t-muted); }
+    .rcard .saver .row b { color: var(--harmony); font-variant-numeric: tabular-nums; }
+
+    /* Scenario card row */
+    .scen-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 18px; }
+    @media (max-width: 760px) { .scen-row { grid-template-columns: 1fr; } }
+
+    .scen-block { background: var(--s-card-solid); border: 1px solid var(--b-light); border-radius: var(--r-card); padding: 18px 22px; }
+    .scen-block.highlight { background: linear-gradient(140deg, var(--harmony-sheer), var(--s-card-solid) 70%); border-color: var(--b-medium); }
+    .scen-block .lbl { font-size: 0.7rem; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--t-muted); }
+    .scen-block .val { font-size: 2.2rem; font-weight: 700; letter-spacing: -0.025em; color: var(--t-primary); margin-top: 6px; font-variant-numeric: tabular-nums; line-height: 1.05; }
+    .scen-block.highlight .val { background: var(--grad-brand); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
+    .scen-block .delta { display: inline-flex; align-items: center; gap: 6px; font-size: 0.8rem; font-weight: 700; padding: 4px 10px; border-radius: var(--r-pill); margin-top: 10px; }
+    .scen-block .delta.savings { background: var(--success-lite); color: var(--success); }
+    .scen-block .delta.growth  { background: var(--warning-lite); color: var(--warning); }
+    .scen-block .delta.flat    { background: var(--s-overlay); color: var(--t-muted); }
+
+    .view-card {
+      background: var(--s-card-glass); backdrop-filter: blur(8px);
+      border: 1px solid var(--b-light); border-radius: var(--r-card);
+      box-shadow: var(--sh-card); padding: 22px 24px; margin-bottom: 20px;
+    }
+    .view-card h2 { font-size: 1.1rem; }
+    .view-card .desc { font-size: 0.82rem; color: var(--t-muted); margin-top: 4px; }
+
+    .r-chip-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; }
+
+    /* Practice-scope chip row — mirrors the Business Units page pattern, plus an "All practices" chip. */
+    .prac-scope-tabs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+      padding: 6px; border-radius: var(--r-pill); background: var(--s-overlay);
+      border: 1px solid var(--b-light); max-width: max-content; }
+    .prac-scope-tabs button { display: inline-flex; align-items: center; gap: 8px;
+      background: transparent; border: 0; padding: 6px 14px; border-radius: var(--r-pill);
+      color: var(--t-muted); font-weight: 600; font-size: 0.85rem; cursor: pointer;
+      transition: background .15s, color .15s, box-shadow .15s; }
+    .prac-scope-tabs button:hover { color: var(--t-primary); }
+    .prac-scope-tabs button .swatch { width: 10px; height: 10px; border-radius: 3px; }
+    .prac-scope-tabs button.active { background: var(--s-card-solid); color: var(--t-primary);
+      box-shadow: 0 1px 3px rgba(0,0,0,0.06); }
+    .prac-scope-tabs button .scope-amt { color: var(--t-muted); font-weight: 500; font-size: 0.8rem; }
+    .prac-scope-tabs button.active .scope-amt { color: var(--t-muted); }
+  </style>
+</head>
+<body data-screen-label="04 Forecaster">
+  <header id="app-nav"></header>
+
+  <main class="page">
+    <section class="page-header">
+      <div class="titlebox">
+        <div class="crumb">Forecaster · Scenario simulator</div>
+        <h1 id="title">Cost forecaster - all business units</h1>
+        <div class="divider-bar"></div>
+        <p class="subtitle" id="subtitle">
+          Project forward spend under tool-mix and optimisation scenarios. Adjust the dials on the right
+          and the scenario updates live.
+        </p>
+        <div class="r-chip-row" id="rec-chips"></div>
+      </div>
+
+      <div class="seg" id="scope-toggle" role="tablist">
+        <button class="active" data-scope="aggregate">Aggregate</button>
+        <button data-scope="user">Single user</button>
+      </div>
+    </section>
+
+    <!-- Practice scope chips (aggregate only — single-user picks one user directly) -->
+    <section class="mb-6" id="prac-scope-section">
+      <div class="prac-scope-tabs" id="prac-scope-tabs"></div>
+    </section>
+
+    <!-- User-mode subheader -->
+    <section id="user-sub" style="display: none;" class="card mb-6" style="padding: 14px 18px;">
+      <div class="flex items-center between gap-3" style="flex-wrap: wrap;">
+        <div class="flex items-center gap-3">
+          <div id="user-avatar" class="" style="width:42px; height:42px; border-radius:12px; background: var(--grad-brand-135); color:white; display:flex; align-items:center; justify-content:center; font-weight:700;"></div>
+          <div>
+            <div id="user-name" style="font-weight:700; color: var(--t-primary);"></div>
+            <div id="user-meta" class="text-xs text-muted"></div>
+          </div>
+        </div>
+        <select class="input" id="user-select" style="max-width: 320px;"></select>
+      </div>
+    </section>
+
+    <!-- Two-column main -->
+    <section class="fc-layout">
+      <div>
+        <!-- Scenario cards -->
+        <div class="view-card">
+          <div class="card-head">
+            <div>
+              <h2 id="proj-header">Projected over 90 days · usage-based billing</h2>
+              <div class="desc">From <span id="transition-date">1 Jun 2026</span>, both vendors bill usage-based. GitHub Copilot = seat fees + token overage above the org-pooled allotment. Claude Enterprise = $0/seat + all token consumption (no included allotment). Subscription-only billing is no longer modelled — that path ends at the transition.</div>
+            </div>
+          </div>
+
+          <div class="text-xs text-muted fw-700 mb-2 mt-3" style="letter-spacing:0.08em; text-transform:uppercase;">Total bill (seat fees + token overage)</div>
+          <div class="scen-row" id="scen-usage"></div>
+
+          <div class="text-xs text-muted fw-700 mb-2 mt-3" style="letter-spacing:0.08em; text-transform:uppercase;">Decomposition</div>
+          <div id="scen-decomp" class="text-sm" style="padding:8px 14px;color:var(--t-muted);"></div>
+
+          <div class="text-xs text-muted fw-700 mb-2 mt-3" style="letter-spacing:0.08em; text-transform:uppercase;">Inference cost (diagnostic — what providers were paid)</div>
+          <div class="scen-row" id="scen-inference"></div>
+        </div>
+
+        <!-- Vendor diff -->
+        <div class="view-card">
+          <div class="card-head">
+            <div>
+              <h2>Vendor decomposition · live diff</h2>
+              <div class="desc">Translucent bars = baseline (today's mix), solid bars = scenario after mix + optimisations</div>
+            </div>
+          </div>
+          <div id="vendor-diff" style="height: 200px;"></div>
+          <table class="tbl mt-3" id="vendor-tbl"></table>
+        </div>
+
+        <!-- Savings waterfall -->
+        <div class="view-card">
+          <div class="card-head">
+            <div>
+              <h2>Savings waterfall</h2>
+              <div class="desc">How each optimisation contributes to the scenario · sequential compound order</div>
+            </div>
+          </div>
+          <div id="waterfall" style="height: 280px;"></div>
+        </div>
+
+        <!-- Projection chart -->
+        <div class="view-card">
+          <div class="card-head">
+            <div>
+              <h2>Projection</h2>
+              <div class="desc">14-week historical actuals + dashed forecast at scenario weekly rate</div>
+            </div>
+          </div>
+          <div id="projection" style="height: 300px;"></div>
+        </div>
+
+        <!-- Observations — empirical evidence behind the R-toggles, sourced
+             from aeuf.core.patterns detectors. -->
+        <div class="view-card">
+          <div class="card-head">
+            <div>
+              <h2>Observed patterns</h2>
+              <div class="desc">Detections from the canonical events table — practice-grouped using the taxonomy adopted from Microsoft's AI Engineering Coach (MIT). Each finding cites the R-codes it's evidence for.</div>
+            </div>
+          </div>
+          <div id="obs-list" class="obs-list"></div>
+        </div>
+
+        <!-- Assumptions -->
+        <div class="diag info">
+          <div class="ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></div>
+          <div style="flex:1;">
+            <div class="head"><div class="title">Forecast assumptions</div></div>
+            <p class="verdict" id="assumptions"></p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right rail -->
+      <aside class="ctrl-rail" id="ctrl-rail">
+        <div class="ctrl-section">
+          <div class="lbl">Horizon</div>
+          <div class="seg" id="horizon-seg">
+            <button data-v="30">30 d</button>
+            <button data-v="90" class="active">90 d</button>
+            <button data-v="365">12 mo</button>
+          </div>
+        </div>
+
+        <div class="ctrl-section">
+          <div class="lbl">Per-user budget caps (tool-by-tool)</div>
+          <div class="mix-display">
+            <span class="left">Claude $<span id="claude-cap-val">0</span>/user/mo</span>
+          </div>
+          <input type="range" min="0" max="1000" step="25" value="0" class="slider mt-2" id="claude-cap-slider">
+          <div class="mix-display mt-3">
+            <span class="left">Copilot $<span id="copilot-cap-val">0</span>/user/mo</span>
+          </div>
+          <input type="range" min="0" max="2000" step="50" value="0" class="slider mt-2" id="copilot-cap-slider">
+          <div class="mix-display mt-2"><span class="right" style="color: var(--success);"><span id="ulb-blocked">no caps</span></span></div>
+          <div class="hint"><strong>Claude</strong> is all-token, so a cap saves directly. <strong>Copilot</strong> draws on a shared pool already paid via seats — a cap only saves by cutting overage, so under-pool it's $0 (and you'd want a HIGH cap to use the paid-for headroom). 0 = no cap.</div>
+        </div>
+
+        <div class="ctrl-section">
+          <div class="lbl">Tool mix · Copilot share</div>
+          <div class="mix-display">
+            <span class="left"><span class="vsw vsw-copilot"></span>Copilot <span id="mix-cp">0</span>%</span>
+            <span class="right"><span class="vsw vsw-cc"></span>Claude <span id="mix-cc">0</span>%</span>
+          </div>
+          <div class="mix-bar"><div class="cc" id="mix-bar-cc" style="width: 50%;"></div></div>
+          <input type="range" min="0" max="100" step="1" value="50" class="slider mt-3" id="mix-slider">
+          <div class="hint">Re-allocates total spend between vendors at dollar parity, and scales each vendor's seat count with its share — moving 100% to Claude cancels Copilot seats. Baseline = today's split.</div>
+        </div>
+
+        <div class="ctrl-section">
+          <div class="lbl">Optimisations</div>
+          <div class="hint" style="margin-bottom: 10px;" id="opt-hint">Compound multiplicatively. All R1–R6 apply to Claude Code only — Copilot's premium-request opacity blocks per-token optimisation.</div>
+          <div id="opt-list"></div>
+        </div>
+
+        <div class="ctrl-section" style="padding-top: 18px;">
+          <button class="btn btn-ghost btn-block" id="reset-btn">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+            Reset to baseline
+          </button>
+        </div>
+      </aside>
+    </section>
+  </main>
+
+  <script src="assets/data.js"></script>
+  <script src="assets/charts.js"></script>
+  <script src="assets/forecast.js"></script>
+  <script src="assets/shell.js"></script>
+  <script>
+    AEUFShell.mount({ page: "forecaster" });
+    const A = window.AEUF, C = window.AEUFCharts, F = window.AEUFForecast;
+
+    // ─── State ───
+    const HORIZON_LABEL = { 30: "30 days", 90: "90 days", 365: "12 months" };
+    const params = new URLSearchParams(location.search);
+    const initialScope = params.get("scope") === "user" ? "user" : "aggregate";
+    const initialUserKey = params.get("u") || A.USERS[0].user_key;
+
+    const state = {
+      scope: initialScope,                 // aggregate | user
+      userKey: initialUserKey,
+      horizon: 90,
+      copilotShare: 0.5,                   // recomputed from baseline below
+      opts: {},                            // code → on/off (savings value is observation-derived)
+      claudeCap: 0,                        // per-user monthly $ cap for Claude (0 = off)
+      copilotCap: 0,                       // per-user monthly $ cap for Copilot (0 = off)
+      vendorDiffMounted: false,
+    };
+
+    // ─── FB-anchored baseline (server-computed last complete month) ───
+    // The forecaster projects from the last COMPLETE calendar month's real usage + reconciled
+    // bill (AEUF_BOOT.forecast_baseline), so the baseline equals the real invoice. Org-wide.
+    const FB = A.forecast_baseline || null;
+    const fbV = (FB && FB.billing && FB.billing.vendors) || {};
+    const fbMonths = (FB && FB.billing && FB.billing.months) || 1;
+    const fbObserved = F.observedSavings((FB && FB.claude_mix) || {});  // R-code → observed savings
+
+    function baseline() {
+      if (state.scope === "user") {
+        const u = A.userById(state.userKey);
+        const fu = ((FB && FB.users) || []).find(x => x.user_key === state.userKey) || { copilot: 0, claude: 0 };
+        const cp30 = (fu.copilot || 0) / fbMonths, cc30 = (fu.claude || 0) / fbMonths;
+        return { cp30, cc30, plans: (u && u.plan_cc) ? { [u.plan_cc]: 1 } : {},
+                 cpUsers: (u && u.vendors.includes("copilot")) ? 1 : 0,
+                 ccUsers: (u && u.vendors.includes("claude-code")) ? 1 : 0,
+                 total30: cp30 + cc30, user: u, users: [fu] };
+      }
+      const users = (FB && FB.users) || [];
+      const cp30 = users.reduce((s, u) => s + (u.copilot || 0), 0) / fbMonths;
+      const cc30 = users.reduce((s, u) => s + (u.claude || 0), 0) / fbMonths;
+      return { cp30, cc30, plans: {},
+               cpUsers: fbV.copilot ? fbV.copilot.licence_count : 0,
+               ccUsers: users.filter(u => (u.claude || 0) > 0).length,
+               total30: cp30 + cc30, users };
+    }
+
+    function selected() {
+      // Each active R-code's savings fraction is OBSERVATION-derived from last month's mix — a
+      // lever shows ~0 when you're already optimised on it (never suggest savings that aren't there).
+      return A.OPTIMISATIONS.filter(o => state.opts[o.code] != null)
+        .map(o => ({ code: o.code, label: o.label, savings: state.opts[o.code], applies: o.applies }));
+    }
+
+    // Tool-by-tool caps on last month's per-user spend (months-normalised). Claude cap saves
+    // directly (all billable); Copilot cap only saves by reducing overage (pool-aware, in billFromInference).
+    function capsResult(b) {
+      const monthlyUsers = (b.users || []).map(u => ({
+        copilot: (u.copilot || 0) / fbMonths, claude: (u.claude || 0) / fbMonths,
+      }));
+      return F.applyCaps(monthlyUsers, state.claudeCap, state.copilotCap);
+    }
+
+    function compute() {
+      const b = baseline();
+      const caps = capsResult(b);
+      const sel = selected();
+      const months = state.horizon / 30;
+      // Multiplicative optimisation compounding, per vendor.
+      const frac = (vendor) => sel
+        .filter(o => o.applies === vendor || o.applies === "all")
+        .reduce((m, o) => m * (1 - Math.max(0, Math.min(o.savings, 1))), 1);
+      const ccFrac = frac("claude-code"), cpFrac = frac("copilot");
+      // Scenario per-vendor monthly inference: caps (per-user) → mix as a DELTA from the baseline
+      // ratio (so a cap isn't diluted at the default mix) → optimisations (Claude). b.cp30/cc30
+      // stays the uncapped "today" column.
+      const origTotal = b.cp30 + b.cc30;
+      const baseShare = origTotal > 0 ? b.cp30 / origTotal : 0.5;
+      const shift = (state.copilotShare - baseShare) * origTotal;   // + = route work to Copilot
+      let scCp = Math.max(0, caps.cpMonthly + shift);
+      let scCc = Math.max(0, caps.ccMonthly - shift);
+      const scenarioMixCc = scCc;                                    // post-mix, pre-opt
+      scCp *= cpFrac; scCc *= ccFrac;
+      b.caps = caps;
+      const fc = {
+        months,
+        baselineCopilot30d: b.cp30, baselineCc30d: b.cc30,
+        scenarioCopilot30d: scCp, scenarioCc30d: scCc,
+        scenarioMixCopilot: caps.cpMonthly + shift, scenarioMixCc,
+        baselineApi: (b.cp30 + b.cc30) * months,
+        scenarioApi: (scCp + scCc) * months,
+        cpSavings: 1 - cpFrac, ccSavings: 1 - ccFrac,
+        copilotShare: state.copilotShare,
+      };
+      return { b, fc };
+    }
+
+    // ─── Render ───
+    function render(initial = false) {
+      const { b, fc } = compute();
+
+      // Title + subtitle
+      if (state.scope === "user") {
+        const u = b.user;
+        // Practice may be unassigned (e.g. auto-created Copilot users before
+        // an admin maps them); render a neutral pill instead of throwing.
+        const pr = A.practiceById(u.practice_id) || { pillClass: "pill-slate", short: "—", name: "Unassigned", color: "#94A3B8" };
+        document.getElementById("title").textContent = `User forecast — ${u.display_name}`;
+        document.getElementById("subtitle").innerHTML = `Per-user projection. Optimisations preselected from this user's diagnostic — toggle anything on or off in the right rail.`;
+        document.getElementById("user-sub").style.display = "";
+        const initials = u.display_name.split(" ").map(s => s[0]).slice(0,2).join("").toUpperCase();
+        document.getElementById("user-avatar").textContent = initials;
+        document.getElementById("user-name").innerHTML = `${u.display_name} <span class="pill ${pr.pillClass}" style="margin-left:8px;">${pr.short}</span>`;
+        const planLabel = (u.plan_cc && A.PLANS[u.plan_cc]) ? A.PLANS[u.plan_cc].label : '—';
+        document.getElementById("user-meta").innerHTML = `30-day baseline · Copilot ${A.fmtUsd(b.cp30)} · Claude ${A.fmtUsd(b.cc30)} · Plan ${planLabel}`;
+        // recommended chips
+        const recs = [...A.recommendedCodes(u)].sort();
+        document.getElementById("rec-chips").innerHTML = recs.length
+          ? `<span class="text-xs text-muted">Suggested: </span>` + recs.map(c => `<span class="pill success">${c}</span>`).join("")
+          : "";
+      } else {
+        const pid = AEUFShell.getPractice();
+        const label = pid === "all" ? "all business units" : A.practiceById(pid).name;
+        document.getElementById("title").textContent = `Cost forecaster - ${label}`;
+        document.getElementById("subtitle").innerHTML = `Project forward spend under tool-mix and optimisation scenarios. Adjust the dials on the right.`;
+        document.getElementById("user-sub").style.display = "none";
+        document.getElementById("rec-chips").innerHTML = "";
+      }
+
+      document.getElementById("proj-header").textContent = `Projected over ${HORIZON_LABEL[state.horizon]}`;
+
+      // Mix display
+      const cpPct = Math.round(state.copilotShare * 100);
+      document.getElementById("mix-cp").textContent = cpPct;
+      document.getElementById("mix-cc").textContent = 100 - cpPct;
+      document.getElementById("mix-bar-cc").style.width = (100 - cpPct) + "%";
+      document.getElementById("mix-slider").value = cpPct;
+      document.getElementById("mix-slider").style.setProperty("--p", cpPct + "%");
+
+      // Cap readout — tool-by-tool. Claude saves directly (all billable); Copilot only via
+      // overage reduction (pool-aware), so under-pool it correctly shows no $ saved.
+      const blockedEl = document.getElementById("ulb-blocked");
+      if (blockedEl) {
+        const c = b.caps || {};
+        const parts = [];
+        if (state.claudeCap > 0) parts.push(`Claude ${c.claudeBlocked || 0} capped · ${A.fmtUsd(c.claudeSaved || 0, 0)}/mo saved`);
+        if (state.copilotCap > 0) parts.push(`Copilot ${c.cpBlocked || 0} capped (pool-aware)`);
+        blockedEl.textContent = parts.length ? parts.join(" · ") : "no caps";
+      }
+
+      // Scenario cards — current vs usage-based bill (the headline numbers),
+      // plus inference cost as a diagnostic third row. Bills are computed off
+      // the org-pooled billing model, scaled by this scope's inference share.
+      function deltaPayload(d, base) {
+        const pct = base ? d / base * 100 : 0;
+        if (Math.abs(pct) < 0.1) return `<span class="delta flat">≈ baseline</span>`;
+        const cls = d < 0 ? "savings" : "growth";
+        const sign = d < 0 ? "−" : "+";
+        return `<span class="delta ${cls}">${sign} ${A.fmtUsd(Math.abs(d))} · ${sign}${Math.abs(pct).toFixed(1)}%</span>`;
+      }
+      // AU-format the transition date (1 Jun 2026 not 2026-06-01).
+      const transISO = (A.BILLING && A.BILLING.transition_date) || "2026-06-01";
+      document.getElementById("transition-date").textContent = A.fmtDateAU(transISO);
+
+      // Correct UBB bill: FIXED seats + pool-aware Copilot overage + Claude all-token, anchored
+      // on the reconciled last-month baseline (billFromInference). Baseline column = uncapped
+      // "today"; scenario = after caps + mix + optimisations.
+      const baselineBill = F.billFromInference(b.cp30, b.cc30, FB, fc.months);
+      const scenarioBill = F.billFromInference(fc.scenarioCopilot30d, fc.scenarioCc30d, FB, fc.months);
+      const baselineInf  = (b.cp30 + b.cc30) * fc.months;
+
+      const dUsage     = scenarioBill.total - baselineBill.total;
+      const dInference = fc.scenarioApi - baselineInf;
+
+      function renderScenRow(elId, base, scen, delta) {
+        document.getElementById(elId).innerHTML = `
+          <div class="scen-block">
+            <div class="lbl">Baseline · today's mix</div>
+            <div class="val">${A.fmtUsd(base)}</div>
+          </div>
+          <div class="scen-block highlight">
+            <div class="lbl">Scenario</div>
+            <div class="val">${A.fmtUsd(scen)}</div>
+            ${deltaPayload(delta, base)}
+          </div>`;
+      }
+      renderScenRow("scen-usage",     baselineBill.total, scenarioBill.total, dUsage);
+      renderScenRow("scen-inference", baselineInf,        fc.scenarioApi,     dInference);
+
+      // Decomposition: total = fixed Copilot seats + Copilot overage above pool + Claude all-token.
+      document.getElementById("scen-decomp").innerHTML =
+        `<strong>${A.fmtUsd(scenarioBill.seat)}</strong> Copilot seats (fixed) ` +
+        `+ <strong>${A.fmtUsd(scenarioBill.overage)}</strong> Copilot overage above pool ` +
+        `+ <strong>${A.fmtUsd(scenarioBill.claude)}</strong> Claude (all token) ` +
+        `= <strong style="color:var(--t-primary);">${A.fmtUsd(scenarioBill.total)}</strong> total scenario bill.`;
+
+      // Vendor diff
+      const diffHost = document.getElementById("vendor-diff");
+      if (!state.vendorDiffMounted) {
+        C.vendorDiff(diffHost, b.cp30 * fc.months, b.cc30 * fc.months,
+          fc.scenarioCopilot30d * fc.months, fc.scenarioCc30d * fc.months);
+        state.vendorDiffMounted = true;
+      } else {
+        C.vendorDiffUpdate(diffHost, fc.scenarioCopilot30d * fc.months, fc.scenarioCc30d * fc.months);
+      }
+
+      // Vendor decomposition table
+      document.getElementById("vendor-tbl").innerHTML = `
+        <thead><tr>
+          <th>Vendor</th><th class="right">Baseline (${state.horizon}d)</th><th class="right">Scenario (${state.horizon}d)</th>
+          <th class="right">Δ</th><th class="right">Opt. factor remaining</th><th class="right">Users</th>
+        </tr></thead>
+        <tbody>
+          <tr>
+            <td><span class="vsw vsw-copilot"></span><b style="color:var(--t-primary);">Copilot</b></td>
+            <td class="right">${A.fmtUsd(b.cp30 * fc.months)}</td>
+            <td class="right">${A.fmtUsd(fc.scenarioCopilot30d * fc.months)}</td>
+            <td class="right text-${fc.scenarioCopilot30d < b.cp30 ? 'success' : fc.scenarioCopilot30d > b.cp30 ? 'warning' : 'muted'}">${fc.scenarioCopilot30d === b.cp30 ? '≈' : (fc.scenarioCopilot30d < b.cp30 ? '−' : '+') + A.fmtUsd(Math.abs((fc.scenarioCopilot30d - b.cp30) * fc.months))}</td>
+            <td class="right">${((1 - fc.cpSavings) * 100).toFixed(1)}%</td>
+            <td class="right">${b.cpUsers}</td>
+          </tr>
+          <tr>
+            <td><span class="vsw vsw-cc"></span><b style="color:var(--t-primary);">Claude Code</b></td>
+            <td class="right">${A.fmtUsd(b.cc30 * fc.months)}</td>
+            <td class="right">${A.fmtUsd(fc.scenarioCc30d * fc.months)}</td>
+            <td class="right text-${fc.scenarioCc30d < b.cc30 ? 'success' : fc.scenarioCc30d > b.cc30 ? 'warning' : 'muted'}">${fc.scenarioCc30d === b.cc30 ? '≈' : (fc.scenarioCc30d < b.cc30 ? '−' : '+') + A.fmtUsd(Math.abs((fc.scenarioCc30d - b.cc30) * fc.months))}</td>
+            <td class="right">${((1 - fc.ccSavings) * 100).toFixed(1)}%</td>
+            <td class="right">${b.ccUsers}</td>
+          </tr>
+        </tbody>`;
+
+      // Waterfall — baseline inference → caps (mix re-routes at dollar parity so it doesn't
+      // change the TOTAL; the pre-opt delta is the caps' effect) → each optimisation.
+      const baseApi = fc.baselineApi;
+      const postMixApi = (fc.scenarioMixCopilot + fc.scenarioMixCc) * fc.months;
+      const segments = [];
+      const capsDelta = baseApi - postMixApi;
+      if (Math.abs(capsDelta) > 1) {
+        segments.push({ code: "Caps", label: "Caps", saved: capsDelta }); // saved can be negative; waterfall handles sign
+      }
+      const optsApplied = selected();
+      const optSegs = F.perOptImpact(fc.scenarioMixCc, optsApplied, state.horizon);
+      // expand into segments — Mix line above already covers post-mix CC base
+      let runningTotal = postMixApi;
+      for (const seg of optSegs) {
+        segments.push({ code: seg.code, label: seg.code, saved: seg.saved });
+        runningTotal -= seg.saved;
+      }
+      const finalAmt = fc.scenarioApi;
+      // Build waterfall data: handle negative savings (mix shift growth) as red increments
+      const wfLabels = ["Baseline"]; const wfValues = [baseApi]; const wfMeasure = ["absolute"];
+      for (const s of segments) {
+        wfLabels.push(s.code);
+        wfValues.push(-s.saved); // saved positive = drop (negative bar)
+        wfMeasure.push("relative");
+      }
+      wfLabels.push("Scenario"); wfValues.push(finalAmt); wfMeasure.push("total");
+
+      Plotly.react(document.getElementById("waterfall"), [{
+        type: "waterfall", orientation: "v",
+        measure: wfMeasure, x: wfLabels, y: wfValues,
+        text: wfValues.map((v, i) =>
+          i === 0 || i === wfValues.length - 1
+            ? A.fmtUsd(v)
+            : (v < 0 ? "−" : "+") + A.fmtUsd(Math.abs(v))),
+        textposition: "outside",
+        textfont: { color: C.V().muted, size: 11, family: "Inter" },
+        connector: { line: { color: C.V().grid, width: 1, dash: "dot" } },
+        increasing: { marker: { color: C.V().warning } },
+        decreasing: { marker: { color: C.V().success } },
+        totals:     { marker: { color: C.V().heart } },
+        hovertemplate: "<b>%{x}</b><br>$%{y:,.0f}<extra></extra>",
+      }], {
+        paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
+        font: { family: "Inter, sans-serif", size: 12, color: C.V().text },
+        margin: { t: 28, b: 36, l: 60, r: 16 }, height: 280,
+        xaxis: { showgrid: false, color: C.V().text, tickfont: { size: 11 } },
+        yaxis: { showgrid: true, gridcolor: C.V().grid, tickprefix: "$", tickformat: ",.0f", color: C.V().muted },
+        showlegend: false,
+      }, { displayModeBar: false });
+
+      // Projection chart
+      const pid = AEUFShell.getPractice();
+      let history;
+      if (state.scope === "user") {
+        // Use a synthesised history for the user — scale enterprise weeks down
+        const u = b.user;
+        const scaleCp = u.spend_copilot / Math.max(A.totals.spend_copilot, 1);
+        const scaleCc = u.spend_cc / Math.max(A.totals.spend_cc, 1);
+        history = A.WEEKS.map(w => ({
+          week: w.week,
+          copilot: Math.round(w.copilot * scaleCp),
+          "claude-code": Math.round(w["claude-code"] * scaleCc),
+        }));
+      } else if (pid && pid !== "all") {
+        history = A.practiceWeekly(pid);
+      } else {
+        history = A.WEEKS;
+      }
+      const scenarioWeekly = (fc.scenarioCopilot30d + fc.scenarioCc30d) * 7 / 30;
+      C.projection(document.getElementById("projection"), history, scenarioWeekly, state.horizon);
+
+      // Assumptions + pool/vendor insight — last-month-anchored UBB model.
+      const fbCp = fbV.copilot;
+      const poolUtil = baselineBill.cp_pool_util || 0;
+      const headroom = Math.max(0, (baselineBill.cp_pool_monthly || 0) - (baselineBill.cp_credits_monthly || 0));
+      document.getElementById("assumptions").innerHTML = `
+        <b>Basis</b>: the last COMPLETE month (${FB ? FB.period : "—"}) of real usage + the reconciled bill, projected to ${state.horizon} day${state.horizon !== 1 ? 's' : ''} (${(state.horizon/30).toFixed(1)} months) — not a mid-month run-rate.
+        <b>Copilot pool</b>: ${(poolUtil*100).toFixed(0)}% of the ${Math.round(baselineBill.cp_pool_monthly||0).toLocaleString()}-credit/mo pool used${headroom > 0 ? ` → ${Math.round(headroom).toLocaleString()} credits of paid-for headroom (no overage; a LOW Copilot cap would waste it — keep it high)` : ` → over pool, overage applies`}.
+        <b>Per-vendor</b>: Copilot seats are FIXED (${fbCp ? fbCp.licence_count : "—"} × $${F.PLAN_PRICE.enterprise}/mo) and usage within the pool is effectively free; Claude is $0/seat but every token is billable — so caps and routing bite on Claude, not on Copilot-under-pool.
+        <b>Tool-mix slider</b> routes work between vendors as a delta from today's mix; caps + optimisations are honoured underneath it.
+        <b>Optimisations</b> are observation-based: each R-code's saving comes from last month's actual mix (Opus share, output share, cache), so an already-optimised lever shows ~$0.
+        <b>Not yet modelled</b>: time-varying usage curves, the Anthropic 200k context tier surcharge, user-count growth, the Sep-2026 pool step-down ($70→$39/user).`;
+
+      // R-card values
+      renderOpts(b, fc);
+      // Observations panel — data-driven evidence from aeuf.core.patterns.
+      // Scope: org-wide today (detectors run on the whole canonical events
+      // table). The card stays visible in user mode to make that scope
+      // contract explicit instead of silently disappearing.
+      renderObservations();
+    }
+
+    // Build a Set of R-codes that any current detection cites — drives the
+    // "observed" pill on each matching R-card. Computed once per render.
+    function observedRCodes() {
+      const codes = new Set();
+      for (const d of (A.DETECTIONS || [])) {
+        for (const c of (d.related_codes || [])) codes.add(c);
+      }
+      return codes;
+    }
+
+    // Sev whitelist — guards the class-name interpolation in renderObservations
+    // so a malformed payload can't inject CSS-class shapes. Built from the
+    // server-emitted A.SEVERITIES list (derived from the Python Severity
+    // Literal in aeuf.core.patterns) so the two surfaces never drift.
+    // Note: any new severity that lands here STILL needs a matching
+    // .obs-item.sev-<NAME> CSS rule in this file; the JS whitelist is
+    // necessary but not sufficient for the dot color to show up.
+    const ALLOWED_SEVERITIES = new Set(A.SEVERITIES || ["low", "medium"]);
+
+    function renderObservations() {
+      const host = document.getElementById("obs-list");
+      const dets = A.DETECTIONS || [];
+      host.replaceChildren();
+      if (!dets.length) {
+        const empty = document.createElement("div");
+        empty.className = "obs-empty";
+        empty.textContent = "No patterns triggered for the current period. Detectors run against the canonical events table for the active period filter.";
+        host.appendChild(empty);
+        return;
+      }
+      // Build with DOM APIs (not innerHTML) — name/headline/top-model can flow
+      // through from user-uploaded ccusage JSON via events.model and must not
+      // be parsed as HTML. R1 finding F1 (cross-vendor adversarial review).
+      for (const d of dets) {
+        let sev;
+        if (ALLOWED_SEVERITIES.has(d.severity)) {
+          sev = d.severity;
+        } else {
+          // Surfaces a server/client schema drift rather than silently
+          // downgrading. Defensive: still renders the item with "low"
+          // styling so the user sees the finding text.
+          console.warn(`[AEUF] unknown detection severity ${JSON.stringify(d.severity)} on detection ${JSON.stringify(d.id)}; falling back to "low"`);
+          sev = "low";
+        }
+        const item = document.createElement("div");
+        item.className = `obs-item sev-${sev}`;
+
+        const dot = document.createElement("div");
+        dot.className = "obs-dot";
+        dot.setAttribute("aria-hidden", "true");
+
+        const body = document.createElement("div");
+        body.className = "obs-body";
+        const title = document.createElement("div");
+        title.className = "obs-title";
+        title.textContent = d.name || "";
+        const meta = document.createElement("div");
+        meta.className = "obs-meta";
+        meta.textContent = `${(d.group || '').replaceAll('-', ' ')} · ${sev}`;
+        const headline = document.createElement("div");
+        headline.className = "obs-headline";
+        headline.textContent = d.headline || "";
+        body.append(title, meta, headline);
+
+        const rcodes = document.createElement("div");
+        rcodes.className = "obs-rcodes";
+        for (const c of (d.related_codes || [])) {
+          const pill = document.createElement("span");
+          pill.className = "obs-rcode";
+          pill.textContent = c;
+          rcodes.appendChild(pill);
+        }
+
+        item.append(dot, body, rcodes);
+        host.appendChild(item);
+      }
+    }
+
+    function renderOpts(b, fc) {
+      const host = document.getElementById("opt-list");
+      const recs = state.scope === "user" ? A.recommendedCodes(b.user) : new Set();
+      const observed = observedRCodes();
+      const months = state.horizon / 30;
+      host.innerHTML = A.OPTIMISATIONS.map(o => {
+        const active = state.opts[o.code] != null;
+        const sav = active ? state.opts[o.code] : (fbObserved[o.code] || 0);  // observed default
+        // Independent dollar impact: apply this opt alone to Claude-Code post-mix base
+        const ccBase = fc.scenarioMixCc * months;
+        const impact = ccBase * sav;
+        const isRec = recs.has(o.code);
+        const isObs = observed.has(o.code);
+        return `<div class="rcard ${active ? 'active' : ''} ${isRec ? 'suggested' : ''}" data-code="${o.code}">
+          <div class="top">
+            <div class="rcode">${o.code}</div>
+            <div style="flex:1;">
+              <div class="nameline">${o.label}${isRec ? '<span class="badge-suggested">suggested</span>' : ''}${isObs ? '<span class="badge-observed" title="An observed pattern cites this R-code as a remedy">observed</span>' : ''}</div>
+              <div class="desc">${o.short}</div>
+            </div>
+            <div class="impact" title="If this alone were applied">−${A.fmtUsd(impact)}</div>
+          </div>
+          <div class="saver">
+            <div class="row">
+              <span>Savings: <b>${(sav*100).toFixed(0)}%</b></span>
+              <span class="text-xs text-faint">${o.detail}</span>
+            </div>
+            <input type="range" class="slider mt-2" min="0" max="80" step="1" value="${Math.round(sav*100)}" data-slide="${o.code}">
+          </div>
+        </div>`;
+      }).join("");
+      host.querySelectorAll(".rcard").forEach(card => {
+        // Top toggles activation
+        card.querySelector(".top").addEventListener("click", () => {
+          const code = card.dataset.code;
+          if (state.opts[code] != null) {
+            delete state.opts[code];
+          } else {
+            state.opts[code] = fbObserved[code] || 0;  // observation-derived default
+          }
+          render();
+        });
+        const sl = card.querySelector('input[type="range"]');
+        if (sl) {
+          sl.addEventListener("click", e => e.stopPropagation());
+          // Same input-vs-change split as the mix slider: track + saved value
+          // update live; the heavy chart/card rebuild waits for mouseup so
+          // dragging stays smooth on slower machines.
+          sl.addEventListener("input", e => {
+            e.stopPropagation();
+            const code = card.dataset.code;
+            state.opts[code] = parseInt(sl.value, 10) / 100;
+            sl.style.setProperty("--p", sl.value + "%");
+            // Update just the "Savings: N%" readout inline (cheap DOM only).
+            const sav = card.querySelector(".saver .row b");
+            if (sav) sav.textContent = sl.value + "%";
+          });
+          sl.addEventListener("change", e => { e.stopPropagation(); render(); });
+          sl.style.setProperty("--p", sl.value + "%");
+        }
+      });
+    }
+
+    // ─── Wiring ───
+
+    // Initial copilot share from baseline
+    function setInitialMix() {
+      const b = baseline();
+      state.copilotShare = b.total30 ? b.cp30 / b.total30 : 0.5;
+    }
+
+    // Scope toggle
+    document.getElementById("scope-toggle").querySelectorAll("button").forEach(b => {
+      b.addEventListener("click", () => {
+        document.getElementById("scope-toggle").querySelectorAll("button").forEach(x => x.classList.remove("active"));
+        b.classList.add("active");
+        state.scope = b.dataset.scope;
+        state.opts = {};
+        if (state.scope === "user") {
+          // pre-check the recommended codes
+          const u = A.userById(state.userKey);
+          const recs = A.recommendedCodes(u);
+          recs.forEach(c => {
+            const o = A.OPTIMISATIONS.find(x => x.code === c);
+            if (o) state.opts[c] = fbObserved[c] || 0;
+          });
+        }
+        setInitialMix();
+        state.vendorDiffMounted = false;
+        renderUserSelect(); renderScopeChips(); render();
+      });
+    });
+
+    // Horizon
+    document.getElementById("horizon-seg").querySelectorAll("button").forEach(b => {
+      b.addEventListener("click", () => {
+        document.getElementById("horizon-seg").querySelectorAll("button").forEach(x => x.classList.remove("active"));
+        b.classList.add("active");
+        state.horizon = parseInt(b.dataset.v, 10);
+        render();
+      });
+    });
+
+    // Tool-by-tool caps — separate Claude + Copilot sliders (different billing mechanics).
+    const claudeCapEl = document.getElementById("claude-cap-slider");
+    const copilotCapEl = document.getElementById("copilot-cap-slider");
+    function liveCapDisplay() {
+      state.claudeCap = parseInt(claudeCapEl.value, 10);
+      state.copilotCap = parseInt(copilotCapEl.value, 10);
+      claudeCapEl.style.setProperty("--p", (state.claudeCap / 10) + "%");   // 0-1000
+      copilotCapEl.style.setProperty("--p", (state.copilotCap / 20) + "%"); // 0-2000
+      document.getElementById("claude-cap-val").textContent = state.claudeCap;
+      document.getElementById("copilot-cap-val").textContent = state.copilotCap;
+    }
+    claudeCapEl.addEventListener("input", liveCapDisplay);
+    copilotCapEl.addEventListener("input", liveCapDisplay);
+    claudeCapEl.addEventListener("change", render);
+    copilotCapEl.addEventListener("change", render);
+
+    // Mix slider — split into lightweight live update (during drag) and the
+    // expensive render (on release). Render does 3 Plotly redraws + a full
+    // opt-card innerHTML rebuild, so firing it on every `input` event (60+/sec
+    // during a drag) backlogs the event loop for a minute on slower machines.
+    const mix = document.getElementById("mix-slider");
+    function liveMixDisplay() {
+      const cpPct = parseInt(mix.value, 10);
+      state.copilotShare = cpPct / 100;
+      mix.style.setProperty("--p", cpPct + "%");
+      document.getElementById("mix-cp").textContent = cpPct;
+      document.getElementById("mix-cc").textContent = 100 - cpPct;
+      document.getElementById("mix-bar-cc").style.width = (100 - cpPct) + "%";
+    }
+    mix.addEventListener("input", liveMixDisplay);
+    mix.addEventListener("change", render);
+    // Keyboard users (arrow keys) get `change` but not `input` lag — covered.
+
+    // Reset
+    document.getElementById("reset-btn").addEventListener("click", () => {
+      state.opts = {};
+      state.claudeCap = 0;
+      state.copilotCap = 0;
+      for (const id of ["claude-cap-slider", "copilot-cap-slider"]) {
+        const el = document.getElementById(id);
+        if (el) { el.value = 0; el.style.setProperty("--p", "0%"); }
+      }
+      document.getElementById("claude-cap-val").textContent = "0";
+      document.getElementById("copilot-cap-val").textContent = "0";
+      setInitialMix();
+      render();
+    });
+
+    // User select
+    function renderUserSelect() {
+      const sel = document.getElementById("user-select");
+      const us = AEUFShell.getPractice() === "all" ? A.USERS : A.USERS.filter(u => u.practice_id === AEUFShell.getPractice());
+      sel.innerHTML = us.map(u =>
+        `<option value="${u.user_key}">${u.display_name} · ${A.fmtUsd(u.spend_total)}</option>`).join("");
+      if (!us.find(u => u.user_key === state.userKey)) state.userKey = us[0].user_key;
+      sel.value = state.userKey;
+    }
+    document.getElementById("user-select").addEventListener("change", e => {
+      state.userKey = e.target.value;
+      state.opts = {};
+      const u = A.userById(state.userKey);
+      const recs = A.recommendedCodes(u);
+      recs.forEach(c => {
+        const o = A.OPTIMISATIONS.find(x => x.code === c);
+        if (o) state.opts[c] = fbObserved[c] || 0;
+      });
+      setInitialMix();
+      state.vendorDiffMounted = false;
+      render();
+    });
+
+    // Practice-scope chip row (Aggregate scope only). "All practices" first,
+    // then one chip per practice with this scope's monthly spend.
+    function renderScopeChips() {
+      const host = document.getElementById("prac-scope-tabs");
+      const section = document.getElementById("prac-scope-section");
+      // Hide in Single user mode — that mode picks a user directly via the
+      // user-select dropdown, practice scope only narrows the candidate list.
+      if (state.scope === "user") { section.style.display = "none"; return; }
+      section.style.display = "";
+      const active = AEUFShell.getPractice();
+      // "All practices" chip — uses the brand gradient swatch.
+      const allSpend = A.USERS.reduce((s, u) => s + (u.spend_total || 0), 0);
+      const chips = [
+        `<button data-id="all" class="${active === 'all' ? 'active' : ''}">
+          <span class="swatch" style="background: var(--grad-brand-135);"></span>All practices
+          <span class="scope-amt">${A.fmtUsd(allSpend)}</span>
+        </button>`
+      ];
+      for (const p of A.PRACTICES) {
+        const spend = A.USERS.filter(u => u.practice_id === p.id)
+          .reduce((s, u) => s + (u.spend_total || 0), 0);
+        chips.push(`<button data-id="${p.id}" class="${active === p.id ? 'active' : ''}">
+          <span class="swatch" style="background:${p.color}"></span>${p.short || p.name}
+          <span class="scope-amt">${A.fmtUsd(spend)}</span>
+        </button>`);
+      }
+      host.innerHTML = chips.join("");
+      host.querySelectorAll("button").forEach(b => {
+        b.addEventListener("click", () => {
+          if (AEUFShell.getPractice() === b.dataset.id) return;
+          AEUFShell.setPractice(b.dataset.id);
+        });
+      });
+    }
+
+    window.addEventListener("aeuf:practice", () => {
+      state.vendorDiffMounted = false;
+      renderUserSelect();
+      setInitialMix();
+      renderScopeChips();
+      render();
+    });
+    window.addEventListener("aeuf:theme", () => { state.vendorDiffMounted = false; render(); });
+    window.addEventListener("aeuf:tweaks", () => render());
+
+    // ─── Init ───
+    setInitialMix();
+    if (state.scope === "user") {
+      // pre-check recommended codes
+      const u = A.userById(state.userKey);
+      const recs = A.recommendedCodes(u);
+      recs.forEach(c => {
+        const o = A.OPTIMISATIONS.find(x => x.code === c);
+        if (o) state.opts[c] = fbObserved[c] || 0;
+      });
+      // Visually set scope toggle
+      document.getElementById("scope-toggle").querySelectorAll("button").forEach(x => x.classList.toggle("active", x.dataset.scope === "user"));
+    }
+    renderUserSelect();
+    renderScopeChips();
+    render(true);
+  </script>
+</body>
+</html>

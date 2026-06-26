@@ -1,0 +1,6 @@
+"date","username","product","sku","model","quantity","unit_type","applied_cost_per_quantity","gross_amount","discount_amount","net_amount","total_monthly_quota","organization","repository","cost_center_name","aic_quantity","aic_gross_amount"
+"2026-05-01","alice","copilot","copilot_premium_request","GPT-4.1","2.5","requests","0.04","0.10","0.10","0","0","synth-org-alpha","synth-org-alpha/web","cc-eng","8.0","0.08"
+"2026-05-01","alice","copilot","copilot_premium_request","Auto: Claude Sonnet 4.6","3.6","requests","0.04","0.144","0.144","0","0","synth-org-alpha","","cc-eng","88.32","0.8832"
+"2026-05-01","bob","copilot","coding_agent_premium_request","Coding Agent model","1.2","requests","0.04","0.048","0.048","0","0","synth-org-beta","synth-org-beta/api","cc-platform","40.5","0.405"
+"2026-05-01","bob","copilot","copilot_premium_request","Code Review model","0.8","requests","0.04","0.032","0.032","0","0","synth-org-beta","","cc-platform","2.1","0.021"
+"2026-05-01","carol","copilot","copilot_premium_request","Claude Haiku 4.5","4.0","requests","0.04","0.16","0.16","0","0","synth-org-alpha","synth-org-alpha/web","cc-eng","5.6","0.056"

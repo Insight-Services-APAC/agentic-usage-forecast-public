@@ -1,0 +1,72 @@
+# AEUF licence + billing-model configuration  (EXAMPLE — edit for your org)
+#
+# Both GitHub Copilot AND Claude move to a usage-based billing model on
+# 2026-06-01. Before that date, users are on subscription/seat licences.
+# This config drives both views in the dashboard:
+#   - "Current billing"      — subscription-based (valid until billing_transition_date)
+#   - "Usage-based billing"  — what the bill would be / will be under the new model
+#
+# Admin edits this YAML (or the Admin → Licences UI) to reflect the org's
+# actual licence counts and negotiated rates. The values below are EXAMPLES;
+# replace seat counts and any per-period overrides with your own numbers.
+# Auto-detected fallbacks kick in if a value is unset.
+
+billing_transition_date: "2026-06-01"
+
+vendors:
+  copilot:
+    plan_label: "GitHub Copilot Enterprise"
+    monthly_fee_per_seat_usd: 39.00
+    # Seat count drives both the seat fee and the pooled allowance
+    # (licence_count × pool_per_seat). Set this to your enterprise's actual
+    # Copilot seat count / invoice. The example value matches the bundled demo
+    # dataset's ~2,000 seats so the pool is realistically sized (Copilot stays
+    # under pool); null auto-detects from active seats instead.
+    licence_count: 2000
+    usage_model:
+      cost_per_aic_overage_usd: 0.01
+      # Public GitHub Copilot Enterprise AI-credit allotment (credits/seat):
+      # 7,000 during the promo window, 3,900 standard after 2026-09-01.
+      pool_per_seat:
+        promo_through_2026_09_01: 7000
+        standard_after_2026_09_01: 3900
+      # null = use the raw CSV/API total. Set this (or a per-period override
+      # below) to GitHub's published "consumed AICs" so the bill matches the
+      # invoice exactly when their billing engine filters rows the export can't.
+      consumed_aics_override: null
+    # Per-period overrides (YYYY-MM keys). Vendor billing engines apply filters
+    # (suspended seats, internal SKUs, licence transfers) the export can't always
+    # replicate — paste the official number from GitHub's billing calculator for
+    # that month here. Keys not specified fall back to the defaults above.
+    periods: {}
+    notes: >
+      Source: GitHub Copilot Enterprise billing docs. Subscription model: the
+      per-seat allotment absorbs most usage, so the monthly bill rarely shows
+      overage. Usage-based model: licence fee stays; AICs above the pooled
+      allowance are billed at $0.01/AIC.
+
+  claude-code:
+    plan_label: "Claude Enterprise"
+    # Example Claude Enterprise usage-based-billing (UBB) model from the
+    # transition date: $0/seat licence fee + per-credit billing for ALL
+    # consumption (no pool, no included allotment). The dashboard's
+    # "Usage-based bill" card therefore equals sum(aic_quantity) × cost_per_aic.
+    #
+    # Before the transition date, users are typically on Anthropic Max/Pro
+    # subscriptions; those subscription costs are NOT modelled here, so the
+    # "Current bill (subscription)" card ($0 × licence_count) under-reports the
+    # present-day cost. Until per-user subscription tracking is added, treat the
+    # Current-bill figure for Claude as informational; the Usage-based figure is
+    # the load-bearing one for post-transition planning.
+    monthly_fee_per_seat_usd: 0.00
+    licence_count: null         # auto-detect from active actors
+    usage_model:
+      cost_per_aic_overage_usd: 0.01
+      pool_per_seat:
+        promo_through_2026_09_01: 0   # no allotment — every credit is billable
+        standard_after_2026_09_01: 0
+    notes: >
+      Example Claude Enterprise UBB model from 2026-06-01: $0 per-seat licence
+      + $0.01 per AI credit (sum(aic_quantity) × $0.01) for ALL consumption.
+      ccusage cost for current Max/Max20 subscribers is synthetic
+      API-equivalent and approximates what UBB would charge under this model.

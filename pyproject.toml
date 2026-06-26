@@ -1,0 +1,62 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aeuf"
+version = "0.0.1"
+description = "Agentic Engineering Usage & Forecast — ingest, normalise, analyse and forecast cost of agentic dev tools."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "pandas>=2.1",
+    "duckdb>=1.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+# Pulled in by the design_app FastAPI server. Listed separately so the core
+# `pip install -e .` for ETL/scripts doesn't drag a web stack along.
+web = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "python-multipart>=0.0.9",
+    "jinja2>=3.1",
+    "slowapi>=0.1.9",
+]
+dev = [
+    "aeuf[web]",      # pull in fastapi/uvicorn/multipart/jinja2/slowapi without duplicating
+    "pytest>=8.0",
+    "ruff>=0.5",
+    "httpx>=0.27",    # fastapi.testclient transport
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aeuf"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# Synth profile data tables are more readable on one line.
+"src/aeuf/tools/synthesise_claude_code.py" = ["E501"]
+# FastAPI's idiomatic Depends/File-in-defaults + intentional discards on row counts.
+"design_app/server.py" = ["E501", "B008", "F841"]
+# Pricing migration SQL has long aligned column lists.
+"src/aeuf/core/pricing.py" = ["E501"]
