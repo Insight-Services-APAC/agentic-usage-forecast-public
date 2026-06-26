@@ -11,8 +11,26 @@ that takes effect on **2026-06-01** — for every vendor, business unit and user
 > the cent for a real enterprise (via per-period overrides — see Billing). The
 > example Claude Enterprise rates in `data/licenses.yaml` are placeholders — set
 > them for your own agreement.
+>
+> **Provided as-is and unsupported.** MIT-licensed with no warranty or liability
+> (see [`LICENSE`](LICENSE)). Issues and pull requests are welcome and answered
+> on a **best-effort** basis — there is no SLA or guaranteed support. **You are
+> responsible for validating that it meets your requirements before relying on
+> it** — particularly the billing/cost figures, and **particularly if you connect
+> it to your GitHub enterprise** via a personal access token (the optional
+> billing-API integration requests broad scopes such as `manage_billing:enterprise`
+> and `admin:org`). See [`SUPPORT.md`](SUPPORT.md).
 
 ---
+
+## Screenshots
+
+| Enterprise overview | Cost forecaster |
+|---|---|
+| [![Enterprise overview](docs/img/enterprise.png)](docs/img/enterprise.png) | [![Cost forecaster](docs/img/forecaster.png)](docs/img/forecaster.png) |
+
+Unified spend across vendors and business units, and the tool-mix + optimisation
+forecaster. _All figures shown are from the bundled **synthetic** demo dataset._
 
 ## What it does
 
