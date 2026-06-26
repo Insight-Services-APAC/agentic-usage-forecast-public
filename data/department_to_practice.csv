@@ -1,11 +1,13 @@
 department,practice_slug
-AI Apps & Data,data-and-ai
-AI Apps and Data,data-and-ai
-AI Business Solutions,product
-AI & Business Transformation,engineering
-AI and Business Transformation,engineering
-Modern Platforms & Ops,platform
-Modern Platforms and Ops,platform
+Engineering,engineering
+Software Engineering,engineering
+Product,product
+Product Management,product
+Data & AI,data-and-ai
+Data and AI,data-and-ai
+Data Science,data-and-ai
+Platform,platform
+Platform Engineering,platform
 Sales,sales
 PMO,pmo
 CTO,cto

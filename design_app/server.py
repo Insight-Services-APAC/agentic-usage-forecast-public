@@ -112,28 +112,27 @@ UPLOAD_ROOT = Path("data/uploads")
 # Map our practice slugs ↔ design's pill IDs so the CSS pill-pr-* classes apply unchanged.
 PRACTICE_PILL = {
     "engineering": "pr_aibt",
-    "product":      "pr_aibs",
-    "data-and-ai":           "pr_aiad",
-    "platform":   "pr_mpo",
-    "operations":                 "pr_ops",
-    "cto":                        "pr_cto",
-    "pmo":                        "pr_pmo",
-    "sales":                      "pr_sales",
+    "product":     "pr_aibs",
+    "data-and-ai": "pr_aiad",
+    "platform":    "pr_mpo",
+    "operations":  "pr_ops",
+    "cto":         "pr_cto",
+    "pmo":         "pr_pmo",
+    "sales":       "pr_sales",
 }
 
-# Explicit short labels per the internal practice nomenclature. The
-# auto-truncated `slug[:4]` previously produced collisions (AIBU appeared
-# twice — for AI & Business Transformation AND AI Business Solutions) and
-# names nobody recognises (MODE for Modern Platforms & Ops).
+# Explicit short labels for the example practice taxonomy. Slugs not listed
+# here fall back to a derived label (see PRACTICE_SHORT.get below), so an
+# operator can add practices via Admin → Practices without editing code.
 PRACTICE_SHORT = {
-    "engineering": "ABT",
-    "data-and-ai":           "Data & AI",
-    "product":      "BizApps",
-    "cto":                        "CTO",
-    "platform":   "MPO",
-    "operations":                 "OPS",
-    "pmo":                        "PMO",
-    "sales":                      "SALES",
+    "engineering": "ENG",
+    "data-and-ai": "Data & AI",
+    "product":     "Product",
+    "cto":         "CTO",
+    "platform":    "Platform",
+    "operations":  "OPS",
+    "pmo":         "PMO",
+    "sales":       "SALES",
 }
 
 
@@ -1882,7 +1881,7 @@ def admin_delete_user(user_key: str, drop_events: bool = True) -> JSONResponse:
 @app.patch("/api/admin/users/by-email/{email}", dependencies=[Depends(require_admin)])
 def admin_patch_user_by_email(email: str, patch: UserPatch) -> JSONResponse:
     """Apply the patch to every users row whose email matches (case-insensitive).
-    For grouped UI rows: when the admin edits the canonical Noah row, the
+    For grouped UI rows: when the admin edits the canonical Ada row, the
     patch propagates to all N underlying user_keys (one per Copilot org).
     """
     norm_email = (email or "").strip().lower()
@@ -1936,7 +1935,7 @@ def admin_patch_user_by_email(email: str, patch: UserPatch) -> JSONResponse:
 def admin_delete_user_by_email(email: str, drop_events: bool = True) -> JSONResponse:
     """Delete every user row + its events for the given email. Propagates
     across all underlying user_keys, mirroring the grouped UI's intent that
-    'delete Noah' wipes all his rows, not just one of N."""
+    'delete Ada' wipes all her rows, not just one of N."""
     norm_email = (email or "").strip().lower()
     if not norm_email:
         raise HTTPException(400, "email path param is required")

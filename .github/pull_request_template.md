@@ -22,7 +22,7 @@
 - [ ] `pytest -q` passes locally
 - [ ] `az bicep build --file infra/main.bicep --stdout` passes (if infra touched)
 - [ ] UI smoke via `playwright-cli` (if UI touched) — link or paste screenshot
-- [ ] Reviewed two adversarial-review rounds per `.claude/CLAUDE.md` quality gate
+- [ ] Self-reviewed the diff; updated docs/tests as needed
 
 ## Notes for the reviewer
 <!-- Anything non-obvious: chose option A over B because… / known caveat / follow-up planned -->

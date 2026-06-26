@@ -107,7 +107,7 @@ def test_fetch_identities_enterprise_uses_different_path():
         "edges": [{"node": {"samlIdentity": {"nameId": "x@y.com"}, "user": {"login": "x", "name": None}}}],
     }}}}}}
     tx = make_transport([resp])
-    out = fetch_identities("enterprise", "insight", "t", transport=tx)
+    out = fetch_identities("enterprise", "acme-enterprise", "t", transport=tx)
     assert out == [IdentityMapping(login="x", email="x@y.com", display_name=None)]
     assert "enterprise(" in tx.calls[0]["payload"]["query"]
 

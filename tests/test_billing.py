@@ -4,8 +4,8 @@ Two billing models per vendor, both important:
 - current (subscription/seat)  — valid pre-June-2026
 - usage   (licence + AIC overage above pool) — post June 1, 2026
 
-The worked example exercising the overage path:
-78 Copilot Enterprise seats × $39 = $3,042 (a worked example).
+A worked example exercises the overage path: a seat licence fee (seats × $39)
+plus AIC overage above the pooled allowance.
 """
 from datetime import date
 
@@ -201,9 +201,9 @@ def test_compute_bill_uses_billable_quantity_for_ai_credit_rows(fake_config):
     assert cp.overage_aics == 0
 
 
-def test_compute_bill_matches_github_for_apr_2026_real_scenario(fake_config):
-    """The worked example: seats × $39 = $3,042
-    current. Usage-based = $3,042 + (consumed_AICs - 546,000) × $0.01."""
+def test_compute_bill_overage_above_pool(fake_config):
+    """Usage-based bill when consumption exceeds the pooled allowance:
+    licence fee (seats × $39) + (consumed_AICs − pooled_allowance) × $0.01."""
     conn = duckdb.connect(":memory:")
     # Seed events worth $7,800 of inference cost across April
     _seed(conn, "copilot", date(2026, 4, 15), count=78, inference_per_row=100.0)
@@ -243,7 +243,7 @@ def test_to_dict_surfaces_org_pool_total_usd(fake_config):
                      period_end=date(2026, 4, 30), config=fake_config)
     payload = to_dict(b)
     cp = payload["vendors"]["copilot"]
-    # April fully in promo window: 78 seats × 7000 credits × $0.01 = $3,900.
+    # April fully in promo window: 78 seats × 7000 credits × $0.01.
     assert cp["pool_total_org_usd"] == pytest.approx(78 * 7000 * 0.01)
     # And the bare AIC count is still there — UI may show either.
     assert cp["aics_included"] == pytest.approx(78 * 7000)
@@ -314,11 +314,11 @@ def test_pool_tier_cutoff_constant_is_sep_1():
 
 
 def test_consumed_aics_override_replaces_csv_total(fake_config):
-    """Admin override lets the bill match GitHub's billing engine when its
-    AIC filters differ from the raw CSV (we observed ~17% gap)."""
+    """Admin override lets the bill match the vendor's billing engine when its
+    AIC filters differ from the raw CSV total (a gap is common in practice)."""
     fake_config["vendors"]["copilot"]["usage_model"]["consumed_aics_override"] = 700_000
     conn = duckdb.connect(":memory:")
-    # Seed CSV-side AICs = 780,000 (Apr 2026 real-world scenario)
+    # Seed CSV-side AICs = 780,000 (78 seats × 100.0 inference/row ÷ $0.01)
     _seed(conn, "copilot", date(2026, 4, 15), count=78, inference_per_row=100.0)
     b = compute_bill(conn, period_start=date(2026, 4, 1),
                      period_end=date(2026, 4, 30), config=fake_config)
@@ -326,7 +326,7 @@ def test_consumed_aics_override_replaces_csv_total(fake_config):
     assert cp.aics_override_active is True
     assert cp.aics_consumed == pytest.approx(700_000)
     assert cp.aics_consumed_raw == pytest.approx(780_000, rel=1e-4)
-    # Bill = $3,042 licence + (700,000 - 546,000) × $0.01 = $4,582, matching GitHub
+    # Bill = $3,042 licence (78 × $39) + (700,000 - 546,000) × $0.01 = $4,582
     expected_overage = (700_000 - 546_000) * 0.01
     assert cp.usage_total_usd == pytest.approx(3042.0 + expected_overage, rel=1e-4)
 

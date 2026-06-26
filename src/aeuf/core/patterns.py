@@ -48,8 +48,7 @@ log = logging.getLogger("aeuf.patterns")
 # needs to escalate, and update the JS whitelist (``ALLOWED_SEVERITIES``
 # in ``design_app/static/forecaster.html``) plus the ``.obs-item.sev-*``
 # CSS rules in lockstep. The two surfaces are hand-mirrored today; the
-# R2 follow-up is to make them derived from a single server-emitted
-# array. See ``docs/captures/project/*-r2.md`` finding M4.
+# follow-up is to make them derived from a single server-emitted array.
 Severity = Literal["low", "medium"]
 
 

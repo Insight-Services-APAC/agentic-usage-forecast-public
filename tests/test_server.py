@@ -993,7 +993,6 @@ def test_bootstrap_weekly_trend_null_for_vendor_without_data(app_with_isolated_d
         conn.close()
 
     boot = server_mod.build_bootstrap_data(period="2026-04")
-    by_week = {w["week"]: w for w in boot["weeks"]}
     # Week starting 2026-04-13 (Monday for 2026-04-14) has only Claude data.
     claude_only_week = next(w for w in boot["weeks"]
                             if w["claude-code"] is not None and w["copilot"] is None)
@@ -1066,9 +1065,9 @@ def test_bootstrap_spend_insights_segments_partition_users(app_with_isolated_db)
     assert total_seg_users == 20, f"segments must partition every user: {si['segments']}"
     # Concentration metrics produced
     labels = [c["label"] for c in si["concentration"]]
-    assert any(l == "Top user" for l in labels)
-    assert any(l == "Top 5 users" for l in labels)
-    assert any(l.startswith("Top 10%") for l in labels)
+    assert any(label == "Top user" for label in labels)
+    assert any(label == "Top 5 users" for label in labels)
+    assert any(label.startswith("Top 10%") for label in labels)
 
 
 def test_bootstrap_organizations_groups_by_org_column(app_with_isolated_db):

@@ -22,7 +22,7 @@ overview page. You'll pass these as Bicep parameters.
 ## 2. Create a client secret
 
 1. **Certificates & secrets** → **+ New client secret**
-2. Description: `aeuf-prod`, expires 24 months
+2. Description: `aeuf` (or your env name), expires 24 months
 3. Copy the **Value** (visible only once — paste it into Key Vault now or save in a secret manager)
 
 You'll pass this as the `entraClientSecret` Bicep parameter.
@@ -52,9 +52,10 @@ After `az deployment group create` finishes, grab the FQDN from the
 deployment output:
 
 ```bash
-APP_FQDN=$(az deployment group show -g aeuf-prod -n main \
+RG=rg-aeuf   # or your AZURE_RESOURCE_GROUP
+APP_FQDN=$(az deployment group show -g "$RG" -n main \
   --query properties.outputs.appFqdn.value -o tsv)
-echo "$APP_FQDN"   # e.g. aeuf-app.lemonbeach-12345abc.australiaeast.azurecontainerapps.io
+echo "$APP_FQDN"   # e.g. <your-app>.<random>.<region>.azurecontainerapps.io
 ```
 
 Then in the App Registration → **Authentication** → **+ Add a platform** → **Web**:
@@ -71,7 +72,7 @@ Then in the App Registration → **Authentication** → **+ Add a platform** →
 3. For each user (or Entra group): assign one of the three roles
 
 Group-based assignment scales better; create groups like `aeuf-admins`,
-`aeuf-bu-owners-aiad`, `aeuf-viewers` and grant the role to the group.
+`aeuf-bu-owners`, `aeuf-viewers` and grant the role to the group.
 
 ## 7. (BU owner only) Map email → BU
 
@@ -80,8 +81,8 @@ which BU slug they own. Maintain `data/bu_role_mapping.csv`:
 
 ```csv
 email,practice
-sara.mitchell@example.com,data-and-ai
-tomas.lindqvist@example.com,platform
+bu-owner-1@example.com,data-and-ai
+bu-owner-2@example.com,platform
 ```
 
 The Admin > Users tab can edit this mapping after deploy.

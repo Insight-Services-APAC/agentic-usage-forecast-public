@@ -107,7 +107,7 @@
       // the scenario imply? Mix slider at 100% Claude → copilot vendorScale=0 →
       // 0 Copilot seats, 0 pool, 0 overage. Mix slider at 100% Copilot → Claude
       // vendorScale=0 → 0 Claude consumption cost (and 0 Claude seats, though
-      // Claude is $0/seat so seats are moot).
+      // Claude UBB here is $0/seat so seats are moot).
       const monthlyInference = (vMap[v.vendor] || 0) * userShare;
       const billingVendorMonthly = (v.inference_cost_usd || 0) / billingMonths;
       const vendorScale = billingVendorMonthly > 0

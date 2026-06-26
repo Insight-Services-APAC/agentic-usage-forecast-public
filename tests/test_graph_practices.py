@@ -117,11 +117,11 @@ def test_map_department_is_case_insensitive(mapping):
 def test_map_department_slugified_fallback_collapses_whitespace(mapping):
     """Slug fallback handles minor formatting variations (extra spaces) not
     in the explicit table by slugifying to a known practice slug."""
-    # "Modern  Platforms   and   Ops" → slugifies to "platform"
+    # "Data  and   AI" → slugifies to "data-and-ai"
     # which IS in mapping.values() → slug fallback returns it.
     assert (
-        map_department_to_practice("Modern  Platforms   and   Ops", mapping)
-        == "platform"
+        map_department_to_practice("Data  and   AI", mapping)
+        == "data-and-ai"
     )
 
 
@@ -229,7 +229,7 @@ def test_apply_practices_empty_input_returns_zero(conn):
 def test_sync_practices_happy_path(conn, mapping):
     tx = make_transport([
         {"access_token": "tok"},
-        # Emails returned ordered alphabetically: aaron.p, then ada.
+        # Emails returned ordered alphabetically: aaron.bell, then ada.
         {"mail": "aaron.bell@example.com", "department": "Sales", "displayName": "Aaron"},
         {"mail": "ada@example.com", "department": "AI Apps & Data", "displayName": "Ada"},
     ])
@@ -518,7 +518,7 @@ def test_sync_uses_manager_chain_when_dept_lookup_misses(conn, mapping):
     # Each user: dept lookup returns "Services" (NOT in dept mapping), then
     # the chain walk fires until it hits babbage (the practice leader).
     # Order matters: _emails_needing_practice returns sorted DISTINCT emails,
-    # so aaron.p@... is processed BEFORE ada@... Queue responses accordingly.
+    # so aaron.bell@... is processed BEFORE ada@... Queue responses accordingly.
     tx = make_transport([
         # Token
         {"access_token": "tok"},
@@ -562,7 +562,7 @@ def test_sync_layer_order_dept_mapping_wins_over_chain(conn, mapping):
     # Distinct emails in fixture: ada@example.com, aaron.bell@example.com
     # Both have direct dept match — no /manager calls should fire.
     # Order matters: _emails_needing_practice returns DISTINCT emails sorted,
-    # so aaron.p@... is processed BEFORE ada@... Queue responses to match.
+    # so aaron.bell@... is processed BEFORE ada@... Queue responses to match.
     tx = make_transport([
         {"access_token": "tok"},
         # aaron first: dept = 'CTO' (in mapping)

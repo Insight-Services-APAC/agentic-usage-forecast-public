@@ -4,9 +4,8 @@ LiteLLM publishes a community-maintained per-token price table at:
 
   https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json
 
-ccusage uses the same source (see vault note
-docs/31-Technical-Patterns/llm/ccusage-claude-code-usage-analysis.md). We
-piggy-back on it so cross-vendor comparisons use a single price authority.
+ccusage uses the same source (see AGENTS.md §Data sources). We piggy-back on it
+so cross-vendor comparisons use a single price authority.
 
 v1 scope intentionally narrow:
 - Flat per-token rates only (no time-varying, no Anthropic 200k tiered pricing,

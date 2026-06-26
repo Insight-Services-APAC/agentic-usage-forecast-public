@@ -1,8 +1,8 @@
 name,display_name,colour,owner_name
-engineering,AI & Business Transformation,#582873,
-product,AI Business Solutions,#d40e8c,
-data-and-ai,AI Apps & Data,#5990f0,
-platform,Modern Platforms & Ops,#2ba4c4,
+engineering,Engineering,#582873,
+product,Product,#d40e8c,
+data-and-ai,Data & AI,#5990f0,
+platform,Platform,#2ba4c4,
 sales,Sales,#F59E0B,
 pmo,PMO,#94A3B8,
 cto,CTO,#475569,

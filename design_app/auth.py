@@ -20,11 +20,14 @@ Force-admin allow-list (AEUF_FORCE_ADMINS env var):
     Comma-separated list of email addresses that ARE ALWAYS treated as
     aeuf.admin regardless of the Entra roles claim. Survives Entra
     misconfigurations and gives a guaranteed bootstrap admin.
-    Default: 'ada.lovelace@example.com'.
+    Default: '' (none) — set your bootstrap admin email(s) at deploy time,
+    e.g. AEUF_FORCE_ADMINS=admin@your-org.com.
 
-Local development bypass: set `AEUF_AUTH_BYPASS=1` to short-circuit the
-header parse and treat every request as `admin@local`. Useful for `python
--m uvicorn` runs without an auth proxy in front.
+Local development bypass: set BOTH `AEUF_AUTH_BYPASS=1` and `AEUF_LOCAL_DEV=1`
+to short-circuit the header parse and treat every request as `admin@local`.
+Useful for `python -m uvicorn` runs without an auth proxy in front. Both are
+required (and any deployed-env signal disables the bypass) so it can never
+silently disable auth in production.
 
 CASE-INSENSITIVITY: every email/userid comparison normalises through
 `_normalise_email()` (lowercase + strip). All entry points (header parse,
@@ -51,7 +54,7 @@ ROLE_ADMIN    = "aeuf.admin"
 ROLE_BU_OWNER = "aeuf.bu_owner"
 ROLE_VIEWER   = "aeuf.viewer"
 
-DEFAULT_FORCE_ADMINS = "ada.lovelace@example.com"
+DEFAULT_FORCE_ADMINS = ""  # no baked-in admin — set via AEUF_FORCE_ADMINS at deploy time
 
 # Set by Azure Container Apps and App Service respectively. If either is set
 # we're running in a deployed environment, where AEUF_AUTH_BYPASS must NOT

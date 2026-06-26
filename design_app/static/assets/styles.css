@@ -25,10 +25,10 @@
   --zeal-lite:     #d4f3fb;
 
   /* Practice taxonomy */
-  --p-aibt:  #582873;  /* AI & Business Transformation */
-  --p-aibs:  #d40e8c;  /* AI Business Solutions */
-  --p-aiad:  #5990f0;  /* AI Apps & Data */
-  --p-mpo:   #2ba4c4;  /* Modern Platforms & Ops */
+  --p-aibt:  #582873;  /* Engineering */
+  --p-aibs:  #d40e8c;  /* Product */
+  --p-aiad:  #5990f0;  /* Data & AI */
+  --p-mpo:   #2ba4c4;  /* Platform */
 
   /* Text */
   --t-primary:  #1a1520;

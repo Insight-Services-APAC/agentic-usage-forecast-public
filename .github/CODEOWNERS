@@ -1,15 +1,15 @@
-# CODEOWNERS — required reviewers for any change.
-# Owners are auto-requested on every PR. Branch protection enforces approval
-# before merge.
-
-# Default: project owner
-*       @alovelace
-
-# Pricing + billing are load-bearing; flag any change for extra scrutiny.
-/src/aeuf/core/pricing.py    @alovelace
-/src/aeuf/core/billing.py    @alovelace
-/data/licenses.yaml          @alovelace
-
-# Infra / deploy
-/infra/                      @alovelace
-/.github/workflows/          @alovelace
+# CODEOWNERS — optional required-reviewers config for self-hosted forks.
+#
+# This file is a TEMPLATE and is intentionally all-commented, so a fresh fork
+# does not block PRs on an owner who isn't in your org. Uncomment and replace
+# the handles/teams below with your own to auto-request review and (together
+# with branch protection) gate merges on approval.
+#
+# Pricing + billing are load-bearing — consider an extra reviewer group there.
+#
+# *                            @your-org/maintainers
+# /src/aeuf/core/pricing.py    @your-org/billing-owners
+# /src/aeuf/core/billing.py    @your-org/billing-owners
+# /data/licenses.yaml          @your-org/billing-owners
+# /infra/                      @your-org/platform
+# /.github/workflows/          @your-org/platform

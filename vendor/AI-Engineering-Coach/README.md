@@ -16,10 +16,8 @@ We did NOT lift any of Coach's rule DSL, interpreter, parser, or rule
 markdown files. AEUF's detectors are SQL queries against the canonical
 events table; Coach's rules are DSL expressions against per-request session
 logs. The two systems answer different questions and have an
-incompatible schema shape — see `docs-lookup show
-'docs/lessons/2026-05-26_aeuf-input-cache-tokens-disjoint.md'` for the
-one important semantic difference (`input_tokens` is fresh-only in AEUF,
-total in Coach).
+incompatible schema shape. One important semantic difference: `input_tokens`
+is fresh-only in AEUF but total in Coach.
 
 ## Why we didn't lift the rest
 
@@ -32,6 +30,6 @@ total in Coach).
 - **Anti-pattern scoring UI, achievements, learning centre** — Coach is a
   per-developer behavioural dashboard. AEUF is a finance / BU-allocation
   tool. The behavioural-coaching UI doesn't fit AEUF's product orientation
-  (billing-first dashboards per `docs/.../feedback_billing_first_orientation.md`).
+  (AEUF leads with billing-first dashboards).
 - **Rule trust gate + personal/project rule loading** — out of scope; AEUF
   has no in-tool rule authoring story.

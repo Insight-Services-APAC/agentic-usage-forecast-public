@@ -1,7 +1,6 @@
 """ccusage `--json daily` per-user export → canonical events.
 
-Source shape documented in the vault:
-  docs/31-Technical-Patterns/llm/ccusage-claude-code-usage-analysis.md
+Source shape documented in AGENTS.md §Data sources.
 
 ccusage is a local-file reader (no Anthropic per-user usage API exists for Max/Pro
 subscribers). Each user runs `ccusage daily --json` on their own machine; we ingest

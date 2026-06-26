@@ -1,27 +1,22 @@
 AEUF — Agentic Engineering Usage & Forecast
-============================================
+===========================================
 
-Copyright © 2026 Insight Enterprises Australia Pty Ltd. All rights reserved.
+Copyright (c) 2026 Insight Enterprises Australia Pty Ltd.
 
-This software is proprietary to Insight Enterprises Australia Pty Ltd and is
-made available for internal use within the your organisation group only.
+Licensed under the MIT License. See the LICENSE file for the full text.
 
-No part of this software may be reproduced, distributed, or transmitted
-outside the organisation in any form or by any means without prior written
-permission. Re-use of the source within the organisation is encouraged subject to
-internal information-classification policies.
+This product includes third-party components, each under its own licence:
 
-Third-party components used by this software retain their respective
-licences. See `pyproject.toml` for the Python dependency list and the
-`package.json` files under `node_modules/` for the JavaScript dependencies.
+- Python dependencies — see `pyproject.toml`.
+- JavaScript dependencies — see `package.json`.
 
-Lifted-source attributions (concept and/or code borrowed under permissive
+Lifted-source attributions (concept and/or code adapted under permissive
 licences) live under `vendor/`:
 
-- `vendor/UBB-BVA/` — UBB-Business-Value-Analyser (MIT, GitHub Partners).
-  Model capability YAML, token-optimisation guide, ULB lever concept, synthetic
-  generator. See `vendor/UBB-BVA/README.md` for the per-file lineage.
+- `vendor/UBB-BVA/` — UBB-Business-Value-Analyser (MIT). Model-capability YAML,
+  token-optimisation guide, ULB lever concept, and synthetic generator. See
+  `vendor/UBB-BVA/README.md` for the per-file lineage.
 - `vendor/AI-Engineering-Coach/` — Microsoft AI Engineering Coach (MIT).
-  Practice-group taxonomy and the optimisation-pattern detection naming
-  borrowed in `src/aeuf/core/patterns.py` and `src/aeuf/dashboard/lib/forecast.py`.
-  See `vendor/AI-Engineering-Coach/README.md` for the per-concept lineage.
+  Practice-group taxonomy and the optimisation-pattern detection naming adapted
+  in `src/aeuf/core/patterns.py` and `src/aeuf/core/forecast.py`. See
+  `vendor/AI-Engineering-Coach/README.md` for the per-concept lineage.

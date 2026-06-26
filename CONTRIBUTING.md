@@ -1,44 +1,83 @@
 # Contributing to AEUF
 
-Thanks for picking up an issue — quick orientation below. For deeper conceptual
-guidance read [`README.md`](README.md) first, then [`AGENTS.md`](AGENTS.md)
-(canonical schema + data caveats) and [`CLAUDE.md`](CLAUDE.md) (Claude
-Code-specific domain shortcuts).
+Thanks for your interest in AEUF! AEUF is MIT-licensed and contributions are
+welcome. For conceptual background read [`README.md`](README.md) first, then
+[`AGENTS.md`](AGENTS.md) (canonical schema + data caveats).
+
+## Reporting issues and proposing changes
+
+- **Bugs and feature requests** — open a GitHub Issue. Please include repro
+  steps, expected vs actual behaviour, and the commit SHA you observed it
+  against. Search existing issues first to avoid duplicates.
+- **Security vulnerabilities** — do **not** open a public issue. Report
+  privately per [`SECURITY.md`](SECURITY.md).
+- When filing an issue or PR, never paste real customer data, vendor invoices,
+  or licence counts — use synthetic or redacted examples.
 
 ## Branch, commit, PR
 
-1. Branch from `main` — `feature/<short-slug>` or `fix/<short-slug>`.
-2. Run `pytest -q` and `infra/deploy.sh` Bicep validation locally before pushing.
-3. Open a PR against `main`. The CI workflow validates the Dockerfile builds and runs the test suite on every PR.
-4. Squash-merge once green and approved. Branch auto-deletes on merge.
+1. Fork the repo and clone your fork.
+2. Branch from `main` — `feature/<short-slug>` or `fix/<short-slug>`.
+3. Run the checks below before pushing.
+4. Open a PR against `main` from your branch. The CI workflow builds the
+   Dockerfile and runs the test suite on every PR.
+5. A maintainer reviews and merges once green.
 
-Commit messages: short imperative subject (≤ 72 chars), body explaining the *why* not the *what*. Conventional-Commits-style prefixes (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`, `infra:`) are encouraged but not enforced.
+Commit messages: short imperative subject (≤ 72 chars), body explaining the
+*why* not the *what*. Conventional-Commits-style prefixes (`feat:`, `fix:`,
+`refactor:`, `docs:`, `test:`, `chore:`, `infra:`) are encouraged but not
+enforced.
 
 ## Local development
 
 ```bash
 python -m venv .venv
-.venv/bin/pip install -e '.[dev]' fastapi 'uvicorn[standard]' python-multipart jinja2
+.venv/bin/pip install -e '.[dev]'   # also pulls the FastAPI web stack
 .venv/bin/pytest -q
-.venv/bin/python -m uvicorn design_app.server:app --host 0.0.0.0 --port 3420
+```
+
+To run the app against a seeded demo database (auth bypassed, local only):
+
+```bash
+./scripts/run-local.sh   # serves on http://localhost:3420/
+```
+
+## Before opening a PR
+
+Run both of these and make sure they pass:
+
+```bash
+.venv/bin/pytest -q
+.venv/bin/ruff check .
 ```
 
 ## Conventions
 
-- **Edit existing files** over creating new ones. New modules only when an existing one would lose cohesion.
+- **Edit existing files** over creating new ones. New modules only when an
+  existing one would lose cohesion.
 - **No emojis in code or commits** unless explicitly requested.
-- **Test what changes.** New module → new test file. Bug fix → regression test. The Python suite is fast (~1.5 s for 120 tests); keep it that way.
-- **Don't commit secrets.** `.env`, PATs, `entraClientSecret` values, real customer data. `.gitignore` already excludes the obvious shapes.
-- **Don't change canonical schema in passing.** Edits to `src/aeuf/core/schema.py` or the `unified_user_costs` view require corresponding adapter + view + bootstrap changes and a docstring update in `AGENTS.md`.
+- **Test what changes.** New module → new test file. Bug fix → regression
+  test. The Python suite is fast; keep it that way.
+- **Don't commit secrets.** `.env`, PATs, client secrets, real customer data.
+  `.gitignore` already excludes the obvious shapes.
+- **Don't change the canonical schema in passing.** Edits to
+  `src/aeuf/core/schema.py` or the `unified_user_costs` view require
+  corresponding adapter + view + bootstrap changes and a docstring update in
+  `AGENTS.md`.
 
 ## When touching pricing / forecasting / billing
 
-The pricing + billing logic underpins everything the dashboard claims is "the bill". Reviewers expect:
+The pricing and billing logic underpins everything the dashboard calls "the
+bill". When you change it, please note in the PR description:
 
-- **Per-period overrides** added in `data/licenses.yaml` (or via Admin → Licences) with the source of the override noted in the YAML comment.
-- **LiteLLM-derived rate refreshes** include the LiteLLM commit hash in the PR description.
-- **Forecast logic changes** include before/after totals on the synthetic dataset.
-- A line in the PR description stating which **billing view** is affected (current subscription / usage-based / inference).
+- **Per-period overrides** added in `data/licenses.yaml` (or via Admin →
+  Licences) with the source of the override noted in a YAML comment.
+- **Rate-table refreshes** — cite the upstream pricing source/commit you
+  derived the rates from.
+- **Forecast logic changes** — include before/after totals on the synthetic
+  dataset (`data/synthetic.csv`) so the impact is visible.
+- A line stating which **billing view** is affected (current subscription /
+  usage-based / inference).
 
 ## When touching the schema
 
@@ -46,26 +85,15 @@ The pricing + billing logic underpins everything the dashboard claims is "the bi
 - Update `AGENTS.md` §Canonical event schema in the same PR.
 - Add or update adapter tests so a fixture row exercises the new column.
 
-## UI smoke tests
+## UI smoke tests (optional)
 
-The repo uses Microsoft's [`playwright-cli`](https://github.com/microsoft/playwright-cli) for interactive UI verification:
-
-```bash
-playwright-cli -s=dev open http://localhost:3420/
-playwright-cli -s=dev snapshot
-playwright-cli -s=dev close
-```
-
-Don't hand-roll Playwright Node scripts — use `playwright-cli` directly.
-
-## Reporting issues
-
-Internal channel only. Don't open public issues that disclose customer
-data, vendor invoices, or licence counts. For security concerns see
-[`SECURITY.md`](SECURITY.md).
+Automated tests cover most behaviour. If you've changed the UI and want to
+verify it interactively, any Playwright-based browser tooling works against the
+locally running app at <http://localhost:3420/>. This step is best-effort and
+not required for a PR.
 
 ## Code review
 
-Two rounds of automated adversarial review are required before merging large
-changes — see [`.claude/CLAUDE.md`](.claude/CLAUDE.md) "Quality gate". Use
-`/vault-adversarial-review` or the IDE's equivalent.
+PRs are reviewed by a maintainer. Maintainers may run additional automated
+review tooling on a change before merging — please address any findings they
+surface.

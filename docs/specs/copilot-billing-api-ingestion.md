@@ -10,7 +10,7 @@ Stop depending on a human exporting/uploading the `AIUsageReport` CSV. Instead, 
 the same data nightly from GitHub's billing API and feed the existing canonical pipeline.
 On-demand re-runs from the Admin UI. The manual CSV upload stays as a backfill/fallback.
 
-## Validated facts (live, Jun 2026 — see `copilot-billing-api.md`)
+## Validated facts (live, Jun 2026)
 
 - Endpoint: `GET /enterprises/{enterprise}/settings/billing/ai_credit/usage`
   params `year`, `month`, `day`, `organization`, `user`, `model`. Daily granularity works.

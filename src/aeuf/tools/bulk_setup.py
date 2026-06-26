@@ -42,8 +42,9 @@ PRACTICES: Final[tuple[str, ...]] = (
     "operations",
 )
 
-# Ada is our real Claude Code user. For demo purposes, map to one synth Copilot identity.
-ADA_COPILOT_USERNAME: Final[str] = "synth_user_00001"
+# The demo "team lead" persona — a Claude Code user also mapped to one synth
+# Copilot identity, so the demo DB shows a realistic cross-vendor user.
+DEMO_LEAD_COPILOT_USERNAME: Final[str] = "synth_user_00001"
 
 # Plan distribution for Copilot-only users (Copilot is enterprise-licensed only here).
 COPILOT_PLAN: Final[str] = "enterprise"
@@ -88,14 +89,14 @@ def build_users_csv(
         if prof.copilot_username:
             cv_by_cpu[prof.copilot_username] = record
 
-    ada_record = {
-        "user_key": "ada",
+    demo_lead_record = {
+        "user_key": "demo-lead",
         "display_name": "Ada Lovelace",
         "cc_plan": "max20",
         "practice": "data-and-ai",
     }
-    cv_by_actor["ada"] = ada_record
-    cv_by_cpu[ADA_COPILOT_USERNAME] = ada_record
+    cv_by_actor["demo-lead"] = demo_lead_record
+    cv_by_cpu[DEMO_LEAD_COPILOT_USERNAME] = demo_lead_record
 
     rows: list[dict] = []
     for actor_id, username in copilot_pairs:
@@ -171,15 +172,11 @@ def main(argv: list[str] | None = None) -> int:
         new, total = insert_events(conn, cp_events)
         print(f"   {new:,} new rows ({total:,} total)")
 
-        # 2. Claude Code (every JSON in cc-dir, plus ada.json if it's elsewhere)
+        # 2. Claude Code (every JSON in cc-dir)
         cc_files = sorted(args.cc_dir.glob("*.json"))
-        # If the legacy data/ada.json is present, pick it up too.
-        ada_legacy = Path("data/ada.json")
-        if ada_legacy.exists() and ada_legacy not in cc_files:
-            cc_files.append(ada_legacy)
         print(f"== ingesting {len(cc_files)} Claude Code JSONs")
         for f in cc_files:
-            # actor name = filename stem (synth_alex, ada, ...)
+            # actor name = filename stem (synth_alex, synth_chen, ...)
             actor = f.stem
             ev = cc_ingest(f, actor=actor, source=f"claude-code:{f.name}")
             n, _ = insert_events(conn, ev)

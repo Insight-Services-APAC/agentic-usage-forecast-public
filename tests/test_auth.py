@@ -41,43 +41,51 @@ def test_normalise_email(raw, expected):
 
 
 # ── Force-admin allow-list ──────────────────────────────────────────────────
-def test_default_force_admins_includes_ada():
-    assert "ada.lovelace@example.com" in DEFAULT_FORCE_ADMINS
+# The list is empty by default (no baked-in admin); the bootstrap admin is
+# supplied at deploy time via AEUF_FORCE_ADMINS. Tests set it explicitly.
+FORCE_ADMIN = "ada.lovelace@example.com"
+
+
+def test_default_force_admins_is_empty():
+    assert DEFAULT_FORCE_ADMINS == ""
 
 
 def test_force_admin_promotes_user_with_no_role():
-    """Ada logging in WITHOUT any Entra role assigned should still be admin."""
-    header = _make_principal("ADA.LOVELACE@EXAMPLE.COM", roles=[])
-    user = _parse_principal(header)
+    """A force-admin logging in WITHOUT any Entra role should still be admin."""
+    with patch.dict(os.environ, {"AEUF_FORCE_ADMINS": FORCE_ADMIN}):
+        header = _make_principal("ADA.LOVELACE@EXAMPLE.COM", roles=[])
+        user = _parse_principal(header)
     assert user is not None
     assert user.email == "ada.lovelace@example.com"
     assert ROLE_ADMIN in user.roles
 
 
 def test_force_admin_promotes_user_with_only_viewer():
-    """Ada with viewer role should still be promoted to admin."""
-    header = _make_principal("ada.lovelace@example.com", roles=[ROLE_VIEWER])
-    user = _parse_principal(header)
+    """A force-admin with only the viewer role should still be promoted."""
+    with patch.dict(os.environ, {"AEUF_FORCE_ADMINS": FORCE_ADMIN}):
+        header = _make_principal("ada.lovelace@example.com", roles=[ROLE_VIEWER])
+        user = _parse_principal(header)
     assert user is not None
     assert ROLE_ADMIN in user.roles
 
 
 def test_non_force_admin_user_keeps_their_roles():
     """Other users get the roles Entra assigned, no promotion."""
-    header = _make_principal("alice@example.com", roles=[ROLE_VIEWER])
-    user = _parse_principal(header)
+    with patch.dict(os.environ, {"AEUF_FORCE_ADMINS": FORCE_ADMIN}):
+        header = _make_principal("alice@example.com", roles=[ROLE_VIEWER])
+        user = _parse_principal(header)
     assert user is not None
     assert ROLE_ADMIN not in user.roles
     assert ROLE_VIEWER in user.roles
 
 
 def test_force_admin_env_override():
-    """AEUF_FORCE_ADMINS env var replaces the default list."""
+    """AEUF_FORCE_ADMINS env var drives the allow-list."""
     with patch.dict(os.environ, {"AEUF_FORCE_ADMINS": "alice@example.com,bob@example.com"}):
-        # Ada no longer in the override list → not auto-admin
-        ada = _parse_principal(_make_principal("ada.lovelace@example.com", []))
-        assert ROLE_ADMIN not in ada.roles
-        # Alice IS in the override list → admin
+        # Not in the list → not auto-admin
+        other = _parse_principal(_make_principal("ada.lovelace@example.com", []))
+        assert ROLE_ADMIN not in other.roles
+        # Alice IS in the list → admin
         alice = _parse_principal(_make_principal("ALICE@example.com", []))
         assert ROLE_ADMIN in alice.roles
         # Bob too, with whitespace tolerated in the env value
@@ -93,7 +101,8 @@ def test_force_admin_env_override():
     "ada.lovelace@example.com",
 ])
 def test_force_admin_case_insensitive(input_email):
-    user = _parse_principal(_make_principal(input_email, []))
+    with patch.dict(os.environ, {"AEUF_FORCE_ADMINS": FORCE_ADMIN}):
+        user = _parse_principal(_make_principal(input_email, []))
     assert user is not None
     assert user.email == "ada.lovelace@example.com"
     assert ROLE_ADMIN in user.roles

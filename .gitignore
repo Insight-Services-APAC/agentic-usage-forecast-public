@@ -55,3 +55,7 @@ docs/screenshots/audit/
 
 # Scratch / drop-in code from external sources we're reading, not shipping
 tmp/
+
+# ─── Local agent / scratch artifacts (not shipped) ───────────────────────
+.claude/
+docs/screenshots/

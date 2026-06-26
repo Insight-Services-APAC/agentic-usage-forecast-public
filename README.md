@@ -6,10 +6,11 @@ them against a single canonical event schema, and surfaces the **actual
 enterprise bill** — both today's subscription model and the usage-based model
 that takes effect on **2026-06-01** — for every vendor, business unit and user.
 
-> **Status:** internal-use beta. Currently ingests Copilot + Claude Code. The
-> Copilot billing reconciliation matches GitHub's official usage-based-billing
-> calculator to the cent for our org. Anthropic's Claude Enterprise rates are
-> placeholders pending CSM confirmation.
+> **Status:** beta. Ingests GitHub Copilot + Claude Code. The Copilot
+> usage-based-billing reconciliation has matched GitHub's official calculator to
+> the cent for a real enterprise (via per-period overrides — see Billing). The
+> example Claude Enterprise rates in `data/licenses.yaml` are placeholders — set
+> them for your own agreement.
 
 ---
 
@@ -47,26 +48,34 @@ data/*.csv / *.json          → adapters → canonical events (DuckDB)
 | UI | `design_app/server.py` + `design_app/static/` | FastAPI + vanilla JS |
 | Infra | `infra/*.bicep`, `infra/deploy.sh`, `.github/workflows/deploy.yml` | Azure Container Apps |
 
-For the canonical event schema, vendor caveats, and data-source provenance, see [`AGENTS.md`](AGENTS.md). For Claude-Code-specific notes and the project's tech-lead workflow, see [`CLAUDE.md`](CLAUDE.md) and [`.claude/CLAUDE.md`](.claude/CLAUDE.md).
+For the canonical event schema, vendor caveats, and data-source provenance, see [`AGENTS.md`](AGENTS.md). For a short orientation when using an AI coding agent on this repo, see [`CLAUDE.md`](CLAUDE.md).
 
-## Getting started
+## Getting started (local)
 
 ```bash
-# Setup
+# 1. Install
 python -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 
-# Seed (synthetic data + practice catalogue + licence defaults)
-.venv/bin/python -m aeuf.tools.bulk_setup
-
-# Serve
-.venv/bin/python -m uvicorn design_app.server:app --host 0.0.0.0 --port 3420
-
-# Tests
-.venv/bin/pytest -q
+# 2. Seed a demo DB (synthetic data) and serve, with auth bypassed for local dev
+./scripts/run-local.sh
 ```
 
-Open <http://localhost:3420/>. The Enterprise overview is the landing page; pick a month from the period dropdown in the top nav.
+`run-local.sh` seeds `data/events.duckdb` from synthetic data on first run, then
+serves on <http://localhost:3420/> with `AEUF_AUTH_BYPASS=1 AEUF_LOCAL_DEV=1` so
+you can browse without an auth proxy in front. **Local evaluation only** — the
+bypass refuses to engage in a deployed environment.
+
+Prefer to run the steps yourself:
+
+```bash
+.venv/bin/python -m aeuf.tools.bulk_setup          # seed the demo DB
+AEUF_AUTH_BYPASS=1 AEUF_LOCAL_DEV=1 \
+  .venv/bin/python -m uvicorn design_app.server:app --host 0.0.0.0 --port 3420
+.venv/bin/pytest -q                                # run the tests
+```
+
+Open <http://localhost:3420/>. The Enterprise overview is the landing page; pick a month from the period dropdown in the top nav. All configuration (env vars + config files) is documented in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md).
 
 ### Real data
 
@@ -74,11 +83,16 @@ Upload your Copilot CSV via **Upload → Copilot CSV**. The CSV must match GitHu
 
 Once `users.email` is populated, run `python -m aeuf.tools.sync_practices --dry-run` to preview which users would be auto-stamped with a practice via their Entra `department` (mapping in `data/department_to_practice.csv`). Drop `--dry-run` to apply. Manual practice assignments are never overwritten.
 
-## Deploy
+## Deploy to your own Azure
 
-Production runs on Azure Container Apps in `australiaeast`. End-to-end deploy + ops runbook in [`infra/README.md`](infra/README.md). Estimated monthly cost ≈ $45–50.
+AEUF deploys to Azure Container Apps via Bicep. A step-by-step guide for a fresh
+subscription — app registration, region, secrets, and the phased deploy — is in
+[`docs/DEPLOY-AZURE.md`](docs/DEPLOY-AZURE.md); the infra reference is in
+[`infra/README.md`](infra/README.md). Typical cost ≈ $45–50/month.
 
-The deploy is **phased** (infra without auth → image build → infra with auth) to sidestep the chicken-and-egg around Easy Auth redirect URIs and AcrPull RBAC propagation. Trigger via `infra/deploy.sh` or push to `main` (GitHub Actions workflow).
+The deploy is **phased** (infra without auth → image build → infra with auth) to
+sidestep the chicken-and-egg around Easy Auth redirect URIs and AcrPull RBAC
+propagation. Trigger via `infra/deploy.sh` or push to `main` (GitHub Actions).
 
 ## Key concepts (read before changing pricing or forecast code)
 
@@ -103,11 +117,11 @@ design_app/               FastAPI server + static UI (the only UI)
 infra/                    Bicep + deploy.sh + entra-setup.md
 tests/                    pytest suite (120+ tests)
 data/                     runtime data + seed configs (mostly gitignored)
-docs/                     screenshots, research notes
+docs/                     research notes, specs, configuration + deploy guides
 .github/workflows/        CI/CD (validate on PR, deploy on main)
 ```
 
 ## Licence
 
-Proprietary. © 2026 Insight Enterprises Australia Pty Ltd. All rights reserved.
-Internal use only — see [`NOTICE`](NOTICE).
+MIT — see [`LICENSE`](LICENSE). © 2026 Insight Enterprises Australia Pty Ltd.
+Third-party attributions are in [`NOTICE`](NOTICE).

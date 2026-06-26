@@ -25,10 +25,11 @@ Claude Code in token classes) and bills on its own model. AEUF:
 
 ## Status
 
-Internal-use beta. Ingests Copilot + Claude Code. The Copilot usage-based-billing
-reconciliation matches GitHub's official calculator for our org (via per-period
-overrides — see Billing). Anthropic's Claude Enterprise rates in `data/licenses.yaml`
-are **placeholders** pending CSM confirmation. 120 tests pass; `ruff` clean.
+Beta. Ingests Copilot + Claude Code. The Copilot usage-based-billing
+reconciliation matches GitHub's official calculator for a real enterprise (via
+per-period overrides — see Billing). Anthropic's Claude Enterprise rates in
+`data/licenses.yaml` are **placeholders** pending confirmation from your Anthropic
+account contact. 120 tests pass; `ruff` clean.
 
 ## Architecture
 
@@ -115,9 +116,9 @@ detail is intentionally *not* on the canonical row; recover it from the raw CSV 
 
 **`aic_*` semantics — RESOLVED (Jun 2026) against a real export + GitHub's billing UI.**
 Under post-Jun UBB, GitHub bills the **`quantity` (ai-credits)** column against the pooled
-allowance: our June `SUM(quantity)` (121,666) matched GitHub's "included credits consumed"
-(121,599) to **0.06%**. `aic_quantity` (= `aic_gross_amount`/0.01) runs **~22% higher**
-(148,138) — it is the **compute view**, NOT the billable number. So:
+allowance: on a real June export, `SUM(quantity)` (121,666) matched GitHub's "included
+credits consumed" (121,599) to **0.06%**. `aic_quantity` (= `aic_gross_amount`/0.01) runs
+**~22% higher** (148,138) — it is the **compute view**, NOT the billable number. So:
 
 - **Billing / overage** (`billing.compute_bill`, `forecast_overage`): use `quantity`
   on `unit_type='ai-credits'` rows. This is what reconciles with the invoice.
@@ -334,7 +335,7 @@ design_app/               # canonical UI — FastAPI + static (no build step)
   ├── server.py           # bootstrap payload + all API endpoints
   ├── auth.py             # Entra Easy Auth middleware
   └── static/             # HTML + JS + CSS
-docs/                     # research notes, session reports, screenshots
+docs/                     # research notes, specs, configuration + deploy guides
 infra/                    # Azure Container Apps — Bicep + deploy.sh + entra-setup.md
 src/aeuf/
   ├── adapters/           # copilot.py, claude_code.py
@@ -426,8 +427,8 @@ Before any PR:
 
 ## Open questions (track in `docs/decisions/`)
 
-- ~~`aic_*` semantics~~ **RESOLVED Jun 2026**: GitHub bills `quantity` (ai-credits); `aic_quantity` is the ~22%-higher compute view. See §Data sources. (Remaining: confirm the 129-seat / 7,000-promo allotment against the actual GitHub invoice.)
-- Anthropic Claude Enterprise rates / pool tiers in `data/licenses.yaml` — replace placeholders once the CSM confirms.
+- ~~`aic_*` semantics~~ **RESOLVED Jun 2026**: GitHub bills `quantity` (ai-credits); `aic_quantity` is the ~22%-higher compute view. See §Data sources. (Remaining: confirm your enterprise's seat count and promo pooled-credit allotment against the actual GitHub invoice.)
+- Anthropic Claude Enterprise rates / pool tiers in `data/licenses.yaml` — replace placeholders once your Anthropic account contact confirms.
 - Pricebook policy: pin LiteLLM by commit (reproducible) or fetch live (current). `refresh` currently fetches live by default.
 - Forecast: whether to evolve the v1 run-rate model toward the full `users × agents × interactions` driver model.
 - **Claude Code re-key to identity.** `claude_code.py` still hashes content (tokens+cost), so its re-uploads can duplicate on revised numbers (the Copilot adapter was re-keyed to identity in Jun 2026; the two are asymmetric until this is done).

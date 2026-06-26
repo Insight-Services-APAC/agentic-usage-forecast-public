@@ -6,7 +6,15 @@ build-backend = "hatchling.build"
 name = "aeuf"
 version = "0.0.1"
 description = "Agentic Engineering Usage & Forecast — ingest, normalise, analyse and forecast cost of agentic dev tools."
+readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.11"
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Operating System :: OS Independent",
+]
 dependencies = [
     "pandas>=2.1",
     "duckdb>=1.0",

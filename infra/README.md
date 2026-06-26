@@ -1,10 +1,15 @@
 # AEUF — Azure deployment
 
-Production architecture: **Container Apps + ACR (Standard) + Azure Files (DuckDB) + Entra Easy Auth + App Insights**, all in **australiaeast**, single resource group.
+Production architecture: **Container Apps + ACR (Standard) + Azure Files (DuckDB) + Entra Easy Auth + App Insights**, all in one region (default **australiaeast** — change to your region), single resource group.
+
+> **New subscription?** For a guided, start-to-finish walkthrough that provisions
+> everything from an empty Azure subscription, see
+> [`docs/DEPLOY-AZURE.md`](../docs/DEPLOY-AZURE.md). This file is the reference
+> runbook for the same flow plus day-2 ops.
 
 ```
 Azure subscription
-└── rg: aeuf-prod (australiaeast)             # name varies; AEUF_ENV picks the env-suffix
+└── rg: rg-aeuf (your region)                 # AZURE_RESOURCE_GROUP overrides; AEUF_ENV picks the env-suffix
     ├── aeuf<env><hash>            Storage Account            # <env> = AEUF_ENV (prod | dev | staging | …)
     │   ├── file:  aeuf-data       (DuckDB + raw uploads, mounted to /data)
     │   └── blob:  aeuf-backups    (nightly DuckDB snapshots, 14d retention)
@@ -36,7 +41,7 @@ If you don't know which one you have, run **`./deploy.sh preflight`** — it ins
 
 You can switch modes later by re-running `./deploy.sh phase2` with the env var flipped — Bicep will rotate the auth model in-place.
 
-**Trade-off**: Contributor mode is operationally simpler (always deploys cleanly) but needs the ACR admin password rotated periodically. Managed Identity mode has the cleaner security story but requires a one-time IT request that, in our experience, can take weeks (see the `example-project` project, blocked on this since April 2026).
+**Trade-off**: Contributor mode is operationally simpler (always deploys cleanly) but needs the ACR admin password rotated periodically. Managed Identity mode has the cleaner security story but requires `Owner`/`User Access Administrator` on the RG — in many organisations that is a one-time IT request that can take a while to be granted.
 
 ## Why a phased deploy?
 
@@ -62,18 +67,19 @@ The orchestration is in `infra/deploy.sh`; you can run each phase by hand if you
 brew install azure-cli                     # or apt / winget equivalent
 az bicep upgrade                           # need >= 0.21
 az login
-az account set --subscription "<your-sub-id>"
+az account set --subscription "<your-subscription-id>"
 az extension add --name containerapp --upgrade --yes
 ```
 
 ### GitHub OIDC federation (so the Actions workflow can deploy without long-lived secrets)
 
 ```bash
-# Create a service principal scoped to our RG (creating the RG first if needed)
-az group create -n aeuf-prod -l australiaeast
+# Pick a resource-group name (rg-aeuf is the default; override with AZURE_RESOURCE_GROUP).
+# Create a service principal scoped to that RG (creating the RG first if needed).
+az group create -n rg-aeuf -l australiaeast   # change region to yours
 
 az ad sp create-for-rbac --name aeuf-gh-deploy --role contributor \
-  --scopes /subscriptions/<sub-id>/resourceGroups/aeuf-prod \
+  --scopes /subscriptions/<your-subscription-id>/resourceGroups/rg-aeuf \
   --output json
 # Save the output: appId is your AZURE_CLIENT_ID
 ```
@@ -82,7 +88,7 @@ In the App Registration that was just created (Entra → App Registrations → a
 
 1. **Certificates & secrets → Federated credentials → + Add credential**
 2. Scenario: **GitHub Actions deploying Azure resources**
-3. Organization: `<your-gh-org>`, Repository: `<your-repo>`
+3. Organization: `your-org`, Repository: the repo you push this code to
 4. Entity type: **Branch**, Branch name: `main`
 5. Add a **second** credential for pull request validation:
    - Entity: **Pull request**
@@ -124,15 +130,20 @@ cd infra/
 #   uses ACR Tasks; no local Docker required
 
 # Phase 2: enable Easy Auth (pre-flights against Entra)
-export AEUF_ENTRA_CLIENT_ID=<from-app-reg>
-export AEUF_ENTRA_CLIENT_SECRET=<from-app-reg>
+export AEUF_ENTRA_CLIENT_ID=<your-client-id>
+export AEUF_ENTRA_CLIENT_SECRET=<your-client-secret>
+# Bootstrap admin: there is NO default. Set at least one email here so someone
+# can reach the admin UI on first sign-in (comma-separated for several).
+export AEUF_FORCE_ADMINS=admin@your-org.com
 ./deploy.sh phase2
 ```
 
 After phase 2, open the FQDN in a browser. You should:
 
 1. Be redirected to Entra login (Easy Auth in action)
-2. Sign in with an account assigned to the app — OR with `ada.lovelace@example.com` which is force-promoted to admin in code regardless of Entra role assignment
+2. Sign in with an account assigned to the app — OR with any email listed in
+   `AEUF_FORCE_ADMINS`, which is promoted to admin on sign-in regardless of Entra
+   role assignment (your break-glass bootstrap admin)
 3. Land on the Overview page
 
 ## CI/CD (after phase 2)
@@ -146,21 +157,22 @@ The smoke test catches "revision is healthy but the app isn't actually respondin
 
 ## IaC validation gates (the "backpressure" pattern)
 
-Per [IaC backpressure, not vibe coding](https://example.com/2026/05/12/iac-backpressure-not-vibe-coding) — we run `az bicep build` as a hard gate **before** `az deployment group create` ever runs:
+The deploy scripts run `az bicep build` as a hard gate **before** `az deployment group create` ever runs:
 
 - **Locally**: `./deploy.sh phase1` and `./deploy.sh phase2` both call `validate_bicep()` first. Any Bicep type/syntax/scope error fails in seconds with the exact message, not minutes into a deployment.
 - **In CI**: the PR validation job runs `az bicep build --file infra/main.bicep --stdout`. Broken templates can't merge.
 - **Explicit `targetScope = 'resourceGroup'`** at the top of `main.bicep` — never accidentally tenant- or management-group-scope a deployment.
 
-Future enhancements we deliberately deferred (per project scale):
-- Azure Verified Modules (AVM) — standardised module library; useful when the org adopts AVM as a baseline. Worth ~2 hours of porting if you ever do.
-- `rules.json` policy file — separates governance from code; right answer for an org that runs many services. Overkill for one project.
+Future enhancements deliberately deferred (per project scale):
+- Azure Verified Modules (AVM) — standardised module library; useful when your organisation adopts AVM as a baseline. Worth ~2 hours of porting if you ever do.
+- `rules.json` policy file — separates governance from code; right answer for an organisation that runs many services. Overkill for one project.
 
 ## Day-2 ops
 
 ### Logs
 ```bash
-az containerapp logs show -n aeuf-app -g aeuf-prod --tail 100 --follow
+RG=rg-aeuf   # or your AZURE_RESOURCE_GROUP
+az containerapp logs show -n aeuf-app -g "$RG" --tail 100 --follow
 ```
 
 Or via App Insights (Log Analytics queries, 30d retention).
@@ -170,22 +182,25 @@ Or via App Insights (Log Analytics queries, 30d retention).
 2. Pick the user/group, assign role `AEUF Admin`
 3. They sign out and back in to refresh the JWT
 
-OR for a "break-glass" admin: add their email to the `AEUF_FORCE_ADMINS` env var and re-deploy. They'll be admin on next sign-in regardless of Entra role assignment. Do this for the Ada account by default (already configured).
+OR for a "break-glass" admin: add their email to the `AEUF_FORCE_ADMINS` env var and re-deploy. They'll be admin on next sign-in regardless of Entra role assignment.
 
 ### Restore from backup
 ```bash
+RG=rg-aeuf                       # or your AZURE_RESOURCE_GROUP
+STORAGE=aeuf<env><hash>          # the storage account name from the deploy
+
 # Pick a snapshot
-az storage blob list --account-name aeufprod<hash> -c aeuf-backups -o table
+az storage blob list --account-name "$STORAGE" -c aeuf-backups -o table
 
 # Download
-az storage blob download --account-name aeufprod<hash> -c aeuf-backups \
+az storage blob download --account-name "$STORAGE" -c aeuf-backups \
   --name events-20260115-180000.duckdb --file /tmp/restore.duckdb
 
 # Replace the live DB
 # NOTE: requires brief downtime. Scale to 0, swap the file on the share, scale back.
-az containerapp update -n aeuf-app -g aeuf-prod --min-replicas 0 --max-replicas 0
+az containerapp update -n aeuf-app -g "$RG" --min-replicas 0 --max-replicas 0
 # (mount the share locally or use az storage file upload to overwrite events.duckdb)
-az containerapp update -n aeuf-app -g aeuf-prod --min-replicas 1 --max-replicas 1
+az containerapp update -n aeuf-app -g "$RG" --min-replicas 1 --max-replicas 1
 ```
 
 ### Rotate the Entra client secret
@@ -202,8 +217,8 @@ The app can pull `(github_login → SSO email)` mappings from GitHub's SAML prov
 - **One-off in-UI**: leave the param empty; admin pastes a token into the form for a single sync run (not persisted).
 
 The PAT needs one of:
-- `admin:org` for org-scope sync (e.g. `acme-apac`)
-- `read:enterprise` for enterprise-scope sync
+- `admin:org` for org-scope sync (e.g. `your-org`)
+- `read:enterprise` for enterprise-scope sync (e.g. `your-enterprise`)
 
 ## Cost guardrails
 
@@ -223,7 +238,7 @@ Budget alert recommended: create a $100/mo Budget with 80% / 100% alerts.
 The bootstrap image must listen on TCP 3420 for the readiness probe to pass. We use `mcr.microsoft.com/azuredocs/containerapps-helloworld` which DOES listen on a configurable port via the env. If the deploy times out:
 
 ```bash
-az containerapp logs show -n aeuf-app -g aeuf-prod --tail 30
+az containerapp logs show -n aeuf-app -g "$RG" --tail 30   # $RG = your resource group
 # look for "address already in use" or port mismatches
 ```
 
@@ -233,7 +248,7 @@ The Entra App Registration doesn't have your FQDN registered as a redirect URI. 
 ### "Connection refused" inside the container, /health fails
 The volume mount might not be writable. Verify:
 ```bash
-az containerapp exec -n aeuf-app -g aeuf-prod --command "ls -la /data"
+az containerapp exec -n aeuf-app -g "$RG" --command "ls -la /data"
 ```
 
 ### My account isn't an admin

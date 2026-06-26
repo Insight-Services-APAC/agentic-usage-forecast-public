@@ -22,9 +22,10 @@ Example:
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final, Iterable
+from typing import Final
 
 import yaml
 
@@ -70,7 +71,7 @@ class CapabilityCatalog:
     _alias_to_key: dict[str, str] = field(default_factory=dict)
 
     @classmethod
-    def load(cls, path: Path | str | None = None) -> "CapabilityCatalog":
+    def load(cls, path: Path | str | None = None) -> CapabilityCatalog:
         """Load and index the catalog from disk."""
         p = Path(path) if path else DEFAULT_CATALOG_PATH
         with p.open() as f:
@@ -106,7 +107,7 @@ class CapabilityCatalog:
         return catalog
 
     @classmethod
-    def load_cached(cls, path: Path | str | None = None) -> "CapabilityCatalog":
+    def load_cached(cls, path: Path | str | None = None) -> CapabilityCatalog:
         """Return a memoised catalog for the default path.
 
         Same return as :meth:`load`, but the default-path load is memoised
@@ -162,7 +163,7 @@ class CapabilityCatalog:
         return self.by_key.values()
 
 
-_DEFAULT_CATALOG_CACHE: dict[str, "CapabilityCatalog"] = {}
+_DEFAULT_CATALOG_CACHE: dict[str, CapabilityCatalog] = {}
 
 
 def _as_float_or_none(v: object) -> float | None:

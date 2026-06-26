@@ -15,7 +15,7 @@
 # GitHub Actions (push to `main`). You can also do it manually via `./deploy.sh build`.
 #
 # Required env (export before running):
-#   AZURE_RESOURCE_GROUP     (default: aeuf-prod)
+#   AZURE_RESOURCE_GROUP     (default: rg-aeuf)
 #   AEUF_ENTRA_CLIENT_ID     (Entra App Registration client ID; required for phase2)
 #   AEUF_ENTRA_TENANT_ID     (Entra tenant; defaults to your az login context)
 #   AEUF_ENTRA_CLIENT_SECRET (only required for phase2)
@@ -24,7 +24,7 @@
 
 set -euo pipefail
 
-readonly RG="${AZURE_RESOURCE_GROUP:-aeuf-prod}"
+readonly RG="${AZURE_RESOURCE_GROUP:-rg-aeuf}"
 readonly LOCATION="${AZURE_LOCATION:-australiaeast}"
 readonly PROJECT_NAME="${PROJECT_NAME:-aeuf}"
 readonly BICEP_FILE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/main.bicep"
@@ -40,7 +40,9 @@ readonly USE_MI="${AEUF_USE_MANAGED_IDENTITY:-false}"
 readonly BOOTSTRAP_IMAGE='mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 
 # Force-admin emails (always promoted to admin regardless of Entra roles).
-readonly FORCE_ADMINS="${AEUF_FORCE_ADMINS:-ada.lovelace@example.com}"
+# Empty by default — set AEUF_FORCE_ADMINS to your bootstrap admin email(s)
+# (comma-separated) before phase2, or nobody can reach the admin UI.
+readonly FORCE_ADMINS="${AEUF_FORCE_ADMINS:-}"
 
 # Environment suffix used in globally-unique storage / ACR names
 # (aeuf<envName><hash>). Default 'prod' for stable existing deploys; set to
@@ -134,8 +136,8 @@ ${C_YELLOW}NEXT — manual steps before phase 2:${C_RESET}
        Entra Portal → Enterprise applications → AEUF Cost Forecaster
        → Users and groups → + Add user/group
        → Pick yourself, role: AEUF Admin
-       (Note: ${FORCE_ADMINS} is also force-promoted to admin in code, so this
-       is belt-and-braces.)
+       (If AEUF_FORCE_ADMINS is set, those emails are also force-promoted to
+       admin in code, so this is belt-and-braces.)
 
   3. Build + push the real container image:
        gh workflow run deploy.yml --ref main
@@ -322,10 +324,10 @@ Commands:
   help      Show this help
 
 Environment:
-  AZURE_RESOURCE_GROUP     (default: aeuf-prod)
+  AZURE_RESOURCE_GROUP     (default: rg-aeuf)
   AZURE_LOCATION           (default: australiaeast)
   PROJECT_NAME             (default: aeuf)
-  AEUF_FORCE_ADMINS        (default: ada.lovelace@example.com)
+  AEUF_FORCE_ADMINS        bootstrap admin email(s), comma-separated (set before phase2)
   AEUF_ENV                 prod | dev | staging | test | sbx (default: prod).
                              Drives the env suffix in storage / ACR names
                              (aeuf<envName><hash>). Bicep @allowed-gated.

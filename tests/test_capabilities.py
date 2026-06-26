@@ -160,7 +160,7 @@ def test_lookup_strips_whitespace(catalog: CapabilityCatalog) -> None:
 
 # ─── Blended-cost + swap-finder tests ──────────────────────────────────
 
-from aeuf.core.capabilities import (
+from aeuf.core.capabilities import (  # noqa: E402  (grouped after the catalog tests by design)
     MAX_SWAP_CAPABILITY_DROP_PP,
     blended_cost_per_turn_usd,
     find_best_swap,

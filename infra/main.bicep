@@ -39,8 +39,8 @@ param entraTenantId string = subscription().tenantId
 @secure()
 param entraClientSecret string = ''
 
-@description('Force-admin allow-list for the auth middleware (comma-separated emails). Always includes Ada by default.')
-param forceAdminEmails string = 'ada.lovelace@example.com'
+@description('Force-admin allow-list for the auth middleware (comma-separated emails). Set this to your bootstrap admin email(s); empty means no force-admins.')
+param forceAdminEmails string = ''
 
 @description('Use Managed Identity for ACR pull + storage blob writes. REQUIRES the deploying account to have Owner or User Access Administrator (so it can create role assignments). Default false uses ACR admin credentials + storage account key — works with plain Contributor.')
 param useManagedIdentity bool = false
@@ -52,7 +52,7 @@ param githubAdminToken string = ''
 @description('Store github-admin-token in Key Vault and read it via a live KV reference (system identity → Key Vault Secrets User). Default false keeps the token as an inline Container App secret. When true, the first deploy seeds the KV secret from githubAdminToken (if provided); rotate by updating the KV secret directly.')
 param useKeyVault bool = false
 
-@description('GitHub enterprise slug for the Copilot billing-API ingestion (e.g. acme-enterprise). Empty disables the API sync endpoints (they return "not configured").')
+@description('GitHub enterprise slug for the Copilot billing-API ingestion (e.g. your-enterprise). Empty disables the API sync endpoints (they return "not configured").')
 param githubEnterpriseSlug string = ''
 
 @description('Enable the in-process nightly Copilot billing sync (the app schedules itself; no external trigger, no shared secret). Requires githubEnterpriseSlug + the token.')

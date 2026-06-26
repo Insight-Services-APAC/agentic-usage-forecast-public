@@ -29,10 +29,12 @@ permissions:
   contents: read
 
 env:
-  # Currently only the dev env exists. When a separate prod env lands, either
-  # parameterise via workflow_dispatch input or matrix the deploy job.
-  AZURE_RESOURCE_GROUP: arg-aeuf-github-dev
-  CONTAINER_APP_NAME:   aeuf-app
+  # Set these as repository Variables (Settings → Secrets and variables →
+  # Actions → Variables) for your own deployment; the defaults are placeholders.
+  # Azure credentials come from OIDC repo Secrets (AZURE_CLIENT_ID / TENANT_ID /
+  # SUBSCRIPTION_ID). See docs/DEPLOY-AZURE.md.
+  AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP || 'rg-aeuf' }}
+  CONTAINER_APP_NAME:   ${{ vars.AEUF_CONTAINER_APP_NAME || 'aeuf-app' }}
   IMAGE_NAME:           aeuf
 
 jobs:
@@ -79,7 +81,7 @@ jobs:
       - name: Install + test
         run: |
           python -m venv .venv
-          .venv/bin/pip install -e '.[dev]' fastapi 'uvicorn[standard]' python-multipart jinja2
+          .venv/bin/pip install -e '.[dev]'
           .venv/bin/pytest -q
 
   # ─────────────────────────────────────────────────────────────────────

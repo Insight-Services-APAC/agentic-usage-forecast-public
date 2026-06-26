@@ -626,7 +626,7 @@
       tbody.innerHTML = data.users.map(u => {
         // u is a CANONICAL row. underlying_keys lists every raw user_key
         // that rolled up into it (e.g., copilot:_:alovelace AND
-        // copilot:acme-apac:alovelace for the same Noah).
+        // copilot:acme-apac:alovelace for the same Ada).
         const nUnderlying = (u.underlying_keys || []).length;
         const isGrouped = nUnderlying > 1;
         const groupedBadge = isGrouped
