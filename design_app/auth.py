@@ -138,6 +138,44 @@ class AeufUser:
         return False
 
 
+def user_practice_filter(user: AeufUser) -> str | None:
+    """The practice slug a user is RESTRICTED to for per-individual data, or None
+    for unrestricted (admin / plain viewer see every individual; the row-level
+    aggregates are visible to everyone authenticated).
+
+    This is the helper the module docstring always promised but never shipped —
+    its absence was why bu_owner scoping was dead code. A bu_owner is scoped to
+    their mapped practice; a bu_owner with NO mapping is default-denied (scoped
+    to themselves only, signalled by `visibility()` mode 'self').
+    """
+    if user.is_bu_owner and user.practice:
+        return user.practice
+    return None
+
+
+def visibility(user: AeufUser) -> tuple[str, str | None, str]:
+    """Resolve a user's per-individual data visibility.
+
+    Returns (mode, practice_slug, email_lower):
+      - admin                      -> ("all",      None,           email)  # every individual
+      - bu_owner WITH practice     -> ("practice", <their slug>,   email)  # own practice's individuals
+      - bu_owner WITHOUT a mapping -> ("self",     None,           email)  # default-deny -> self only
+      - viewer / no role           -> ("self",     None,           email)  # only their own row
+
+    Org-wide AGGREGATES (totals, billing, forecast, per-practice rollup) are NOT
+    gated by this — every authenticated role sees them. Only the per-named-
+    individual arrays (users[], spend top-drivers, overage drivers, forecast
+    per-user) are redacted to this scope. Mirrors `AeufUser.can_see_practice`.
+    """
+    email = (user.email or "").lower()
+    if user.is_admin:
+        return ("all", None, email)
+    practice = user_practice_filter(user)
+    if practice:
+        return ("practice", practice, email)
+    return ("self", None, email)
+
+
 def _load_bu_mapping() -> dict[str, str]:
     """email (normalised) -> practice slug, from the bu_role_mapping DB table.
 

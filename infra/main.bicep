@@ -26,8 +26,8 @@ param location string = 'australiaeast'
 @description('Container image to deploy. On first deploy use a placeholder that listens on $AEUF_PORT.')
 param containerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 
-@description('Enable Easy Auth + strict health probes. Set true after the image works AND Entra is patched with the FQDN.')
-param enableAuth bool = false
+@description('Enable Easy Auth + strict health probes. SECURE DEFAULT = true (fail-closed): the app trusts the X-MS-CLIENT-PRINCIPAL header, so it MUST sit behind Easy Auth. The two-phase bootstrap (deploy.sh phase1) passes enableAuth=false EXPLICITLY for the hello-world image, then phase2 re-enables it — so this default only affects single-shot/raw deploys, which should be authenticated. Only set false for a deliberate, never-public bootstrap.')
+param enableAuth bool = true
 
 @description('Entra App Registration clientId for Easy Auth (only used when enableAuth=true).')
 param entraClientId string = ''
@@ -42,15 +42,15 @@ param entraClientSecret string = ''
 @description('Force-admin allow-list for the auth middleware (comma-separated emails). Set this to your bootstrap admin email(s); empty means no force-admins.')
 param forceAdminEmails string = ''
 
-@description('Use Managed Identity for ACR pull + storage blob writes. REQUIRES the deploying account to have Owner or User Access Administrator (so it can create role assignments). Default false uses ACR admin credentials + storage account key — works with plain Contributor.')
-param useManagedIdentity bool = false
+@description('Use Managed Identity for ACR pull + storage blob writes (and disables the ACR admin user). SECURE DEFAULT = true: avoids embedding the storage-account key + ACR admin password as Container App secrets. REQUIRES the deploying account to have Owner or User Access Administrator (to create the AcrPull / Storage Blob role assignments). Set false to fall back to ACR admin creds + storage key (works with plain Contributor, but less secure).')
+param useManagedIdentity bool = true
 
-@description('GitHub PAT or App token for the SAML identity sync. Needs admin:org for org-scope sync OR read:enterprise for enterprise-scope sync. Leave empty to disable the sync — admin can paste a one-off token in the UI instead. Also used (as manage_billing:enterprise) by the Copilot billing-API ingestion.')
+@description('GitHub PAT (prefer a fine-grained, EXPIRING token) for the SAML identity sync + Copilot billing-API ingestion. Least-privilege scopes: read:org (org-scope identity sync) or read:enterprise (enterprise scope) + manage_billing:enterprise (billing). Do NOT use admin:org — the sync only READS externalIdentities, so the write/destroy scope is unnecessary blast radius. Leave empty to disable the sync (admin can paste a one-off token in the UI). Rotate regularly.')
 @secure()
 param githubAdminToken string = ''
 
-@description('Store github-admin-token in Key Vault and read it via a live KV reference (system identity → Key Vault Secrets User). Default false keeps the token as an inline Container App secret. When true, the first deploy seeds the KV secret from githubAdminToken (if provided); rotate by updating the KV secret directly.')
-param useKeyVault bool = false
+@description('Store github-admin-token in Key Vault and read it via a live KV reference (system identity → Key Vault Secrets User). SECURE DEFAULT = true: keeps the PAT out of the Container App secret store. Set false to keep the token as an inline Container App secret (less secure). When true, the first deploy seeds the KV secret from githubAdminToken (if provided); rotate by updating the KV secret directly.')
+param useKeyVault bool = true
 
 @description('GitHub enterprise slug for the Copilot billing-API ingestion (e.g. your-enterprise). Empty disables the API sync endpoints (they return "not configured").')
 param githubEnterpriseSlug string = ''

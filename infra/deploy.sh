@@ -32,9 +32,11 @@ readonly BICEP_FILE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/main.bi
 # AEUF_USE_MANAGED_IDENTITY=true switches Container App + backup job to use
 # managed identity for ACR pulls and Storage writes. Requires the deploying
 # account to be Owner (or have User Access Administrator) on the RG so it can
-# create role assignments. Default false uses ACR admin user + storage key —
-# works with plain Contributor.
-readonly USE_MI="${AEUF_USE_MANAGED_IDENTITY:-false}"
+# create role assignments. SECURE DEFAULT = true (no ACR admin password /
+# storage key embedded as Container App secrets). If you only have Contributor
+# (can't create role assignments), opt out with AEUF_USE_MANAGED_IDENTITY=false
+# — that falls back to ACR admin user + storage key.
+readonly USE_MI="${AEUF_USE_MANAGED_IDENTITY:-true}"
 
 # Phase-1 placeholder image (real image arrives via `build` between phases).
 readonly BOOTSTRAP_IMAGE='mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'

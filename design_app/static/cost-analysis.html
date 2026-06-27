@@ -6,7 +6,7 @@
 <title>AEUF — Cost Analysis</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap">
 <link rel="stylesheet" href="assets/styles.css">
-<script src="https://cdn.plot.ly/plotly-2.27.1.min.js"></script>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js" integrity="sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 </head>
 <body>
   <header id="app-nav"></header>
@@ -158,7 +158,7 @@
       // reported in the previous round).
       const buSel = document.getElementById("hero-bu-scope");
       buSel.innerHTML = [`<option value="all">All business units</option>`].concat(
-        (A.PRACTICES || []).map(p => `<option value="${p.id}">${p.name}</option>`)
+        (A.PRACTICES || []).map(p => `<option value="${p.id}">${esc(p.name)}</option>`)
       ).join("");
       // Prefer the server-echoed scope; fall back to localStorage. The
       // server returns the DB slug (e.g. "cto") but the dropdown options
@@ -187,7 +187,7 @@
         (A.USERS || [])
           .slice()
           .sort((a, b) => (a.display_name || "").localeCompare(b.display_name || ""))
-          .map(u => `<option value="${u.user_key || ""}">${u.display_name || u.user_key}</option>`)
+          .map(u => `<option value="${u.user_key || ""}">${esc(u.display_name || u.user_key)}</option>`)
       );
       uSel.innerHTML = userOpts.join("");
       uSel.addEventListener("change", render);
@@ -216,10 +216,10 @@
       const uk  = currentUserKey();
       const subtitle = document.getElementById("subtitle");
       const scopeParts = [];
-      if (pid) scopeParts.push(`<b style="color: ${A.practiceById(pid)?.color || 'inherit'}">${A.practiceById(pid)?.name || pid}</b>`);
+      if (pid) scopeParts.push(`<b style="color: ${A.practiceById(pid)?.color || 'inherit'}">${esc(A.practiceById(pid)?.name || pid)}</b>`);
       if (uk) {
         const u = A.userById(uk);
-        if (u) scopeParts.push(`user <b>${u.display_name || u.user_key}</b>`);
+        if (u) scopeParts.push(`user <b>${esc(u.display_name || u.user_key)}</b>`);
       }
       subtitle.innerHTML = scopeParts.length
         ? `Scoped to ${scopeParts.join(" · ")}. Use the filters to widen or narrow.`
@@ -261,7 +261,7 @@
           ${orgs.map(o => {
             const share = orgTotal ? (o.aic_gross_usd / orgTotal * 100) : 0;
             return `<tr>
-              <td><strong>${o.org}</strong></td>
+              <td><strong>${esc(o.org)}</strong></td>
               <td class="right">${A.fmtInt(o.users)}</td>
               <td class="right">${A.fmtInt(Math.round(o.prus))}</td>
               <td class="right">${A.fmtUsd(o.aic_gross_usd)}</td>
@@ -290,7 +290,7 @@
       document.getElementById("top-drivers-tbl").innerHTML = `
         <thead><tr><th>Rank</th><th>User</th><th class="right">AIC gross</th><th class="right">Share</th></tr></thead>
         <tbody>${(si.top_drivers || []).map(t => `<tr>
-          <td>${t.rank}</td><td>${t.display}</td>
+          <td>${t.rank}</td><td>${esc(t.display)}</td>
           <td class="right">${A.fmtUsd(t.aic_gross)}</td><td class="right">${t.share_pct}%</td>
         </tr>`).join("")}</tbody>
       `;
@@ -332,8 +332,8 @@
         <tbody>${top.map(u => {
           const pr = A.practiceById(u.practice_id) || { pillClass: "pill-slate", name: "—" };
           return `<tr>
-            <td><strong>${u.display_name || u.user_key}</strong></td>
-            <td><span class="pill ${pr.pillClass}">${pr.name}</span></td>
+            <td><strong>${esc(u.display_name || u.user_key)}</strong></td>
+            <td><span class="pill ${pr.pillClass}">${esc(pr.name)}</span></td>
             <td>${(u.vendors || []).map(v => `<span class="pill ${v==='copilot'?'indigo':'magenta'}">${v}</span>`).join("")}</td>
             <td class="right">${A.fmtUsd(u.spend_total)}</td>
           </tr>`;

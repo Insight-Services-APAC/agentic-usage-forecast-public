@@ -18,3 +18,11 @@ param githubAdminToken = readEnvironmentVariable('AEUF_GITHUB_ADMIN_TOKEN', '')
 param useKeyVault = bool(readEnvironmentVariable('AEUF_USE_KEY_VAULT', 'true'))
 param githubEnterpriseSlug = readEnvironmentVariable('AEUF_GITHUB_ENTERPRISE_SLUG', '')
 param nightlySyncEnabled = bool(readEnvironmentVariable('AEUF_NIGHTLY_SYNC_ENABLED', 'false'))
+
+// Secure-by-default. Managed Identity (no ACR admin password / storage key as
+// app secrets) needs the deployer to have Owner/User-Access-Administrator;
+// set AEUF_USE_MANAGED_IDENTITY=false to fall back to Contributor-friendly mode.
+param useManagedIdentity = bool(readEnvironmentVariable('AEUF_USE_MANAGED_IDENTITY', 'true'))
+// Easy Auth on by default (fail-closed). deploy.sh's phased bootstrap overrides
+// this explicitly; set AEUF_ENABLE_AUTH=false only for a deliberate, never-public bootstrap.
+param enableAuth = bool(readEnvironmentVariable('AEUF_ENABLE_AUTH', 'true'))

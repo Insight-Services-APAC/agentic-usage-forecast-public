@@ -6,7 +6,7 @@
 <title>AEUF — Overage</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap">
 <link rel="stylesheet" href="assets/styles.css">
-<script src="https://cdn.plot.ly/plotly-2.27.1.min.js"></script>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js" integrity="sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 </head>
 <body>
   <header id="app-nav"></header>
@@ -129,8 +129,8 @@
             <th class="right">Projected</th><th class="right">% of per-seat share</th></tr></thead>
           <tbody>${drivers.map(d => `
             <tr>
-              <td><strong>${d.who}</strong></td>
-              <td>${d.org || "—"}</td>
+              <td><strong>${esc(d.who)}</strong></td>
+              <td>${esc(d.org || "—")}</td>
               <td class="right">${cr(d.credits)}</td>
               <td class="right">${cr(d.projected)}</td>
               <td class="right">${pct(d.pct_of_seat)}</td>

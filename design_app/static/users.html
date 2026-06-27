@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="assets/styles.css">
-  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" integrity="sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   <style>
     .user-picker {
       position: relative; max-width: 580px;
@@ -254,7 +254,7 @@
         const pr = prOrFallback(u);
         return `<div class="item" data-key="${u.user_key}">
           <div>
-            <div class="nm">${u.display_name}</div>
+            <div class="nm">${esc(u.display_name)}</div>
             <div class="pr">${pr.short} · ${u.vendors.map(v => A.VENDORS[v].short).join(" + ")}${u.plan_cc ? " · " + A.PLANS[u.plan_cc].label : ""}</div>
           </div>
           <div class="sp">${A.fmtUsd(u.spend_total)}</div>
@@ -298,9 +298,9 @@
         <div class="flex gap-4" style="align-items:flex-start;">
           <div class="avatar">${initials}</div>
           <div>
-            <div class="name">${u.display_name}</div>
+            <div class="name">${esc(u.display_name)}</div>
             <div class="meta">
-              <span class="pill ${pr.pillClass}"><span class="dot"></span>${pr.name}</span>
+              <span class="pill ${pr.pillClass}"><span class="dot"></span>${esc(pr.name)}</span>
               ${vendorChips}
               ${planChip}
             </div>
@@ -403,7 +403,7 @@
           agentHost.innerHTML = as.map(a => {
             const pct = (a.spend / totalSpend * 100).toFixed(0);
             return `<div class="row-line">
-              <span class="name">${a.agent_kind || '—'}</span>
+              <span class="name">${esc(a.agent_kind || '—')}</span>
               <span class="meta">${A.fmtInt(a.events)} events</span>
               <span class="val">${A.fmtUsd(a.spend)} <span class="text-xs text-muted">(${pct}%)</span></span>
             </div>`;
@@ -445,7 +445,7 @@
             <div class="ico">${icoMap[s.level] || icoMap.info}</div>
             <div style="flex:1;">
               <div class="head">
-                <span class="title">${s.name} · <span class="text-magenta">${s.headline}</span></span>
+                <span class="title">${esc(s.name)} · <span class="text-magenta">${s.headline}</span></span>
                 <span class="metric-val">${s.metric}</span>
               </div>
               <p class="verdict">${s.verdict}</p>
@@ -567,7 +567,7 @@
       for (const p of A.PRACTICES) {
         const cnt = A.USERS.filter(u => u.practice_id === p.id).length;
         chips.push(`<button data-id="${p.id}" class="${active === p.id ? 'active' : ''}">
-          <span class="swatch" style="background:${p.color}"></span>${p.short || p.name}
+          <span class="swatch" style="background:${p.color}"></span>${esc(p.short || p.name)}
           <span class="scope-amt">${A.fmtInt(cnt)}</span>
         </button>`);
       }

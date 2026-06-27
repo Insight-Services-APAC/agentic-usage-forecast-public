@@ -9,6 +9,7 @@ data.js consumes AEUF_BOOT instead of generating fake data.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -89,9 +90,11 @@ from aeuf.core.store import (
     insert_events,
 )
 from design_app.auth import (  # noqa: E402
+    AeufUser,
     auth_middleware,
     get_user,
     require_admin,
+    visibility,
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -232,11 +235,68 @@ def _build_capabilities_section(conn: duckdb.DuckDBPyConnection) -> list[dict]:
     return out
 
 
+# ── Per-individual data scoping ─────────────────────────────────────────────
+def _anon_key(value: str) -> str:
+    """Stable, non-identifying pseudonym for an out-of-scope user key (which is
+    the canonical_user_key = the person's email when SSO-synced). blake2s is a
+    content hash here, not a security primitive — it only has to be stable +
+    collision-free enough that the client's keyed lookups stay unique."""
+    return "anon:" + hashlib.blake2s(str(value).encode("utf-8"), digest_size=6).hexdigest()
+
+
+def _redact_individuals(
+    rows: list[dict[str, Any]],
+    viewer: AeufUser | None,
+    *,
+    key_field: str,
+    name_fields: tuple[str, ...],
+    practice_field: str | None = None,
+    drop_fields: tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
+    """Redact identity on the rows a viewer may NOT see as named individuals.
+
+    Crucially this preserves array length and every NUMERIC field, so all the
+    client-side aggregates that are derived from these arrays (plan-mix donut,
+    enterprise avg = bill / users.length, per-practice rollup, the forecaster's
+    A.USERS[0] bootstrap) keep working. Only identity (name/email/key) and the
+    per-individual behavioural detail (model/agent split) are stripped for rows
+    outside the caller's scope.
+
+    Scope per `auth.visibility`:  admin -> all visible;  bu_owner -> own practice
+    visible;  viewer / unmapped bu_owner -> only their own row visible.
+    `viewer=None` (tests / internal JSON callers) -> no redaction.
+    """
+    if viewer is None:
+        return rows
+    mode, scope_practice, vemail = visibility(viewer)
+    if mode == "all":
+        return rows
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        r = dict(r)
+        kv = str(r.get(key_field) or "")
+        in_scope = bool(vemail) and kv.lower() == vemail
+        if (not in_scope) and mode == "practice" and practice_field is not None:
+            in_scope = r.get(practice_field) == scope_practice
+        if not in_scope:
+            for nf in name_fields:
+                if nf in r:
+                    r[nf] = "(hidden)"
+            if r.get(key_field):
+                r[key_field] = _anon_key(kv)
+            for df in drop_fields:
+                r.pop(df, None)
+        out.append(r)
+    return out
+
+
 # ── Bootstrap data builder ──────────────────────────────────────────────────
 def build_bootstrap_data(
     period: str | None = None,
     today: date | None = None,
     practice: str | None = None,
+    *,
+    viewer: AeufUser | None = None,
 ) -> dict[str, Any]:
     """Produce the shape that window.AEUF_BOOT needs to satisfy the bundle's JS.
 
@@ -630,11 +690,13 @@ def build_bootstrap_data(
             for r in conn.execute(
                 """
                 SELECT COALESCE(u.display_name, e.actor_id) AS who, e.org,
-                       SUM(CASE WHEN e.unit_type = 'ai-credits' THEN e.quantity_requests ELSE 0 END) AS credits
+                       SUM(CASE WHEN e.unit_type = 'ai-credits' THEN e.quantity_requests ELSE 0 END) AS credits,
+                       COALESCE(LOWER(u.email), u.user_key, e.actor_id) AS canon,
+                       u.practice AS practice
                 FROM events e
                 LEFT JOIN users u ON u.actor_id = e.actor_id AND u.vendor = e.vendor
                 WHERE e.vendor = 'copilot' AND e.event_date BETWEEN ? AND ?
-                GROUP BY 1, 2 HAVING credits > 0
+                GROUP BY 1, 2, 4, 5 HAVING credits > 0
                 ORDER BY credits DESC LIMIT 25
                 """,
                 [_os, _oe],
@@ -644,6 +706,8 @@ def build_bootstrap_data(
                 _drivers.append({
                     "who": r[0], "org": r[1], "credits": _credits, "projected": _proj,
                     "pct_of_seat": (_proj / _per_seat * 100.0) if _per_seat else None,
+                    # private scope fields (stripped before return) — drive per-role redaction
+                    "_canon": r[3], "_practice": r[4],
                 })
         overage = {
             "period": _ov_period,
@@ -694,11 +758,13 @@ def build_bootstrap_data(
             _fb_start, _fb_end = period_bounds(_fc_period)
             _fb_bill = billing_to_dict(compute_bill(conn, period_start=_fb_start, period_end=_fb_end))
             _fb_users = [
-                {"user_key": r[0], "name": r[1], "copilot": float(r[2] or 0), "claude": float(r[3] or 0)}
+                {"user_key": r[0], "name": r[1], "copilot": float(r[2] or 0), "claude": float(r[3] or 0),
+                 "_practice": r[4]}  # private scope field, stripped before return
                 for r in conn.execute(
                     "SELECT canonical_user_key, MAX(display_name) AS nm, "
                     "SUM(CASE WHEN vendor='copilot' THEN native_cost_usd ELSE 0 END) AS cp, "
-                    "SUM(CASE WHEN vendor='claude-code' THEN native_cost_usd ELSE 0 END) AS cc "
+                    "SUM(CASE WHEN vendor='claude-code' THEN native_cost_usd ELSE 0 END) AS cc, "
+                    "MAX(practice) AS practice "
                     "FROM unified_user_costs WHERE event_date BETWEEN ? AND ? "
                     "GROUP BY canonical_user_key HAVING (cp + cc) > 0 ORDER BY (cp + cc) DESC",
                     [_fb_start, _fb_end],
@@ -955,6 +1021,39 @@ def build_bootstrap_data(
                 "aic_gross_usd": round(float(r[3] or 0), 2),
             })
 
+        # ── Per-individual scoping (idor-001/002/003, auth:0003) ─────────────
+        # Redact identity on the per-named-individual arrays for callers who may
+        # not see them. Aggregates (totals, billing, forecast, per-practice
+        # rollup, plan-mix, vendor split, concentration/segments) are NOT touched
+        # — every authenticated role sees them. viewer=None (tests/JSON internal)
+        # is a no-op. Array lengths are preserved so client-side aggregates
+        # derived from these arrays keep working.
+        users = _redact_individuals(
+            users, viewer, key_field="user_key", name_fields=("display_name",),
+            practice_field="practice_slug", drop_fields=("model_split", "agent_split"),
+        )
+        # Org-wide top-spender leaderboard names: a manager must not see the
+        # cross-practice leaderboard by name, so no practice_field here (only the
+        # caller's own row survives for non-admins).
+        spend_insights["top_drivers"] = _redact_individuals(
+            spend_insights.get("top_drivers", []), viewer,
+            key_field="user_key", name_fields=("display",),
+        )
+        overage["drivers"] = _redact_individuals(
+            overage.get("drivers", []), viewer, key_field="_canon",
+            name_fields=("who",), practice_field="_practice",
+        )
+        for _d in overage["drivers"]:
+            _d.pop("_canon", None)
+            _d.pop("_practice", None)
+        if forecast_baseline is not None:
+            forecast_baseline["users"] = _redact_individuals(
+                forecast_baseline.get("users", []), viewer, key_field="user_key",
+                name_fields=("name",), practice_field="_practice",
+            )
+            for _u in forecast_baseline["users"]:
+                _u.pop("_practice", None)
+
         return {
             "practices": practices,
             "totals": {
@@ -1055,28 +1154,39 @@ def _render_page(filename: str, period: str | None = None,
     if not html_path.exists():
         raise HTTPException(404, f"page {filename} not found")
     html = html_path.read_text(encoding="utf-8")
-    boot = build_bootstrap_data(period=period, practice=practice)
-    # User identity for client-side role-aware UI (e.g. hide Admin link from
-    # viewers). The page itself stays ungated — only API endpoints under
-    # /api/admin/* enforce role server-side. This just stops viewers from
-    # clicking a link that would land them on a broken-looking admin page
-    # full of 403 errors.
-    if request is not None:
-        try:
-            user = get_user(request)
-            boot["user"] = {"email": user.email, "is_admin": user.is_admin}
-        except Exception as exc:  # pragma: no cover — defensive
-            log.warning("could not resolve user for bootstrap: %s", exc)
-            boot["user"] = {"email": None, "is_admin": False}
-    else:
-        boot["user"] = {"email": None, "is_admin": False}
+    # Authenticate the caller BEFORE building/serving any data. In production
+    # Easy Auth guarantees a principal; if the app is somehow reached without
+    # one (mis-deploy, direct container hit), get_user raises 401 and we do NOT
+    # fall through to render org data. The 401 propagates to FastAPI verbatim.
+    # (request is None only for unit tests calling _render_page directly.)
+    user = get_user(request) if request is not None else None
+    boot = build_bootstrap_data(period=period, practice=practice, viewer=user)
+    # User identity for client-side role-aware UI (e.g. hide the Admin link from
+    # non-admins). Server-side enforcement still lives on the endpoints; this is
+    # only so the nav doesn't dangle a link to a 403-laden admin page.
+    boot["user"] = (
+        {"email": user.email, "is_admin": user.is_admin}
+        if user is not None else {"email": None, "is_admin": False}
+    )
     version = _asset_version()
+    # Per-response CSP nonce: stamped onto every inline <script> so the strict
+    # CSP (script-src 'self' 'nonce-…' — no 'unsafe-inline', see
+    # SecurityHeadersMiddleware) lets OUR inline scripts run while blocking any
+    # injected ones. Stash it on request.state for the middleware to read.
+    nonce = uuid.uuid4().hex if request is not None else ""
+    if request is not None:
+        request.state.csp_nonce = nonce
+    nonce_attr = f' nonce="{nonce}"' if nonce else ""
+    # Stamp the page's own inline <script> blocks (bare `<script>` — external
+    # `<script src=…>` tags are untouched by this exact-match and run under
+    # script-src 'self').
+    html = html.replace("<script>", f"<script{nonce_attr}>")
     # XSS defence: json.dumps does not escape `/`, so a DB-stored string
     # containing `</script>` would break out of this inline script tag.
     # Replace the close-tag sequence with the JS-equivalent before injection.
     boot_json = json.dumps(boot, default=str).replace("</", "<\\/")
     boot_js = (
-        '<script>'
+        f'<script{nonce_attr}>'
         f'window.AEUF_BOOT = {boot_json};'
         '</script>\n  '
     )
@@ -1142,11 +1252,20 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        # script-src is nonce-based: _render_page stamps the per-response nonce
+        # on every inline <script>, so we DROP 'unsafe-inline' (which would have
+        # neutralised the XSS defence — config-001). 'unsafe-eval' is retained:
+        # Plotly's bundle uses Function()/eval internally. style-src keeps
+        # 'unsafe-inline' (the UI relies on many inline style="" attributes;
+        # style injection is not script execution).
+        nonce = getattr(request.state, "csp_nonce", None)
+        nonce_src = f"'nonce-{nonce}' " if nonce else ""
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; "
-            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.plot.ly; "
-            "style-src 'self' 'unsafe-inline'; "
+            f"script-src 'self' {nonce_src}'unsafe-eval' https://cdn.plot.ly; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src 'self' https://fonts.gstatic.com; "
             "img-src 'self' data:; "
             "connect-src 'self'; "
             "frame-ancestors 'none'; "
@@ -1207,7 +1326,11 @@ def health() -> dict:
             conn.close()
         return {"status": "ok"}
     except Exception as e:
-        return {"status": "starting", "detail": str(e)[:120]}
+        # /health is the one unauthenticated endpoint — do NOT echo the
+        # exception text (it leaked DuckDB internals / paths; config-002).
+        # Log it server-side for operators instead.
+        log.warning("health check failing: %s", e)
+        return {"status": "starting"}
 
 
 @app.on_event("startup")
@@ -1260,6 +1383,56 @@ def _validate_pricing_route(vendor: str, model: str) -> None:
         raise HTTPException(400, "invalid model name")
 
 
+def _upload_cap_bytes(env_var: str, default_mb: int) -> int:
+    """Resolve an upload size cap (in bytes) from an env var, with a default."""
+    try:
+        mb = int(os.environ.get(env_var, default_mb))
+    except (TypeError, ValueError):
+        mb = default_mb
+    return max(1, mb) << 20  # MiB → bytes
+
+
+async def _save_upload_capped(file: UploadFile, target: Path, max_bytes: int) -> int:
+    """Stream an upload to disk WITHOUT buffering the whole body in memory, and
+    enforce a hard byte cap (413 over limit). Byte-counts the actual stream — it
+    never trusts a (spoofable) Content-Length. Returns the bytes written.
+
+    This bounds the unbounded-`file.read()` OOM vector (injection:0002): a
+    multi-GB body no longer lands in RAM before anything checks its size. The
+    cap is intentionally role-tuned by the caller — small for self-service
+    ccusage uploads, larger for the admin-only Copilot enterprise CSV."""
+    total = 0
+    with target.open("wb") as out:
+        while True:
+            chunk = await file.read(1 << 20)  # 1 MiB chunks
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                out.close()
+                target.unlink(missing_ok=True)
+                raise HTTPException(413, f"upload exceeds the {max_bytes >> 20} MB limit")
+            out.write(chunk)
+    return total
+
+
+async def _read_upload_capped(file: UploadFile, max_bytes: int) -> bytes:
+    """Read an upload into memory but enforce a hard byte cap (413 over limit)
+    by counting bytes as they stream — never trusts Content-Length. Used where
+    the payload must be parsed in-memory (ccusage JSON)."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1 << 20)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(413, f"upload exceeds the {max_bytes >> 20} MB limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _safe_upload_target(upload_dir: Path, raw_filename: str | None) -> Path:
     """Resolve `upload_dir / raw_filename` safely against path traversal.
 
@@ -1282,8 +1455,9 @@ async def ingest_copilot(request: Request, file: UploadFile = File(...)) -> dict
     upload_dir = UPLOAD_ROOT / ingest_id
     upload_dir.mkdir(parents=True, exist_ok=True)
     target = _safe_upload_target(upload_dir, file.filename)
-    content = await file.read()
-    target.write_bytes(content)
+    # Admin-only enterprise CSV — generous default cap (real exports are large);
+    # streamed to disk so it never buffers the whole body in RAM (injection:0002).
+    await _save_upload_capped(file, target, _upload_cap_bytes("AEUF_MAX_UPLOAD_MB", 2048))
     started = datetime.now()
     conn = _get_rw_conn()
     try:
@@ -1371,8 +1545,9 @@ async def ingest_ccusage(
     upload_dir = UPLOAD_ROOT / ingest_id
     upload_dir.mkdir(parents=True, exist_ok=True)
     target = _safe_upload_target(upload_dir, file.filename)
-    content = await file.read()
-    target.write_bytes(content)
+    # Self-service path (any authenticated user) — tight cap: a personal ccusage
+    # export is small, so this closes the non-admin upload-DoS (injection:0002).
+    await _save_upload_capped(file, target, _upload_cap_bytes("AEUF_MAX_CCUSAGE_MB", 50))
     started = datetime.now()
     conn = _get_rw_conn()
     try:
@@ -1458,8 +1633,16 @@ async def ingest_ccusage_consolidated(
     actor_id = f"claude-code:_:{email}"
 
     payloads, names = [], []
+    _cc_cap = _upload_cap_bytes("AEUF_MAX_CCUSAGE_MB", 50)
+    _agg_cap = _upload_cap_bytes("AEUF_MAX_CCUSAGE_TOTAL_MB", 200)  # across all files in one request
+    if len(files) > 200:
+        raise HTTPException(413, "too many files in one request (max 200)")
+    _agg_total = 0
     for f in files:
-        raw = await f.read()
+        raw = await _read_upload_capped(f, _cc_cap)  # 413 over the per-file cap
+        _agg_total += len(raw)
+        if _agg_total > _agg_cap:
+            raise HTTPException(413, f"combined upload exceeds the {_agg_cap >> 20} MB limit")
         try:
             payloads.append(json.loads(raw))
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
@@ -1581,16 +1764,20 @@ async def ingest_ccusage_consolidated(
 
 
 @app.get("/api/bootstrap")
-def api_bootstrap(period: str | None = None,
+def api_bootstrap(request: Request, period: str | None = None,
                   practice: str | None = None) -> JSONResponse:
-    """JSON-only data feed (alternative to the in-HTML inline)."""
-    return JSONResponse(build_bootstrap_data(period=period, practice=practice))
+    """JSON-only data feed (alternative to the in-HTML inline). Requires an
+    authenticated principal; per-individual data is scoped to the caller's role
+    (admin: all; manager: own practice; viewer: self) — aggregates are org-wide."""
+    user = get_user(request)  # 401 if no principal — never serve org data anonymously
+    return JSONResponse(build_bootstrap_data(period=period, practice=practice, viewer=user))
 
 
 @app.get("/api/periods")
-def api_periods() -> JSONResponse:
+def api_periods(request: Request) -> JSONResponse:
     """List every billing period (YYYY-MM) with data in the events table.
     Used by the period picker in the global nav."""
+    get_user(request)  # require authentication
     conn = _get_conn()
     try:
         return JSONResponse({"periods": list_periods(conn)})
@@ -1599,10 +1786,12 @@ def api_periods() -> JSONResponse:
 
 
 @app.get("/api/comparison")
-def api_comparison() -> JSONResponse:
+def api_comparison(request: Request) -> JSONResponse:
     """Per-period bill breakdown for the comparison view: every YYYY-MM in
     the data + a totals row. Reuses compute_bill so per-period overrides
-    (consumed_aics_override, etc.) apply."""
+    (consumed_aics_override, etc.) apply. Org-wide billing aggregate — visible
+    to every authenticated role; requires authentication."""
+    get_user(request)  # require authentication (aggregate data → no per-role scoping)
     conn = _get_conn()
     try:
         periods = list_periods(conn)
@@ -1621,7 +1810,7 @@ def api_comparison() -> JSONResponse:
 # ═════════════════════════════════════════════════════════════════════════════
 # Admin API — users / files / pricing
 # ═════════════════════════════════════════════════════════════════════════════
-from pydantic import BaseModel  # noqa: E402
+from pydantic import BaseModel, SecretStr  # noqa: E402
 
 from aeuf.core.normalise import normalise as _normalise_events  # noqa: E402
 from aeuf.core.pricing import ensure_pricing_schema_migration  # noqa: E402
@@ -2228,10 +2417,55 @@ def admin_delete_licence_period(vendor: str, period: str) -> JSONResponse:
 
 
 # ── GitHub SAML identity sync ───────────────────────────────────────────────
+# ── Sync-target authorization (confused-deputy guard, CWE-441) ──────────────
+_SYNC_SLUG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")  # \Z (not $) rejects trailing newline
+
+
+def _validate_sync_slug(slug: str | None) -> str:
+    """Constrain an org/enterprise slug to a safe charset. The slug is
+    interpolated into the GitHub API URL PATH (the host is a fixed constant),
+    so reject anything that could inject path/query segments (`/ ? # %` etc.)."""
+    s = (slug or "").strip()
+    if not _SYNC_SLUG_RE.match(s):
+        raise HTTPException(400, "invalid org/enterprise slug — expected [A-Za-z0-9._-]")
+    return s
+
+
+def _sync_target_allowlist() -> set[str]:
+    raw = os.environ.get("AEUF_GITHUB_ALLOWED_SLUGS", "")
+    allowed = {s.strip().lower() for s in raw.split(",") if s.strip()}
+    ent = (os.environ.get("AEUF_GITHUB_ENTERPRISE_SLUG") or "").strip().lower()
+    if ent:
+        allowed.add(ent)
+    return allowed
+
+
+def _authorize_sync_target(target: str, *, using_env_token: bool) -> None:
+    """Bound the PRIVILEGED env/Key-Vault PAT to configured orgs/enterprises.
+
+    Confused-deputy fix: when the request falls back to the server's own
+    high-privilege credential (no token in the body), the org/enterprise it is
+    aimed at MUST be allowlisted (AEUF_GITHUB_ALLOWED_SLUGS ∪
+    AEUF_GITHUB_ENTERPRISE_SLUG) — otherwise an admin could point the server's
+    PAT at an arbitrary org/enterprise it has no business reading. A request
+    that supplies its OWN token may target anything that token authorizes
+    (the admin's own credential — no privilege escalation through the server).
+    """
+    if not using_env_token:
+        return
+    if target.lower() not in _sync_target_allowlist():
+        raise HTTPException(
+            403,
+            "sync target is not allowlisted for the server credential. Add it to "
+            "AEUF_GITHUB_ALLOWED_SLUGS (or AEUF_GITHUB_ENTERPRISE_SLUG), or supply "
+            "your own token in the request body.",
+        )
+
+
 class IdentitySyncRequest(BaseModel):
-    scope:       str = "org"           # "org" or "enterprise"
-    slug:        str                   # e.g. "acme-apac"
-    token:       str | None = None     # if omitted, falls back to env var
+    scope:       str = "org"             # "org" or "enterprise"
+    slug:        str                     # e.g. "acme-apac"
+    token:       SecretStr | None = None  # if omitted, falls back to env var (masked in logs)
 
 
 @app.post("/api/admin/sync/github-identities", dependencies=[Depends(require_admin)])
@@ -2240,16 +2474,21 @@ def admin_sync_github_identities(request: Request, req: IdentitySyncRequest) -> 
     """Pull (login → SSO email) mappings from GitHub SAML and stamp them on
     the users table. Once synced, the unified_user_costs view treats users
     sharing an email as one person across Copilot + Claude Code."""
-    token = req.token or os.environ.get("AEUF_GITHUB_ADMIN_TOKEN")
+    if req.scope not in ("org", "enterprise"):
+        return JSONResponse({"error": "scope must be 'org' or 'enterprise'"}, status_code=400)
+    slug = _validate_sync_slug(req.slug)
+    body_token = req.token.get_secret_value() if req.token else None
+    token = body_token or os.environ.get("AEUF_GITHUB_ADMIN_TOKEN")
     if not token:
         return JSONResponse(
             {"error": "no token: supply one in the request body or set "
                       "AEUF_GITHUB_ADMIN_TOKEN in the Container App env"},
             status_code=400,
         )
+    _authorize_sync_target(slug, using_env_token=body_token is None)
     conn = _get_rw_conn()
     try:
-        result = sync_github_identities(conn, scope=req.scope, slug=req.slug, token=token)
+        result = sync_github_identities(conn, scope=req.scope, slug=slug, token=token)
     finally:
         conn.close()
     status = 200 if result.get("status") == "success" else 500
@@ -2259,7 +2498,7 @@ def admin_sync_github_identities(request: Request, req: IdentitySyncRequest) -> 
 class CopilotBillingSyncRequest(BaseModel):
     enterprise: str | None = None          # falls back to AEUF_GITHUB_ENTERPRISE_SLUG
     day:        str | None = None          # 'YYYY-MM-DD'; default = yesterday
-    token:      str | None = None          # admin endpoint only; falls back to AEUF_GITHUB_ADMIN_TOKEN
+    token:      SecretStr | None = None    # admin endpoint only; falls back to env (masked in logs)
     sync_licence_count: bool = False        # opt-in: rewrites licenses.yaml (drops comments)
 
 
@@ -2301,11 +2540,14 @@ def admin_sync_copilot_billing(request: Request, req: CopilotBillingSyncRequest)
     GitHub enterprise billing API and upsert it. Token reads from
     AEUF_GITHUB_ADMIN_TOKEN (Key-Vault-backed) unless supplied in the body."""
     enterprise = req.enterprise or os.environ.get("AEUF_GITHUB_ENTERPRISE_SLUG")
-    token = req.token or os.environ.get("AEUF_GITHUB_ADMIN_TOKEN")
+    body_token = req.token.get_secret_value() if req.token else None
+    token = body_token or os.environ.get("AEUF_GITHUB_ADMIN_TOKEN")
     if not enterprise:
         return JSONResponse({"error": "no enterprise: supply 'enterprise' or set AEUF_GITHUB_ENTERPRISE_SLUG"}, status_code=400)
     if not token:
         return JSONResponse({"error": "no token: supply 'token' or set AEUF_GITHUB_ADMIN_TOKEN"}, status_code=400)
+    enterprise = _validate_sync_slug(enterprise)
+    _authorize_sync_target(enterprise, using_env_token=body_token is None)
     try:
         day = _resolve_sync_day(req.day)
     except ValueError:
@@ -2441,8 +2683,8 @@ async def admin_import_identity_csv(
     upload_dir = UPLOAD_ROOT / ingest_id
     upload_dir.mkdir(parents=True, exist_ok=True)
     target = _safe_upload_target(upload_dir, file.filename)
-    content = await file.read()
-    target.write_bytes(content)
+    # Admin-only member CSV (login,email rows) — generous cap, streamed to disk.
+    await _save_upload_capped(file, target, _upload_cap_bytes("AEUF_MAX_UPLOAD_MB", 2048))
     conn = _get_rw_conn()
     try:
         result = sync_identities_from_file(conn, path=target, slug=file.filename or "member-csv-upload")

@@ -52,9 +52,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Entra tenant ID (default: env AEUF_ENTRA_TENANT_ID).",
     )
     parser.add_argument(
-        "--client-secret",
-        default=os.environ.get("AEUF_ENTRA_CLIENT_SECRET"),
-        help="App reg client secret value (default: env AEUF_ENTRA_CLIENT_SECRET).",
+        "--client-secret-file",
+        help="Path to a file containing the app-reg client secret. PREFERRED over "
+        "passing the secret on the command line — a value flag leaks via the process "
+        "list (`ps`), shell history, and CI logs (secret_sprawl:0006). Defaults to "
+        "the env var AEUF_ENTRA_CLIENT_SECRET.",
     )
     parser.add_argument(
         "--dry-run",
@@ -63,12 +65,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    # Resolve the secret from env (default) or a file — never from an argv value.
+    args.client_secret = os.environ.get("AEUF_ENTRA_CLIENT_SECRET")
+    if args.client_secret_file:
+        args.client_secret = Path(args.client_secret_file).read_text(encoding="utf-8").strip()
+
     missing = [
         name
         for name, val in [
             ("--client-id / AEUF_ENTRA_CLIENT_ID", args.client_id),
             ("--tenant / AEUF_ENTRA_TENANT_ID", args.tenant),
-            ("--client-secret / AEUF_ENTRA_CLIENT_SECRET", args.client_secret),
+            ("--client-secret-file / AEUF_ENTRA_CLIENT_SECRET", args.client_secret),
         ]
         if not val
     ]

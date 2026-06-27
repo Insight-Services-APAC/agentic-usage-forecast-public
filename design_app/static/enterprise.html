@@ -10,7 +10,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
 
   <link rel="stylesheet" href="assets/styles.css">
-  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" integrity="sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 </head>
 <body data-screen-label="01 Enterprise Overview">
   <header id="app-nav"></header>
@@ -180,7 +180,7 @@
       const practiceLabel = pid ? A.practiceById(pid).name : "All practices";
 
       document.getElementById("subtitle").innerHTML = pid
-        ? `Cost view scoped to <b style="color: ${A.practiceById(pid).color}">${practiceLabel}</b> — ${s.users.length} users across GitHub Copilot and Claude Code.`
+        ? `Cost view scoped to <b style="color: ${A.practiceById(pid).color}">${esc(practiceLabel)}</b> — ${s.users.length} users across GitHub Copilot and Claude Code.`
         : `Cross-vendor usage across <b>GitHub Copilot</b> and <b>Claude Code</b>, with a single canonical pricebook and one user identity per person.`;
 
       // Period pill — driven by the real data window from /api/bootstrap.totals.
@@ -347,25 +347,36 @@
           topUsersCard.style.display = "";
           const top = (A.USERS || []).slice()
             .sort((a, b) => (b.spend_total || 0) - (a.spend_total || 0)).slice(0, 10);
-          document.getElementById("top-users-table").innerHTML =
+          const topUsersTable = document.getElementById("top-users-table");
+          topUsersTable.innerHTML =
             `<thead><tr><th>User</th><th>Business unit</th><th>Vendors</th><th class="right">Inference cost</th></tr></thead><tbody>`
             + top.map(u => {
                 const pr = A.practiceById(u.practice_id);
                 const href = "users.html?u=" + encodeURIComponent(u.user_key);
-                return `<tr style="cursor:pointer;" onclick="location.href='${href}'">
-                  <td><a href="${href}" style="color:var(--t-primary); font-weight:700; text-decoration:none;">${u.display_name}</a></td>
-                  <td class="text-sm text-muted">${pr ? pr.name : '—'}</td>
+                // data-href + delegated listener (below) instead of inline onclick,
+                // so the nonce-based CSP can drop 'unsafe-inline' for scripts.
+                return `<tr style="cursor:pointer;" data-href="${href}">
+                  <td><a href="${href}" style="color:var(--t-primary); font-weight:700; text-decoration:none;">${esc(u.display_name)}</a></td>
+                  <td class="text-sm text-muted">${pr ? esc(pr.name) : '—'}</td>
                   <td class="text-sm text-muted">${(u.vendors || []).join(' + ')}</td>
                   <td class="right tnum fw-700">${A.fmtUsd(u.spend_total)}</td>
                 </tr>`;
               }).join("") + `</tbody>`;
+          if (!topUsersTable.dataset.rowClick) {
+            topUsersTable.dataset.rowClick = "1";
+            topUsersTable.addEventListener("click", (e) => {
+              if (e.target.closest("a")) return;            // let the <a> navigate
+              const tr = e.target.closest("tr[data-href]");
+              if (tr) location.href = tr.dataset.href;
+            });
+          }
         }
         cardsHost.innerHTML = A.PRACTICE_ROLLUP.map(p => {
           const pct = (p.spend / A.totals.native_usd * 100).toFixed(0);
           return `
           <a class="card" href="practices.html?p=${p.id}" style="display:block; padding:18px 20px; text-decoration:none; border-top: 3px solid ${p.color};">
             <div class="text-xs text-muted" style="text-transform:uppercase; letter-spacing:0.1em; font-weight:600;">${p.short}</div>
-            <div style="font-weight:700; color:var(--t-primary); margin-top:6px; font-size:0.95rem; line-height:1.3;">${p.name}</div>
+            <div style="font-weight:700; color:var(--t-primary); margin-top:6px; font-size:0.95rem; line-height:1.3;">${esc(p.name)}</div>
             <div style="display:flex; align-items:baseline; gap:10px; margin-top:14px;">
               <span style="font-size:1.6rem; font-weight:700; color:${p.color}; letter-spacing:-0.02em;">${A.fmtUsd(p.spend)}</span>
               <span class="text-xs text-muted">${pct}% of total</span>

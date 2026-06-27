@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="assets/styles.css">
-  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" integrity="sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   <style>
     .fc-layout { display: grid; grid-template-columns: 1fr 360px; gap: 24px; align-items: start; }
     @media (max-width: 1180px) { .fc-layout { grid-template-columns: 1fr; } }
@@ -442,7 +442,7 @@
         document.getElementById("user-sub").style.display = "";
         const initials = u.display_name.split(" ").map(s => s[0]).slice(0,2).join("").toUpperCase();
         document.getElementById("user-avatar").textContent = initials;
-        document.getElementById("user-name").innerHTML = `${u.display_name} <span class="pill ${pr.pillClass}" style="margin-left:8px;">${pr.short}</span>`;
+        document.getElementById("user-name").innerHTML = `${esc(u.display_name)} <span class="pill ${pr.pillClass}" style="margin-left:8px;">${pr.short}</span>`;
         const planLabel = (u.plan_cc && A.PLANS[u.plan_cc]) ? A.PLANS[u.plan_cc].label : '—';
         document.getElementById("user-meta").innerHTML = `30-day baseline · Copilot ${A.fmtUsd(b.cp30)} · Claude ${A.fmtUsd(b.cc30)} · Plan ${planLabel}`;
         // recommended chips
@@ -887,7 +887,7 @@
       const sel = document.getElementById("user-select");
       const us = AEUFShell.getPractice() === "all" ? A.USERS : A.USERS.filter(u => u.practice_id === AEUFShell.getPractice());
       sel.innerHTML = us.map(u =>
-        `<option value="${u.user_key}">${u.display_name} · ${A.fmtUsd(u.spend_total)}</option>`).join("");
+        `<option value="${u.user_key}">${esc(u.display_name)} · ${A.fmtUsd(u.spend_total)}</option>`).join("");
       if (!us.find(u => u.user_key === state.userKey)) state.userKey = us[0].user_key;
       sel.value = state.userKey;
     }

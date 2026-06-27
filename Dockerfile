@@ -1,7 +1,10 @@
 # AEUF Cost Forecaster — production container.
 # Single-stage; the install footprint is small enough it doesn't justify a builder
-# stage. python:3.11-slim is ~45 MB; the final image is ~250 MB with pandas/duckdb.
-FROM python:3.14-slim
+# stage. python:3.14-slim is ~50 MB; the final image is ~250 MB with pandas/duckdb.
+# Base image pinned by digest (supply_chain:0004) so the build is reproducible and
+# can't be silently re-pointed by a mutable-tag push. To bump: pull the new
+# python:3.14-slim, read its digest, and update both the tag and the @sha256 here.
+FROM python:3.14-slim@sha256:63a4c7f612a00f92042cbdcc7cdc6a306f38485af0a200b9c89de7d9b1607d15
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -9,6 +12,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 # tini: PID 1 + signal forwarding so SIGTERM from Container Apps shuts uvicorn cleanly.
+# hadolint ignore=DL3008: the base image is digest-pinned above, so the apt package
+# set (incl. tini) is already deterministic for this build — a brittle exact apt
+# version string would just churn on every debian point release of the base.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends tini \
  && rm -rf /var/lib/apt/lists/* \
@@ -22,6 +28,9 @@ WORKDIR /app
 # COPY --chown so each layer is born aeuf-owned; saves a final `chown -R` layer
 # (which would otherwise duplicate every root-owned blob ~30 MB in image size).
 COPY --chown=aeuf:aeuf pyproject.toml /app/
+# README.md is referenced by pyproject `readme = "README.md"`, so hatchling
+# needs it present to build the editable install metadata.
+COPY --chown=aeuf:aeuf README.md /app/
 COPY --chown=aeuf:aeuf src/aeuf/__init__.py /app/src/aeuf/__init__.py
 RUN pip install -e '.[web]'
 

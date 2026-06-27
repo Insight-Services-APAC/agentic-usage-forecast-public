@@ -50,8 +50,10 @@ nohup.out
 # ─── Generated docs / audit screenshots ──────────────────────────────────
 docs/screenshots/audit/
 
-# Local security audit blackboard
+# Local security audit blackboard + deliverables (internal only — never publish;
+# docs/ is the public Pages root + the published mirror, so this MUST be excluded)
 .claude-audit/
+docs/security-audit-output/
 
 # Scratch / drop-in code from external sources we're reading, not shipping
 tmp/

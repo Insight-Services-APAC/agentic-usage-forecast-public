@@ -288,7 +288,20 @@
     return new Set(diagnose(u).filter(s => s.level === "warn" || s.level === "alert").map(s => s.code));
   }
 
+  // HTML-escape for safe interpolation of DB-stored / ingested strings
+  // (display names, user keys, practice/model/org names) into innerHTML
+  // template literals. Element-text + quoted-attribute safe. Do NOT use on
+  // values headed into Plotly trace text/labels (Plotly escapes its own) or
+  // values used as JS object keys / compared with ===. Numbers never need it.
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, c => (
+      { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+    ));
+  }
+  window.esc = esc;
+
   window.AEUF = {
+    esc,
     PRACTICES, VENDORS, PLANS, MODELS, CAPABILITIES, USERS, WEEKS, PRACTICE_ROLLUP, PLAN_MIX,
     OPTIMISATIONS, DETECTIONS, SEVERITIES, UPLOADS, VENDOR_SPLIT, BILLING,
     forecast_baseline: boot.forecast_baseline || null,

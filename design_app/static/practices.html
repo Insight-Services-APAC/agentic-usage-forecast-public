@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="assets/styles.css">
-  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" integrity="sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   <style>
     .prac-tabs {
       display: flex; gap: 8px; flex-wrap: wrap;
@@ -191,7 +191,7 @@
         // surface them as "$0" so the tab still appears.
         const rollSpend = (A.PRACTICE_ROLLUP.find(r => r.id === p.id) || {}).spend || 0;
         return `<button data-id="${p.id}" class="${p.id === activePracticeId ? 'active' : ''}">
-          <span class="swatch" style="background:${p.color}"></span>${p.name}
+          <span class="swatch" style="background:${p.color}"></span>${esc(p.name)}
           <span class="text-muted text-xs" style="margin-left:4px;">${A.fmtUsd(rollSpend)}</span>
         </button>`;
       });
@@ -224,7 +224,7 @@
       const dvAvg = ((avgPerUser - enterpriseAvg) / enterpriseAvg * 100);
       document.getElementById("prac-hero").innerHTML = `
         <div class="ptag" style="color:${p.color}">Practice · ${p.short}</div>
-        <div class="pname">${p.name}</div>
+        <div class="pname">${esc(p.name)}</div>
         <div class="row">
           <div class="stat"><div class="v">${A.fmtUsd(roll.spend)}</div><div class="l">Inference cost</div></div>
           <div class="stat"><div class="v">${pctOfTotal}%</div><div class="l">of enterprise usage</div></div>
@@ -311,7 +311,7 @@
               ? `<span class="pill" style="background:var(--error-lite); color:var(--error);" title="Behavioural triggers to discuss (${[...flags].join(', ')}) — click the name to see the diagnostic">⚠ ${flags.size}</span>`
               : `<span class="pill" style="background:var(--success-lite); color:var(--success);">clean</span>`;
             return `<tr class="user-row">
-              <td><a href="users.html?u=${u.user_key}" class="name" style="text-decoration:none;">${u.display_name}</a></td>
+              <td><a href="users.html?u=${u.user_key}" class="name" style="text-decoration:none;">${esc(u.display_name)}</a></td>
               <td>${vBadges}</td>
               <td>${planChip}</td>
               <td class="right tnum fw-700" style="color:var(--t-primary);">${A.fmtUsd(u.spend_total)}</td>
@@ -332,7 +332,7 @@
           <div class="flex items-center between mb-2">
             <div class="flex items-center gap-2">
               <span class="vsw" style="background:${r.color}"></span>
-              <span style="color:var(--t-primary); font-weight:${isActive?700:600}; font-size: 0.92rem;">${r.name}</span>
+              <span style="color:var(--t-primary); font-weight:${isActive?700:600}; font-size: 0.92rem;">${esc(r.name)}</span>
               ${isActive ? '<span class="pill outline text-xs">selected</span>' : ''}
             </div>
             <div class="tnum text-primary fw-700">${A.fmtUsd(r.spend)}</div>

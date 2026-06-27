@@ -5,9 +5,15 @@ Pulls (login → SSO email) mappings from GitHub's GraphQL API via
 (keyed by GitHub login) to a person's enterprise email — and from there
 to their Claude Code identity.
 
-Works at either ENTERPRISE or ORG scope:
-  - enterprise: needs a PAT with `read:enterprise`
-  - org:        needs a PAT with `admin:org` (or app with equivalent)
+Works at either ENTERPRISE or ORG scope. PREFER ENTERPRISE scope — it is
+read-only and least-privilege:
+  - enterprise: needs a PAT with `read:enterprise` (READ-ONLY — recommended).
+  - org:        GitHub gates org `samlIdentityProvider.externalIdentities`
+                behind `admin:org`; that scope is GitHub's requirement for the
+                read, not an over-ask by this code, but it carries org
+                write/destroy power. If you must use org scope, use a
+                FINE-GRAINED, EXPIRING token scoped to the single org and
+                rotate it. Otherwise use enterprise scope.
 
 The sync writes (login → email) into `users.email`. Downstream the
 `unified_user_costs` view collapses rows sharing an email into one
