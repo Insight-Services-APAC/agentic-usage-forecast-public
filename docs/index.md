@@ -14,7 +14,7 @@ business units, and forecasts forward under tool-mix and optimisation scenarios.
 > issues. **You are responsible for validating that it meets your needs** —
 > especially the billing figures, and especially if you connect it to your
 > GitHub enterprise via a personal access token. See
-> [`SUPPORT.md`](https://github.com/Insight-Services-APAC/aeuf/blob/main/SUPPORT.md).
+> [`SUPPORT.md`](https://github.com/Insight-Services-APAC/agentic-usage-forecast-public/blob/main/SUPPORT.md).
 
 ## What it looks like
 
@@ -50,6 +50,6 @@ the **[configuration reference](CONFIGURATION.md)**.
 
 ## More
 
-- [README](https://github.com/Insight-Services-APAC/aeuf#readme) — quickstart + overview
-- [AGENTS.md](https://github.com/Insight-Services-APAC/aeuf/blob/main/AGENTS.md) — canonical technical reference (schema, adapters, billing, forecast)
-- [Configuration](CONFIGURATION.md) · [Deploy to Azure](DEPLOY-AZURE.md) · [Support](https://github.com/Insight-Services-APAC/aeuf/blob/main/SUPPORT.md)
+- [README](https://github.com/Insight-Services-APAC/agentic-usage-forecast-public#readme) — quickstart + overview
+- [AGENTS.md](https://github.com/Insight-Services-APAC/agentic-usage-forecast-public/blob/main/AGENTS.md) — canonical technical reference (schema, adapters, billing, forecast)
+- [Configuration](CONFIGURATION.md) · [Deploy to Azure](DEPLOY-AZURE.md) · [Support](https://github.com/Insight-Services-APAC/agentic-usage-forecast-public/blob/main/SUPPORT.md)
