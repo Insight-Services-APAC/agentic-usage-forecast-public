@@ -18,18 +18,23 @@ must call `invalidate_cache()` to keep replicas consistent within the
 single-replica deployment topology. The cache is intentionally simple — we
 don't try to cross-replica invalidate because the Container App is
 configured with `minReplicas=1, maxReplicas=1` (DuckDB single-writer).
+
+The store is a thin wrapper over `aeuf.core._editable_mapping.MappingTable`
+(shared with `department_to_practice`); this module keeps the historical
+module-level function names as shims because admin endpoints + tests import
+them by name. `load_mapping` here has the read-only `AEUF_DB` fallback
+(`readonly_fallback=True`) for the conn-free request hot path.
 """
 from __future__ import annotations
 
-import csv
-import os
-import threading
-from pathlib import Path
 from typing import TYPE_CHECKING
 
+from aeuf.core._editable_mapping import MappingTable
 from aeuf.core.identity import normalise_email as _normalise_email
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     import duckdb
 
 
@@ -50,29 +55,25 @@ def bu_role_mapping_ddl(table: str = "bu_role_mapping") -> str:
     )
 
 
+_table = MappingTable(
+    table="bu_role_mapping",
+    key_column="email_lower",
+    display_column="email",
+    value_column="practice",
+    normalise_key=_normalise_email,
+    seed_env_var="AEUF_BU_ROLE_MAPPING_SEED_CSV",
+    seed_default_path="data/bu_role_mapping.csv",
+    readonly_fallback=True,
+)
+
+
 def _seed_from_csv(conn: duckdb.DuckDBPyConnection, csv_path: Path) -> int:
     """Read a `email,practice` CSV and insert rows into bu_role_mapping.
 
     Only called when the table is freshly created (no existing rows). Returns
     the number of rows inserted. Empty CSV / missing CSV → 0 rows.
     """
-    if not csv_path.exists():
-        return 0
-    rows: list[tuple[str, str, str]] = []
-    with open(csv_path, encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            email = _normalise_email(row.get("email"))
-            practice = (row.get("practice") or "").strip().lower()
-            if email and practice:
-                rows.append((email, row.get("email") or email, practice))
-    if not rows:
-        return 0
-    conn.executemany(
-        "INSERT INTO bu_role_mapping (email_lower, email, practice) VALUES (?, ?, ?) "
-        "ON CONFLICT DO NOTHING",
-        rows,
-    )
-    return len(rows)
+    return _table.seed_from_csv(conn, csv_path)
 
 
 def ensure_bu_role_mapping_schema(conn: duckdb.DuckDBPyConnection) -> None:
@@ -83,17 +84,7 @@ def ensure_bu_role_mapping_schema(conn: duckdb.DuckDBPyConnection) -> None:
     rows the seed step is a no-op. After the first deploy the env var can
     be removed; the CSV can be deleted from the image.
     """
-    conn.execute(bu_role_mapping_ddl())
-    existing = conn.execute("SELECT COUNT(*) FROM bu_role_mapping").fetchone()[0]
-    if existing > 0:
-        return
-    seed_path = Path(os.environ.get("AEUF_BU_ROLE_MAPPING_SEED_CSV", "data/bu_role_mapping.csv"))
-    _seed_from_csv(conn, seed_path)
-
-
-# ── In-process cache ─────────────────────────────────────────────────────────
-_cache_lock = threading.Lock()
-_cache: dict[str, str] | None = None
+    _table.ensure_schema(conn)
 
 
 def invalidate_cache() -> None:
@@ -102,9 +93,7 @@ def invalidate_cache() -> None:
     Called by every mutating admin endpoint (create / update / delete) right
     after the DB write commits. Safe to call from any thread; idempotent.
     """
-    global _cache
-    with _cache_lock:
-        _cache = None
+    _table.invalidate_cache()
 
 
 def load_mapping(
@@ -122,43 +111,14 @@ def load_mapping(
     this function only ever reads.
 
     The whole miss-fill happens under the lock so a burst of cold readers
-    coalesces into one DB roundtrip rather than N. Lock is held for the
-    duration of the read (~5ms typical), acceptable on a single-replica
-    deployment topology (see module docstring).
+    coalesces into one DB roundtrip rather than N.
     """
-    global _cache
-    with _cache_lock:
-        if _cache is not None:
-            return _cache
-        own_conn = False
-        if conn is None:
-            db_path = Path(os.environ.get("AEUF_DB", "data/events.duckdb"))
-            if not db_path.exists():
-                return {}
-            import duckdb as _duckdb
-            conn = _duckdb.connect(str(db_path), read_only=True)
-            own_conn = True
-        try:
-            rows = conn.execute(
-                "SELECT email_lower, practice FROM bu_role_mapping"
-            ).fetchall()
-        finally:
-            if own_conn:
-                conn.close()
-        _cache = {r[0]: r[1] for r in rows}
-        return _cache
+    return _table.load_mapping(conn)
 
 
 def list_mappings(conn: duckdb.DuckDBPyConnection) -> list[dict]:
     """Admin-UI shape: full rows with original-case email + timestamps."""
-    rows = conn.execute(
-        "SELECT email, practice, created_at, updated_at "
-        "FROM bu_role_mapping ORDER BY email"
-    ).fetchall()
-    return [
-        {"email": r[0], "practice": r[1], "created_at": r[2], "updated_at": r[3]}
-        for r in rows
-    ]
+    return _table.list_mappings(conn)
 
 
 def upsert_mapping(
@@ -166,37 +126,10 @@ def upsert_mapping(
 ) -> None:
     """Insert or overwrite one row. Normalises the email on the PK while
     preserving the supplied casing for display."""
-    email_lower = _normalise_email(email)
-    if not email_lower or not practice.strip():
-        raise ValueError("email and practice are required")
-    # EXCLUDED.updated_at references the timestamp we just put in the INSERT
-    # VALUES, so the same wall-clock value covers both insert-new and update.
-    # DuckDB's parser reads bare `CURRENT_TIMESTAMP` in DO UPDATE SET as a
-    # column reference (not the function), hence the EXCLUDED.* round-trip.
-    conn.execute(
-        "INSERT INTO bu_role_mapping (email_lower, email, practice, updated_at) "
-        "VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
-        "ON CONFLICT (email_lower) DO UPDATE SET "
-        "  email = EXCLUDED.email, practice = EXCLUDED.practice, "
-        "  updated_at = EXCLUDED.updated_at",
-        [email_lower, email.strip(), practice.strip().lower()],
-    )
-    invalidate_cache()
+    _table.upsert_mapping(conn, email, practice)
 
 
 def delete_mapping(conn: duckdb.DuckDBPyConnection, email: str) -> int:
     """Delete by email (case-insensitive). Returns the number of rows removed
     (0 or 1)."""
-    email_lower = _normalise_email(email)
-    if not email_lower:
-        return 0
-    before = conn.execute(
-        "SELECT COUNT(*) FROM bu_role_mapping WHERE email_lower = ?",
-        [email_lower],
-    ).fetchone()[0]
-    conn.execute(
-        "DELETE FROM bu_role_mapping WHERE email_lower = ?",
-        [email_lower],
-    )
-    invalidate_cache()
-    return before
+    return _table.delete_mapping(conn, email)

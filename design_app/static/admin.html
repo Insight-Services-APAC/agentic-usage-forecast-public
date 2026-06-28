@@ -496,19 +496,36 @@
           <div>
             <h2>Business units</h2>
             <div class="text-xs text-muted mt-2">
-              The business unit catalogue. Set <code>manager_email</code> on each
-              business unit — the Graph business-unit sync walks each user's manager
-              chain and matches against these leader emails to attribute
-              users to their business unit automatically. Business units themselves
-              are seeded from <code>data/practices.csv</code>; this tab
-              edits the manager link only.
+              The business unit catalogue. You can create, edit, and delete
+              business units right here — use the form below to add one during
+              new-org onboarding, or edit a row's display name / colour and
+              <strong>Save</strong>. Each row's manager emails (one per line)
+              drive the Graph business-unit sync, which walks every user's
+              manager chain and matches against these leader emails to attribute
+              users to their business unit automatically. <strong>Delete</strong>
+              is blocked while any user is still assigned to the business unit —
+              reassign those users (Users tab) first. Business units can also be
+              seeded in bulk from <code>data/practices.csv</code> on first run.
             </div>
           </div>
         </div>
+
+        <!-- Add-business-unit form. Slug is immutable once created (it is the
+             key users.practice points at), so it's only settable here. -->
+        <div class="admin-toolbar" style="margin-top: 12px; flex-wrap: wrap; gap: 8px;">
+          <input class="input" id="prac-new-slug" placeholder="slug (e.g. data-and-ai)"
+            style="min-width: 200px; font-family:'Cascadia Code',monospace;" maxlength="50">
+          <input class="input" id="prac-new-display" placeholder="display name (e.g. Data &amp; AI)"
+            style="min-width: 220px;">
+          <input class="input" id="prac-new-colour" type="color" value="#6366f1"
+            title="Chart colour" style="max-width: 56px; padding: 2px; min-width: 56px;">
+          <button class="btn btn-primary" id="prac-add-btn">Add business unit</button>
+        </div>
+
         <div class="table-scroll" style="overflow-x: auto; margin-top: 12px;">
           <table class="tbl" id="practices-table">
             <thead><tr>
-              <th>Slug</th><th>Display name</th><th>Manager email</th><th></th>
+              <th>Slug</th><th>Display name</th><th>Colour</th><th>Manager emails</th><th></th>
             </tr></thead>
             <tbody></tbody>
           </table>
@@ -1453,56 +1470,154 @@
       }
     });
 
-    // ── Practices CRUD — multi-manager list editor ──────────────────────
-    // Renders each business unit as a row with a textarea (one email per line)
-    // and a Save button. Save sends the full list via PUT — backend does
-    // atomic replace + dedup + normalisation.
+    // ── Business-unit CRUD — create / edit / delete ─────────────────────
+    // Each row is editable: display name + colour are inputs, managers are a
+    // textarea (one email per line). Per-row Save sends display_name/colour
+    // via PATCH and the full managers list via PUT. Delete is guarded by the
+    // backend (409 + message when users are still assigned). The Add form
+    // above the table POSTs a new business unit. All wiring is delegated
+    // addEventListener — no inline on*= handlers (nonce CSP).
     async function loadPractices() {
       const data = await fetch('/api/admin/practices').then(r => r.json());
       const tbody = document.querySelector('#practices-table tbody');
       tbody.innerHTML = (data.practices || []).map(p => `
         <tr data-slug="${esc(p.slug)}">
           <td style="vertical-align:top;padding-top:10px;"><code style="font-size:0.82rem;">${esc(p.slug)}</code></td>
-          <td style="vertical-align:top;padding-top:10px;">${esc(p.display_name)}</td>
+          <td style="vertical-align:top;padding-top:8px;">
+            <input class="input" data-prac-display value="${esc(p.display_name)}" style="min-width:180px;">
+          </td>
+          <td style="vertical-align:top;padding-top:8px;">
+            <input class="input" data-prac-colour type="color" value="${esc(p.colour || '#6366f1')}"
+              title="Chart colour" style="max-width:56px;min-width:56px;padding:2px;">
+          </td>
           <td>
             <textarea class="input" data-prac-mgrs rows="${Math.max(2, (p.managers || []).length + 1)}"
               style="font-size:0.82rem;padding:6px 8px;min-width:280px;font-family:'Cascadia Code',monospace;"
               placeholder="one email per line, e.g.&#10;sandra@example.com&#10;lesley@example.com">${esc((p.managers || []).join('\n'))}</textarea>
             <div class="text-xs text-muted" style="margin-top:3px;">${(p.managers || []).length} manager${(p.managers || []).length !== 1 ? 's' : ''}</div>
           </td>
-          <td style="vertical-align:top;padding-top:10px;"><button class="btn btn-ghost btn-sm" data-prac-save>Save</button></td>
-        </tr>`).join('') || `<tr><td colspan="4" class="text-muted text-sm" style="padding:18px;text-align:center;">No business units yet. They're seeded from data/practices.csv on first run — see the Setup tab.</td></tr>`;
-
-      tbody.querySelectorAll('[data-prac-save]').forEach(btn => {
-        btn.addEventListener('click', async () => {
-          const tr = btn.closest('tr');
-          const slug = tr.dataset.slug;
-          const raw = tr.querySelector('[data-prac-mgrs]').value;
-          // Split on newlines + commas + semicolons, trim, drop empties.
-          // Backend dedups + lowercases; we just send the user's intent.
-          const emails = raw.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
-          const out = document.getElementById('practices-result');
-          btn.disabled = true;
-          try {
-            const r = await fetch('/api/admin/practices/' + encodeURIComponent(slug) + '/managers', {
-              method: 'PUT', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ emails }),
-            });
-            const j = await r.json();
-            if (r.ok) {
-              const n = (j.managers || []).length;
-              out.innerHTML = `<span style="color:var(--success);">✓ ${esc(slug)}: ${n} manager${n !== 1 ? 's' : ''} saved</span>`;
-              toast('Saved');
-              loadPractices();  // re-render to show normalised values
-            } else {
-              out.innerHTML = `<span style="color:var(--error);">✗ ${esc(j.detail || 'save failed')}</span>`;
-            }
-          } finally {
-            btn.disabled = false;
-          }
-        });
-      });
+          <td style="vertical-align:top;padding-top:8px;white-space:nowrap;">
+            <button class="btn btn-ghost btn-sm" data-prac-save>Save</button>
+            <button class="btn btn-ghost btn-sm" data-prac-delete style="color:var(--error);">Delete</button>
+          </td>
+        </tr>`).join('') || `<tr><td colspan="5" class="text-muted text-sm" style="padding:18px;text-align:center;">No business units yet. Add one with the form above, or seed in bulk from data/practices.csv on first run.</td></tr>`;
     }
+
+    // Delegated handlers for the practices table + Add form. Attached once at
+    // load; survive every loadPractices() re-render because they listen on the
+    // stable table/button elements, not the regenerated rows.
+    (function wirePractices() {
+      const tbody = document.querySelector('#practices-table tbody');
+      const out = () => document.getElementById('practices-result');
+
+      tbody.addEventListener('click', async (e) => {
+        const saveBtn = e.target.closest('[data-prac-save]');
+        const delBtn = e.target.closest('[data-prac-delete]');
+        if (saveBtn) return savePractice(saveBtn);
+        if (delBtn) return deletePractice(delBtn);
+      });
+
+      async function savePractice(btn) {
+        const tr = btn.closest('tr');
+        const slug = tr.dataset.slug;
+        const display_name = tr.querySelector('[data-prac-display]').value.trim();
+        const colour = tr.querySelector('[data-prac-colour]').value;
+        const raw = tr.querySelector('[data-prac-mgrs]').value;
+        const emails = raw.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+        btn.disabled = true;
+        try {
+          // 1) PATCH display name + colour.
+          const rp = await fetch('/api/admin/practices/' + encodeURIComponent(slug), {
+            method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ display_name, colour }),
+          });
+          const jp = await rp.json();
+          if (!rp.ok) {
+            out().innerHTML = `<span style="color:var(--error);">✗ ${esc(jp.detail || 'save failed')}</span>`;
+            toast(jp.detail || 'Save failed', 'error');
+            return;
+          }
+          // 2) PUT the full managers list (atomic replace).
+          const rm = await fetch('/api/admin/practices/' + encodeURIComponent(slug) + '/managers', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ emails }),
+          });
+          const jm = await rm.json();
+          if (!rm.ok) {
+            out().innerHTML = `<span style="color:var(--error);">✗ ${esc(jm.detail || 'manager save failed')}</span>`;
+            toast(jm.detail || 'Manager save failed', 'error');
+            return;
+          }
+          const n = (jm.managers || []).length;
+          out().innerHTML = `<span style="color:var(--success);">✓ ${esc(slug)} saved (${n} manager${n !== 1 ? 's' : ''})</span>`;
+          toast('Saved');
+          loadPractices();  // re-render to show normalised values
+        } finally {
+          btn.disabled = false;
+        }
+      }
+
+      async function deletePractice(btn) {
+        const tr = btn.closest('tr');
+        const slug = tr.dataset.slug;
+        if (!confirm(`Delete business unit "${slug}"? This cannot be undone.`)) return;
+        btn.disabled = true;
+        try {
+          const r = await fetch('/api/admin/practices/' + encodeURIComponent(slug), {
+            method: 'DELETE',
+          });
+          const j = await r.json();
+          if (r.ok) {
+            out().innerHTML = `<span style="color:var(--success);">✓ Deleted ${esc(slug)}</span>`;
+            toast('Deleted');
+            loadPractices();
+          } else if (r.status === 409 && j.error === 'in_use') {
+            // Delete-guard: users still assigned. Surface the backend message.
+            out().innerHTML = `<span style="color:var(--error);">✗ ${esc(j.message)}</span>`;
+            toast(j.message, 'error');
+          } else {
+            out().innerHTML = `<span style="color:var(--error);">✗ ${esc(j.detail || j.message || 'delete failed')}</span>`;
+            toast(j.detail || j.message || 'Delete failed', 'error');
+          }
+        } finally {
+          btn.disabled = false;
+        }
+      }
+
+      document.getElementById('prac-add-btn').addEventListener('click', async () => {
+        const slugEl = document.getElementById('prac-new-slug');
+        const displayEl = document.getElementById('prac-new-display');
+        const colourEl = document.getElementById('prac-new-colour');
+        const slug = slugEl.value.trim().toLowerCase();
+        const display_name = displayEl.value.trim();
+        const colour = colourEl.value;
+        if (!slug || !display_name) {
+          toast('Slug and display name are both required', 'error');
+          return;
+        }
+        const btn = document.getElementById('prac-add-btn');
+        btn.disabled = true;
+        try {
+          const r = await fetch('/api/admin/practices', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ slug, display_name, colour }),
+          });
+          const j = await r.json();
+          if (r.ok) {
+            out().innerHTML = `<span style="color:var(--success);">✓ Created ${esc(j.created)}</span>`;
+            toast('Business unit created');
+            slugEl.value = ''; displayEl.value = '';
+            loadPractices();
+          } else {
+            // 400 (bad slug / empty name) or 409 (duplicate) → FastAPI {detail}.
+            out().innerHTML = `<span style="color:var(--error);">✗ ${esc(j.detail || 'create failed')}</span>`;
+            toast(j.detail || 'Create failed', 'error');
+          }
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    })();
 
     // Populate practice filter dropdown from bootstrap data
     function populatePracticeFilter() {

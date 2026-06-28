@@ -333,6 +333,99 @@
     return VENDORS[vendor]?.[short ? "short" : "label"] ?? vendor;
   }
 
+  // ── Metric card builder (P7 dedup) ──────────────────────────────────────
+  // Canonical superset of the near-identical metric-card builders that lived
+  // inline on enterprise.html (`metricCard` — the superset, with icon/mod/
+  // deltaPct/tooltip), practices.html (`metric` — icon-tint side effect) and
+  // users.html (`metric` — level mods). The UNION icon dictionary lives here
+  // once. enterprise's superset behaviour is canonical, so enterprise + users
+  // call sites render byte-identically through this helper.
+  //
+  // Options:
+  //   label, value, sub  — text content (already escaped by the caller where
+  //                        it carries DB-stored strings).
+  //   icon               — key into the union dictionary below; unknown → no icon.
+  //   mod                — card modifier. "brand" → .brand; the level mods
+  //                        "alert"/"warn"/"ok" → .metric-alert/.metric-warn/.metric-ok
+  //                        (users.html semantics); anything else passes through
+  //                        as a literal class (enterprise.html semantics, which
+  //                        only ever passes "brand"/null).
+  //   deltaPct           — when a number, replaces `sub` with the ▲/▼ delta row.
+  //   tooltip            — when set, a `title=""` attr on the card (quote-escaped).
+  //   iconStyle          — inline style on the .ico span. Carries practices.html's
+  //                        icon-tint side effect so the helper is a genuine
+  //                        superset; when omitted, no `style` attr is emitted
+  //                        (matching enterprise/users output exactly).
+  const _METRIC_ICONS = {
+    users:   `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
+    dollar:  `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>`,
+    scale:   `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6l9-3 9 3M3 6v12l9 3 9-3V6M3 6l9 3 9-3M12 9v12"/></svg>`,
+    trend:   `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>`,
+    zap:     `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
+    brain:   `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.5 2a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 1 5 3 3 0 0 0 4 4 3 3 0 0 0 5 0 3 3 0 0 0 4-4 3 3 0 0 0 1-5 3 3 0 0 0-2-5 3 3 0 0 0-3-3 3 3 0 0 0-5 0z"/></svg>`,
+    layers:  `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>`,
+    // From practices.html — included so the dictionary is a true union, even
+    // though practices stays on its inline builder (see data.js / the P7 notes).
+    copilot: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="9" cy="11" r="1.5" fill="currentColor"/><circle cx="15" cy="11" r="1.5" fill="currentColor"/></svg>`,
+    cc:      `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>`,
+  };
+  const _METRIC_MOD_CLASS = { alert: "metric-alert", warn: "metric-warn", ok: "metric-ok", brand: "brand" };
+  function metricCard({ label, value, sub, icon, mod, deltaPct, tooltip, iconStyle } = {}) {
+    const modClass = mod ? (_METRIC_MOD_CLASS[mod] || mod) : "";
+    let subEl = `<div class="sub">${sub}</div>`;
+    if (typeof deltaPct === "number") {
+      const cls = deltaPct >= 0 ? "delta-up" : "delta-down";
+      const arrow = deltaPct >= 0 ? "▲" : "▼";
+      subEl = `<div class="sub ${cls}"><span>${arrow}</span><span>${Math.abs(deltaPct).toFixed(1)}%</span><span style="color:var(--t-muted);">vs previous week</span></div>`;
+    }
+    const tipAttr = tooltip ? ` title="${tooltip.replace(/"/g, "&quot;")}"` : "";
+    const styleAttr = iconStyle ? ` style="${iconStyle}"` : "";
+    return `<div class="card metric ${modClass}"${tipAttr}>
+        <div class="label"><span class="ico"${styleAttr}>${_METRIC_ICONS[icon] || ""}</span><span>${label}</span></div>
+        <div class="value">${value}</div>
+        ${subEl}
+      </div>`;
+  }
+
+  // ── BU scope-chip row (P8 dedup, also closes an XSS gap) ────────────────
+  // Canonical builder for the business-unit scope-chip row shared by
+  // users.html and forecaster.html (their templates were char-identical save
+  // for the amount metric). Renders an "All business units" chip + one chip
+  // per practice (swatch + name + an amount badge) wired to a click handler.
+  //
+  //   host      — the .prac-scope-tabs container element.
+  //   amount    — practice => string; the per-BU amount badge (each page
+  //               supplies its own metric: USD spend / user count / rollup).
+  //   active    — current practice value; drives the .active class.
+  //   onPick    — id => void click handler (e.g. AEUFShell.setPractice).
+  //   allLabel  — the "all" chip label (default "All business units").
+  //   allAmount — the "all" chip amount badge string.
+  //
+  // SECURITY: the BU name is escaped with esc() here. forecaster.html
+  // previously interpolated p.short || p.name un-escaped — a latent
+  // stored-XSS-consistency gap (practices/users already escaped). Standardising
+  // on esc() in the one helper CLOSES that gap; it's a no-op where the name is
+  // already plain text.
+  function renderScopeChips(host, { amount, active, onPick, allLabel = "All business units", allAmount } = {}) {
+    if (!host) return;
+    const chips = [
+      `<button data-id="all" class="${active === 'all' ? 'active' : ''}">
+          <span class="swatch" style="background: var(--grad-brand-135);"></span>${allLabel}
+          <span class="scope-amt">${allAmount}</span>
+        </button>`
+    ];
+    for (const p of PRACTICES) {
+      chips.push(`<button data-id="${p.id}" class="${active === p.id ? 'active' : ''}">
+          <span class="swatch" style="background:${p.color}"></span>${esc(p.short || p.name)}
+          <span class="scope-amt">${amount ? amount(p) : ""}</span>
+        </button>`);
+    }
+    host.innerHTML = chips.join("");
+    host.querySelectorAll("button").forEach(b => {
+      b.addEventListener("click", () => { if (onPick) onPick(b.dataset.id); });
+    });
+  }
+
   // Whether this deployment has any Claude-Code usage in scope. Copilot-only
   // deployments (no ccusage uploaded) use this to hide Claude-specific UI.
   const HAS_CLAUDE =
@@ -348,7 +441,7 @@
     BOOT: { data_freshness: FRESHNESS, period: PERIOD },
     totals,
     fmtUsd, fmtInt, fmtPct, fmtTokens, fmtDateAU, fmtPeriodRange, fmtMonth,
-    vendorSwatch, vendorLabel,
+    vendorSwatch, vendorLabel, metricCard, renderScopeChips,
     practiceById, userById, userModelSplit, userAgentSplit, userVendorSplit, userDaily,
     practiceWeekly, diagnose, recommendedCodes,
   };

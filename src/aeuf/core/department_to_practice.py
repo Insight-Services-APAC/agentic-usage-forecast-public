@@ -17,16 +17,22 @@ slugified fallback against the set of distinct practice slugs already
 present in the mapping. The (b) layer means a new department string close
 to one we've seen can sometimes auto-match; admin extends the table to
 make matches explicit.
+
+The store is a thin wrapper over `aeuf.core._editable_mapping.MappingTable`
+(shared with `bu_role_mapping`); this module keeps the historical
+module-level function names as shims because admin endpoints + tests import
+them by name. Unlike `bu_role_mapping`, `load_mapping` here always receives
+a conn (`readonly_fallback=False`).
 """
 from __future__ import annotations
 
-import csv
-import os
-import threading
-from pathlib import Path
 from typing import TYPE_CHECKING
 
+from aeuf.core._editable_mapping import MappingTable
+
 if TYPE_CHECKING:
+    from pathlib import Path
+
     import duckdb
 
 
@@ -47,24 +53,20 @@ def _normalise_department(value: str | None) -> str:
     return (value or "").strip().lower()
 
 
+_table = MappingTable(
+    table="department_to_practice",
+    key_column="department_lower",
+    display_column="department",
+    value_column="practice_slug",
+    normalise_key=_normalise_department,
+    seed_env_var="AEUF_DEPT_PRACTICE_SEED_CSV",
+    seed_default_path="data/department_to_practice.csv",
+    readonly_fallback=False,
+)
+
+
 def _seed_from_csv(conn: duckdb.DuckDBPyConnection, csv_path: Path) -> int:
-    if not csv_path.exists():
-        return 0
-    rows: list[tuple[str, str, str]] = []
-    with open(csv_path, encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            dept_norm = _normalise_department(row.get("department"))
-            slug = (row.get("practice_slug") or "").strip().lower()
-            if dept_norm and slug:
-                rows.append((dept_norm, row.get("department") or dept_norm, slug))
-    if not rows:
-        return 0
-    conn.executemany(
-        "INSERT INTO department_to_practice (department_lower, department, practice_slug) "
-        "VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-        rows,
-    )
-    return len(rows)
+    return _table.seed_from_csv(conn, csv_path)
 
 
 def ensure_department_to_practice_schema(conn: duckdb.DuckDBPyConnection) -> None:
@@ -74,30 +76,11 @@ def ensure_department_to_practice_schema(conn: duckdb.DuckDBPyConnection) -> Non
     `data/department_to_practice.csv`). Same idempotency contract as
     `bu_role_mapping`: never re-seeds once the table has rows.
     """
-    conn.execute(department_to_practice_ddl())
-    existing = conn.execute(
-        "SELECT COUNT(*) FROM department_to_practice"
-    ).fetchone()[0]
-    if existing > 0:
-        return
-    seed_path = Path(
-        os.environ.get(
-            "AEUF_DEPT_PRACTICE_SEED_CSV",
-            "data/department_to_practice.csv",
-        )
-    )
-    _seed_from_csv(conn, seed_path)
-
-
-# ── In-process cache ─────────────────────────────────────────────────────────
-_cache_lock = threading.Lock()
-_cache: dict[str, str] | None = None
+    _table.ensure_schema(conn)
 
 
 def invalidate_cache() -> None:
-    global _cache
-    with _cache_lock:
-        _cache = None
+    _table.invalidate_cache()
 
 
 def load_mapping(conn: duckdb.DuckDBPyConnection) -> dict[str, str]:
@@ -108,64 +91,18 @@ def load_mapping(conn: duckdb.DuckDBPyConnection) -> dict[str, str]:
     cache miss-fill is atomic under the lock so concurrent cold readers
     coalesce into one DB roundtrip.
     """
-    global _cache
-    with _cache_lock:
-        if _cache is not None:
-            return _cache
-        rows = conn.execute(
-            "SELECT department_lower, practice_slug FROM department_to_practice"
-        ).fetchall()
-        _cache = {r[0]: r[1] for r in rows}
-        return _cache
+    return _table.load_mapping(conn)
 
 
 def list_mappings(conn: duckdb.DuckDBPyConnection) -> list[dict]:
-    rows = conn.execute(
-        "SELECT department, practice_slug, created_at, updated_at "
-        "FROM department_to_practice ORDER BY department"
-    ).fetchall()
-    return [
-        {
-            "department": r[0],
-            "practice_slug": r[1],
-            "created_at": r[2],
-            "updated_at": r[3],
-        }
-        for r in rows
-    ]
+    return _table.list_mappings(conn)
 
 
 def upsert_mapping(
     conn: duckdb.DuckDBPyConnection, department: str, practice_slug: str
 ) -> None:
-    dept_norm = _normalise_department(department)
-    if not dept_norm or not practice_slug.strip():
-        raise ValueError("department and practice_slug are required")
-    # EXCLUDED.updated_at on the right-hand side, not bare CURRENT_TIMESTAMP —
-    # DuckDB's UPDATE SET parser treats unqualified identifiers as column refs.
-    conn.execute(
-        "INSERT INTO department_to_practice (department_lower, department, practice_slug, updated_at) "
-        "VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
-        "ON CONFLICT (department_lower) DO UPDATE SET "
-        "  department = EXCLUDED.department, "
-        "  practice_slug = EXCLUDED.practice_slug, "
-        "  updated_at = EXCLUDED.updated_at",
-        [dept_norm, department.strip(), practice_slug.strip().lower()],
-    )
-    invalidate_cache()
+    _table.upsert_mapping(conn, department, practice_slug)
 
 
 def delete_mapping(conn: duckdb.DuckDBPyConnection, department: str) -> int:
-    dept_norm = _normalise_department(department)
-    if not dept_norm:
-        return 0
-    before = conn.execute(
-        "SELECT COUNT(*) FROM department_to_practice WHERE department_lower = ?",
-        [dept_norm],
-    ).fetchone()[0]
-    conn.execute(
-        "DELETE FROM department_to_practice WHERE department_lower = ?",
-        [dept_norm],
-    )
-    invalidate_cache()
-    return before
+    return _table.delete_mapping(conn, department)

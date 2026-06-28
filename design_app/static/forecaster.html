@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="assets/styles.css">
-  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" integrity="sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+  <script src="https://cdn.plot.ly/plotly-finance-2.35.2.min.js" integrity="sha384-KsNgLhXFbcwGkJtsvDe7JYwiZXVXe8STH+79eXVSy1QAvMAsVtRF+Y4lkr1lwRut" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   <style>
     .fc-layout { display: grid; grid-template-columns: 1fr 360px; gap: 24px; align-items: start; }
     @media (max-width: 1180px) { .fc-layout { grid-template-columns: 1fr; } }
@@ -908,35 +908,22 @@
     // Business-unit-scope chip row (Aggregate scope only). "All business units" first,
     // then one chip per practice with this scope's monthly spend.
     function renderScopeChips() {
-      const host = document.getElementById("prac-scope-tabs");
       const section = document.getElementById("prac-scope-section");
       // Hide in Single user mode — that mode picks a user directly via the
       // user-select dropdown, business unit scope only narrows the candidate list.
       if (state.scope === "user") { section.style.display = "none"; return; }
       section.style.display = "";
-      const active = AEUFShell.getPractice();
-      // "All business units" chip — uses the brand gradient swatch.
+      // Per-BU amount = this scope's monthly rollup spend; "all" = org total.
       const allSpend = A.USERS.reduce((s, u) => s + (u.spend_total || 0), 0);
-      const chips = [
-        `<button data-id="all" class="${active === 'all' ? 'active' : ''}">
-          <span class="swatch" style="background: var(--grad-brand-135);"></span>All business units
-          <span class="scope-amt">${A.fmtUsd(allSpend)}</span>
-        </button>`
-      ];
-      for (const p of A.PRACTICES) {
-        const spend = A.USERS.filter(u => u.practice_id === p.id)
-          .reduce((s, u) => s + (u.spend_total || 0), 0);
-        chips.push(`<button data-id="${p.id}" class="${active === p.id ? 'active' : ''}">
-          <span class="swatch" style="background:${p.color}"></span>${p.short || p.name}
-          <span class="scope-amt">${A.fmtUsd(spend)}</span>
-        </button>`);
-      }
-      host.innerHTML = chips.join("");
-      host.querySelectorAll("button").forEach(b => {
-        b.addEventListener("click", () => {
-          if (AEUFShell.getPractice() === b.dataset.id) return;
-          AEUFShell.setPractice(b.dataset.id);
-        });
+      A.renderScopeChips(document.getElementById("prac-scope-tabs"), {
+        active: AEUFShell.getPractice(),
+        allAmount: A.fmtUsd(allSpend),
+        amount: p => A.fmtUsd(A.USERS.filter(u => u.practice_id === p.id)
+          .reduce((s, u) => s + (u.spend_total || 0), 0)),
+        onPick: id => {
+          if (AEUFShell.getPractice() === id) return;
+          AEUFShell.setPractice(id);
+        },
       });
     }
 

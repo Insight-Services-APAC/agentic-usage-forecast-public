@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="assets/styles.css">
-  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" integrity="sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+  <script src="https://cdn.plot.ly/plotly-finance-2.35.2.min.js" integrity="sha384-KsNgLhXFbcwGkJtsvDe7JYwiZXVXe8STH+79eXVSy1QAvMAsVtRF+Y4lkr1lwRut" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   <style>
     .user-picker {
       position: relative; max-width: 580px;
@@ -337,9 +337,9 @@
       const hasClaude = u.vendors.includes("claude-code");
       let thirdCard;
       if (hasClaude) {
-        thirdCard = metric("Cache hit", (cacheHit*100).toFixed(0) + "%",
-          cacheHit > 0.6 ? "excellent" : cacheHit > 0.4 ? "healthy" : "low",
-          "zap", cacheHit > 0.6 ? "ok" : cacheHit > 0.4 ? "warn" : "alert");
+        thirdCard = A.metricCard({ label: "Cache hit", value: (cacheHit*100).toFixed(0) + "%",
+          sub: cacheHit > 0.6 ? "excellent" : cacheHit > 0.4 ? "healthy" : "low",
+          icon: "zap", mod: cacheHit > 0.6 ? "ok" : cacheHit > 0.4 ? "warn" : "alert" });
       } else {
         const cpv = (A.BILLING.vendors && A.BILLING.vendors.copilot) || {};
         const months = cpv.months || A.BILLING.months || 1;
@@ -349,19 +349,19 @@
         const overMonthly       = userMonthlyCp - allotPerSeatMonth;
         const sub = `vs ${A.fmtUsd(allotPerSeatMonth, 0)}/mo per-seat allotment ($70 promo · $39 from Sep 2026)`;
         if (overMonthly > 0) {
-          thirdCard = metric("Above allotment",
-            "+" + A.fmtUsd(overMonthly, 0) + "/mo", sub, "zap",
-            overMonthly > allotPerSeatMonth ? "alert" : "warn");
+          thirdCard = A.metricCard({ label: "Above allotment",
+            value: "+" + A.fmtUsd(overMonthly, 0) + "/mo", sub, icon: "zap",
+            mod: overMonthly > allotPerSeatMonth ? "alert" : "warn" });
         } else {
-          thirdCard = metric("Above allotment",
-            A.fmtUsd(overMonthly, 0) + "/mo", sub, "zap", "ok");
+          thirdCard = A.metricCard({ label: "Above allotment",
+            value: A.fmtUsd(overMonthly, 0) + "/mo", sub, icon: "zap", mod: "ok" });
         }
       }
       document.getElementById("metrics").innerHTML = `
-        ${metric("Inference cost", A.fmtUsd(u.spend_total), shareLabel, "dollar", "brand")}
-        ${metric("Vendors", String(u.vendors.length), u.vendors.map(v => A.VENDORS[v].short).join(" + "), "layers")}
+        ${A.metricCard({ label: "Inference cost", value: A.fmtUsd(u.spend_total), sub: shareLabel, icon: "dollar", mod: "brand" })}
+        ${A.metricCard({ label: "Vendors", value: String(u.vendors.length), sub: u.vendors.map(v => A.VENDORS[v].short).join(" + "), icon: "layers" })}
         ${thirdCard}
-        ${metric("Opus share", (opus*100).toFixed(0) + "%", opus > 0.45 ? "Opus-heavy" : opus > 0.25 ? "moderate" : "lean", "brain", opus > 0.45 ? "alert" : opus > 0.25 ? "warn" : "ok")}
+        ${A.metricCard({ label: "Opus share", value: (opus*100).toFixed(0) + "%", sub: opus > 0.45 ? "Opus-heavy" : opus > 0.25 ? "moderate" : "lean", icon: "brain", mod: opus > 0.45 ? "alert" : opus > 0.25 ? "warn" : "ok" })}
       `;
 
       // Value lens — surface activity proxies + an explicit disclaimer that AEUF measures cost,
@@ -491,22 +491,6 @@
       return "";
     }
 
-    function metric(label, value, sub, icon, mod) {
-      const icons = {
-        users: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="7" r="4"/><path d="M5 21a7 7 0 0 1 14 0"/></svg>`,
-        dollar: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>`,
-        zap:   `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
-        brain: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.5 2a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 1 5 3 3 0 0 0 4 4 3 3 0 0 0 5 0 3 3 0 0 0 4-4 3 3 0 0 0 1-5 3 3 0 0 0-2-5 3 3 0 0 0-3-3 3 3 0 0 0-5 0z"/></svg>`,
-        layers: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>`,
-      };
-      const modClass = mod === "alert" ? "metric-alert" : mod === "warn" ? "metric-warn" : mod === "ok" ? "metric-ok" : mod === "brand" ? "brand" : "";
-      return `<div class="card metric ${modClass}">
-        <div class="label"><span class="ico">${icons[icon] || ""}</span><span>${label}</span></div>
-        <div class="value">${value}</div>
-        <div class="sub">${sub}</div>
-      </div>`;
-    }
-
     // Default selection: a non-admin lands on THEMSELVES (self-service: "show me my usage"),
     // an admin lands on the top spender (analysing others). The canonical user_key is the
     // lowercased SSO email for email-having users, so it matches AEUF_BOOT.user.email.
@@ -554,28 +538,15 @@
     // it the user picker was silently narrowing to whichever scope was last
     // sticky from another page, with no on-page indication.
     function renderScopeChips() {
-      const host = document.getElementById("prac-scope-tabs");
-      const active = AEUFShell.getPractice();
-      const totalUsers = A.USERS.length;
-      const chips = [
-        `<button data-id="all" class="${active === 'all' ? 'active' : ''}">
-          <span class="swatch" style="background: var(--grad-brand-135);"></span>All business units
-          <span class="scope-amt">${A.fmtInt(totalUsers)}</span>
-        </button>`
-      ];
-      for (const p of A.PRACTICES) {
-        const cnt = A.USERS.filter(u => u.practice_id === p.id).length;
-        chips.push(`<button data-id="${p.id}" class="${active === p.id ? 'active' : ''}">
-          <span class="swatch" style="background:${p.color}"></span>${esc(p.short || p.name)}
-          <span class="scope-amt">${A.fmtInt(cnt)}</span>
-        </button>`);
-      }
-      host.innerHTML = chips.join("");
-      host.querySelectorAll("button").forEach(b => {
-        b.addEventListener("click", () => {
-          if (AEUFShell.getPractice() === b.dataset.id) return;
-          AEUFShell.setPractice(b.dataset.id);
-        });
+      // Per-BU amount = user count in scope; "all" = total user count.
+      A.renderScopeChips(document.getElementById("prac-scope-tabs"), {
+        active: AEUFShell.getPractice(),
+        allAmount: A.fmtInt(A.USERS.length),
+        amount: p => A.fmtInt(A.USERS.filter(u => u.practice_id === p.id).length),
+        onPick: id => {
+          if (AEUFShell.getPractice() === id) return;
+          AEUFShell.setPractice(id);
+        },
       });
     }
 

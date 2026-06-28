@@ -6,7 +6,7 @@
 <title>AEUF — Cost Analysis</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap">
 <link rel="stylesheet" href="assets/styles.css">
-<script src="https://cdn.plot.ly/plotly-2.35.2.min.js" integrity="sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<script src="https://cdn.plot.ly/plotly-finance-2.35.2.min.js" integrity="sha384-KsNgLhXFbcwGkJtsvDe7JYwiZXVXe8STH+79eXVSy1QAvMAsVtRF+Y4lkr1lwRut" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 </head>
 <body>
   <header id="app-nav"></header>
@@ -122,11 +122,8 @@
 
   </main>
 
-  <script>
-    // Server-injected bootstrap. The slim {{...}} marker is replaced by
-    // FastAPI's _render_page (json-escaped, XSS-safe — see PR #11 finding).
-    window.AEUF_BOOT = __AEUF_BOOT_JSON__;
-  </script>
+  <!-- window.AEUF_BOOT is injected by _render_page immediately before data.js
+       (json-escaped, XSS-safe — see PR #11). No inline placeholder needed. -->
   <script src="assets/data.js"></script>
   <script src="assets/charts.js"></script>
   <script src="assets/shell.js"></script>

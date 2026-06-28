@@ -1537,3 +1537,126 @@ def test_aeuf_loggers_emit_info_to_stdout():
     assert aeuf.isEnabledFor(logging.INFO)
     assert any(isinstance(h, logging.StreamHandler) for h in aeuf.handlers)
     assert logging.getLogger("aeuf.server").isEnabledFor(logging.INFO)
+
+
+# ── Business-unit (practice) create / edit / delete CRUD ────────────────────
+def _assign_user_to_practice(app, slug, user_key="u_guard"):
+    """Insert a users row referencing the given practice slug (for delete-guard)."""
+    from design_app import server as server_mod
+    conn = server_mod._get_rw_conn()
+    try:
+        conn.execute(
+            "INSERT INTO users (user_key, display_name, vendor, actor_id, plan_type, practice, email) "
+            "VALUES (?, ?, 'copilot', ?, 'enterprise', ?, NULL)",
+            [user_key, user_key.upper(), f"copilot:_:{user_key}", slug],
+        )
+    finally:
+        conn.close()
+
+
+def test_practices_create_appears_in_list(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+
+    # Fresh DB → empty catalogue (seed env points at a missing file).
+    assert client.get("/api/admin/practices", headers=admin).json()["practices"] == []
+
+    r = client.post("/api/admin/practices", headers=admin,
+                    json={"slug": "data-and-ai", "display_name": "Data & AI", "colour": "#6366f1"})
+    assert r.status_code == 200
+    assert r.json() == {"created": "data-and-ai"}
+
+    rows = client.get("/api/admin/practices", headers=admin).json()["practices"]
+    assert len(rows) == 1
+    assert rows[0]["slug"] == "data-and-ai"
+    assert rows[0]["display_name"] == "Data & AI"
+    assert rows[0]["colour"] == "#6366f1"
+    assert rows[0]["managers"] == []
+
+
+def test_practices_create_rejects_bad_slug(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    # Upper-case + spaces + leading hyphen are all invalid.
+    for bad in ("Data AI", "-leading-hyphen", "has space", "WAYTOOLONG" * 6):
+        r = client.post("/api/admin/practices", headers=admin,
+                        json={"slug": bad, "display_name": "X"})
+        assert r.status_code == 400, bad
+    # And nothing got created.
+    assert client.get("/api/admin/practices", headers=admin).json()["practices"] == []
+
+
+def test_practices_create_rejects_duplicate(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    client.post("/api/admin/practices", headers=admin,
+                json={"slug": "ops", "display_name": "Ops"})
+    r = client.post("/api/admin/practices", headers=admin,
+                    json={"slug": "ops", "display_name": "Ops Again"})
+    assert r.status_code == 409
+
+
+def test_practices_edit_display_name_and_colour(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    client.post("/api/admin/practices", headers=admin,
+                json={"slug": "ops", "display_name": "Ops", "colour": "#111111"})
+
+    r = client.patch("/api/admin/practices/ops", headers=admin,
+                     json={"display_name": "Operations", "colour": "#22aa44"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["display_name"] == "Operations"
+    assert body["colour"] == "#22aa44"
+    # Persisted: a fresh list reflects the edit; slug is unchanged.
+    rows = client.get("/api/admin/practices", headers=admin).json()["practices"]
+    assert rows[0]["slug"] == "ops"
+    assert rows[0]["display_name"] == "Operations"
+    assert rows[0]["colour"] == "#22aa44"
+
+
+def test_practices_edit_404_when_missing(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    r = client.patch("/api/admin/practices/nope", headers=admin,
+                     json={"display_name": "X"})
+    assert r.status_code == 404
+
+
+def test_practices_delete_empty_bu(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    client.post("/api/admin/practices", headers=admin,
+                json={"slug": "ops", "display_name": "Ops"})
+    r = client.delete("/api/admin/practices/ops", headers=admin)
+    assert r.status_code == 200
+    assert r.json() == {"deleted": "ops"}
+    assert client.get("/api/admin/practices", headers=admin).json()["practices"] == []
+
+
+def test_practices_delete_guard_blocks_when_user_assigned(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("ada.lovelace@example.com", [ROLE_ADMIN])
+    client.post("/api/admin/practices", headers=admin,
+                json={"slug": "ops", "display_name": "Ops"})
+    _assign_user_to_practice(app_with_isolated_db, "ops")
+
+    r = client.delete("/api/admin/practices/ops", headers=admin)
+    assert r.status_code == 409
+    body = r.json()
+    assert body["error"] == "in_use"
+    assert body["users"] == 1
+    assert "reassign" in body["message"].lower()
+    # Guard held: the BU is still present.
+    rows = client.get("/api/admin/practices", headers=admin).json()["practices"]
+    assert any(p["slug"] == "ops" for p in rows)
+
+
+def test_practices_crud_requires_admin(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    viewer = _principal_header("viewer@x.com", [ROLE_VIEWER])
+    assert client.post("/api/admin/practices", headers=viewer,
+                       json={"slug": "ops", "display_name": "Ops"}).status_code == 403
+    assert client.patch("/api/admin/practices/ops", headers=viewer,
+                        json={"display_name": "X"}).status_code == 403
+    assert client.delete("/api/admin/practices/ops", headers=viewer).status_code == 403

@@ -1217,6 +1217,17 @@ def _render_page(filename: str, period: str | None = None,
         {"email": user.email, "is_admin": user.is_admin}
         if user is not None else {"email": None, "is_admin": False}
     )
+    # Payload trim: the per-user `model_split` / `agent_split` arrays are only
+    # read by users.html (via A.userModelSplit / A.userAgentSplit / the full
+    # A.diagnose advice path). Every other page that includes data.js calls at
+    # most A.recommendedCodes, whose output is independent of these arrays
+    # (it discards the swap-advice text that dominantSwappableFrontier feeds).
+    # So strip them on every page but users.html — identical rendering, smaller
+    # inline bootstrap. The JSON feed (/api/bootstrap) is left full and untouched.
+    if filename != "users.html":
+        for u in boot["users"]:
+            u.pop("model_split", None)
+            u.pop("agent_split", None)
     version = _asset_version()
     # Per-response CSP nonce: stamped onto every inline <script> so the strict
     # CSP (script-src 'self' 'nonce-…' — no 'unsafe-inline', see
@@ -2816,6 +2827,26 @@ class PracticeManagersPatch(BaseModel):
     emails: list[str]  # atomic replace of the full list; empty list clears
 
 
+# Slug shape: lower-case alphanumerics + hyphens, must start alphanumeric,
+# 1–50 chars. Mirrors the URL-safe slugs already in data/practices.csv. The
+# slug is immutable once created (it is the FK that users.practice points at).
+_PRACTICE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,49}$")
+
+
+class PracticeCreate(BaseModel):
+    slug:         str
+    display_name: str
+    colour:       str | None = None
+
+
+class PracticePatch(BaseModel):
+    # Both optional; only provided non-null fields are updated. The slug
+    # itself is NEVER patchable — renaming would orphan every users.practice
+    # row that points at the old slug.
+    display_name: str | None = None
+    colour:       str | None = None
+
+
 @app.get("/api/admin/practices", dependencies=[Depends(require_admin)])
 def admin_practices_list() -> JSONResponse:
     """List every practice with its current managers list (zero-or-more emails)
@@ -2993,3 +3024,123 @@ def admin_practices_replace_managers(slug: str, patch: PracticeManagersPatch) ->
                 [(slug, e) for e in cleaned],
             )
         return JSONResponse({"slug": slug, "managers": cleaned})
+
+
+@app.post("/api/admin/practices", dependencies=[Depends(require_admin)])
+def admin_practices_create(body: PracticeCreate) -> JSONResponse:
+    """Create a new business unit (practice). Net-new-org onboarding path.
+
+    The slug becomes the PK (`practices.name`) and is what `users.practice`
+    references, so it is validated tightly and is immutable thereafter.
+    409 if a practice with that slug already exists. `owner_name` is left
+    NULL — managers are set separately via the /managers endpoint.
+
+    No cache invalidation needed: the bootstrap reads `practices` fresh on
+    every page render, and the department_to_practice / bu_role_mapping
+    caches key on department/email (not on practice rows), so adding a
+    practice row never staleness those caches.
+    """
+    slug = body.slug.strip().lower()
+    if not _PRACTICE_SLUG_RE.match(slug):
+        raise HTTPException(
+            400,
+            f"invalid slug {body.slug!r}; must match {_PRACTICE_SLUG_RE.pattern} "
+            "(lower-case letters, digits, hyphens; 1–50 chars; no leading hyphen)",
+        )
+    display_name = body.display_name.strip()
+    if not display_name:
+        raise HTTPException(400, "display_name must not be empty")
+    colour = (body.colour or "").strip() or None
+    with _rw_conn() as conn:
+        existing = conn.execute(
+            "SELECT 1 FROM practices WHERE name = ?", [slug],
+        ).fetchone()
+        if existing:
+            raise HTTPException(409, f"a business unit with slug {slug!r} already exists")
+        conn.execute(
+            "INSERT INTO practices (name, display_name, colour, owner_name) "
+            "VALUES (?, ?, ?, NULL)",
+            [slug, display_name, colour],
+        )
+        return JSONResponse({"created": slug})
+
+
+@app.patch("/api/admin/practices/{slug}", dependencies=[Depends(require_admin)])
+def admin_practices_update(slug: str, body: PracticePatch) -> JSONResponse:
+    """Edit a business unit's display_name and/or colour. 404 if absent.
+
+    The slug (`practices.name`) is deliberately NOT updatable here — it is
+    the FK target for `users.practice`, so renaming it would orphan users.
+    Only the non-null provided fields are changed. Returns the updated row.
+    """
+    sets: list[str] = []
+    params: list[object] = []
+    if body.display_name is not None:
+        display_name = body.display_name.strip()
+        if not display_name:
+            raise HTTPException(400, "display_name must not be empty")
+        sets.append("display_name = ?")
+        params.append(display_name)
+    if body.colour is not None:
+        sets.append("colour = ?")
+        params.append(body.colour.strip() or None)
+    with _rw_conn() as conn:
+        existing = conn.execute(
+            "SELECT 1 FROM practices WHERE name = ?", [slug],
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, f"no business unit with slug {slug!r}")
+        if sets:
+            conn.execute(
+                f"UPDATE practices SET {', '.join(sets)} WHERE name = ?",
+                [*params, slug],
+            )
+        row = conn.execute(
+            "SELECT name, display_name, colour, owner_name "
+            "FROM practices WHERE name = ?",
+            [slug],
+        ).fetchone()
+        return JSONResponse({
+            "slug": row[0], "display_name": row[1],
+            "colour": row[2], "owner_name": row[3],
+        })
+
+
+@app.delete("/api/admin/practices/{slug}", dependencies=[Depends(require_admin)])
+def admin_practices_delete(slug: str) -> JSONResponse:
+    """Delete a business unit — GUARDED against orphaning users.
+
+    `users.practice` references the slug. If any user is still assigned to
+    this practice, refuse with 409 and an actionable message (do NOT delete);
+    the admin must reassign those users first. When zero users reference it,
+    delete its practice_managers rows then the practices row.
+    """
+    with _rw_conn() as conn:
+        existing = conn.execute(
+            "SELECT 1 FROM practices WHERE name = ?", [slug],
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, f"no business unit with slug {slug!r}")
+        in_use = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE practice = ?", [slug],
+        ).fetchone()[0]
+        if in_use > 0:
+            # 409 with a structured body the UI surfaces verbatim. Returned
+            # as a JSONResponse (not HTTPException) so the body shape is
+            # exactly {error, users, message}, not FastAPI's {detail}.
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "in_use",
+                    "users": int(in_use),
+                    "message": (
+                        f"{int(in_use)} user(s) are assigned to this business unit "
+                        "— reassign them first."
+                    ),
+                },
+            )
+        conn.execute(
+            "DELETE FROM practice_managers WHERE practice_slug = ?", [slug],
+        )
+        conn.execute("DELETE FROM practices WHERE name = ?", [slug])
+        return JSONResponse({"deleted": slug})

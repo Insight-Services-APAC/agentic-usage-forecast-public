@@ -10,7 +10,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Cascadia+Code:wght@400;600&display=swap" rel="stylesheet">
 
   <link rel="stylesheet" href="assets/styles.css">
-  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" integrity="sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+  <script src="https://cdn.plot.ly/plotly-finance-2.35.2.min.js" integrity="sha384-KsNgLhXFbcwGkJtsvDe7JYwiZXVXe8STH+79eXVSy1QAvMAsVtRF+Y4lkr1lwRut" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 </head>
 <body data-screen-label="01 Enterprise Overview">
   <header id="app-nav"></header>
@@ -243,16 +243,16 @@
           ? ` (${(totalSpend / infBill * 100).toFixed(1)}% of org)`
           : "";
         metricsHost.innerHTML = `
-          ${metricCard("Business unit users", A.fmtInt(s.users.length),
-            `${A.fmtInt(s.cpUsers)} Copilot · ${A.fmtInt(s.ccUsers)} Claude Code`, "users")}
-          ${metricCard("Business unit inference cost (USD)", A.fmtUsd(totalSpend),
-            `what providers charged for this business unit's usage${orgShareSuffix}`,
-            "dollar", "brand")}
-          ${metricCard("Avg inference per user (USD)", A.fmtUsd(avgPracticeUser, 0),
-            "practice inference ÷ practice users", "trend")}
-          ${metricCard("Org billed cost (USD)", A.fmtUsd(curBill),
-            "pool-shared — see All business units for billed view", "scale", null, null,
-            "Copilot's AIC pool is shared across the whole org; per-business-unit billed cost can't be honestly attributed without modelling who tipped the pool into overage. The headline number you see here is the ORG bill. Switch to All business units to see the bill view.")}
+          ${A.metricCard({ label: "Business unit users", value: A.fmtInt(s.users.length),
+            sub: `${A.fmtInt(s.cpUsers)} Copilot · ${A.fmtInt(s.ccUsers)} Claude Code`, icon: "users" })}
+          ${A.metricCard({ label: "Business unit inference cost (USD)", value: A.fmtUsd(totalSpend),
+            sub: `what providers charged for this business unit's usage${orgShareSuffix}`,
+            icon: "dollar", mod: "brand" })}
+          ${A.metricCard({ label: "Avg inference per user (USD)", value: A.fmtUsd(avgPracticeUser, 0),
+            sub: "practice inference ÷ practice users", icon: "trend" })}
+          ${A.metricCard({ label: "Org billed cost (USD)", value: A.fmtUsd(curBill),
+            sub: "pool-shared — see All business units for billed view", icon: "scale",
+            tooltip: "Copilot's AIC pool is shared across the whole org; per-business-unit billed cost can't be honestly attributed without modelling who tipped the pool into overage. The headline number you see here is the ORG bill. Switch to All business units to see the bill view." })}
         `;
         // Banner explaining scope semantics for the bill
         const banner = document.getElementById("scope-banner");
@@ -278,10 +278,10 @@
           ? `${A.fmtInt(seatTotal)} licensed seats across ${Object.keys(billing.vendors || {}).length} vendors`
           : `${A.fmtInt(s.users.length)} active users`;
         metricsHost.innerHTML = `
-          ${metricCard("Active users / seats", `${A.fmtInt(s.users.length)} / ${A.fmtInt(seatTotal)}`, seatLine, "users")}
-          ${metricCard("Current bill · subscription (USD)", A.fmtUsd(curBill), subCurrent, "dollar", "brand", null, tooltipInf)}
-          ${metricCard(`UBB total (USD, from ${transition})`, A.fmtUsd(usageBill), subUsage, "scale", null, null, tooltipInf)}
-          ${metricCard("Avg cost per active user (USD)", A.fmtUsd(avgPerUser, 0), "current bill ÷ active users", "trend")}
+          ${A.metricCard({ label: "Active users / seats", value: `${A.fmtInt(s.users.length)} / ${A.fmtInt(seatTotal)}`, sub: seatLine, icon: "users" })}
+          ${A.metricCard({ label: "Current bill · subscription (USD)", value: A.fmtUsd(curBill), sub: subCurrent, icon: "dollar", mod: "brand", tooltip: tooltipInf })}
+          ${A.metricCard({ label: `UBB total (USD, from ${transition})`, value: A.fmtUsd(usageBill), sub: subUsage, icon: "scale", tooltip: tooltipInf })}
+          ${A.metricCard({ label: "Avg cost per active user (USD)", value: A.fmtUsd(avgPerUser, 0), sub: "current bill ÷ active users", icon: "trend" })}
         `;
         const banner = document.getElementById("scope-banner");
         if (banner) banner.innerHTML = "";
@@ -392,27 +392,6 @@
           </a>`;
         }).join("");
       }
-    }
-
-    function metricCard(label, value, sub, icon, mod, deltaPct, tooltip) {
-      const icons = {
-        users: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
-        dollar: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>`,
-        scale:  `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6l9-3 9 3M3 6v12l9 3 9-3V6M3 6l9 3 9-3M12 9v12"/></svg>`,
-        trend:  `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>`,
-      };
-      let subEl = `<div class="sub">${sub}</div>`;
-      if (typeof deltaPct === "number") {
-        const cls = deltaPct >= 0 ? "delta-up" : "delta-down";
-        const arrow = deltaPct >= 0 ? "▲" : "▼";
-        subEl = `<div class="sub ${cls}"><span>${arrow}</span><span>${Math.abs(deltaPct).toFixed(1)}%</span><span style="color:var(--t-muted);">vs previous week</span></div>`;
-      }
-      const tipAttr = tooltip ? ` title="${tooltip.replace(/"/g, "&quot;")}"` : "";
-      return `<div class="card metric ${mod || ''}"${tipAttr}>
-        <div class="label"><span class="ico">${icons[icon] || ""}</span><span>${label}</span></div>
-        <div class="value">${value}</div>
-        ${subEl}
-      </div>`;
     }
 
     render();
