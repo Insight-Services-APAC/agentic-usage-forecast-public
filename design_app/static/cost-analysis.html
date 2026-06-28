@@ -151,7 +151,7 @@
       pSel.value = AEUFShell.getPeriodFromUrl();
       pSel.addEventListener("change", () => AEUFShell.setPeriod(pSel.value));
 
-      // BU dropdown — mirrors the nav practice scope, but actually reloads
+      // BU dropdown — mirrors the nav business unit scope, but actually reloads
       // the page with ?practice=X so the SERVER re-aggregates Cumulative
       // AIC, Per-org, and Spend Insights for that BU. Without the reload
       // those server-aggregated sections would stay org-wide (the bug
@@ -309,7 +309,7 @@
         </tr>`).join("")}</tbody>
       `;
 
-      // 4. Top models — scaled by current practice scope (mirrors Overview).
+      // 4. Top models — scaled by current business unit scope (mirrors Overview).
       const users = scopedUsers();
       const scopedSpend = users.reduce((s, u) => s + u.spend_total, 0);
       const factor = scopedSpend / Math.max(A.totals.native_usd, 1);
@@ -341,7 +341,7 @@
       `;
     }
 
-    // Re-render when practice scope changes (dispatched by AEUFShell.setPractice).
+    // Re-render when business unit scope changes (dispatched by AEUFShell.setPractice).
     window.addEventListener("aeuf:practice", render);
     render();
   </script>

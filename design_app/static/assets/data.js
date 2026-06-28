@@ -300,8 +300,13 @@
   }
   window.esc = esc;
 
+  // Whether this deployment has any Claude-Code usage in scope. Copilot-only
+  // deployments (no ccusage uploaded) use this to hide Claude-specific UI.
+  const HAS_CLAUDE =
+    (VENDOR_SPLIT || []).some(v => v.vendor === "claude-code" && ((v.spend || 0) > 0 || (v.users || 0) > 0))
+    || (totals && ((totals.spend_cc || 0) > 0 || (totals.cc_users || 0) > 0));
   window.AEUF = {
-    esc,
+    esc, hasClaude: HAS_CLAUDE,
     PRACTICES, VENDORS, PLANS, MODELS, CAPABILITIES, USERS, WEEKS, PRACTICE_ROLLUP, PLAN_MIX,
     OPTIMISATIONS, DETECTIONS, SEVERITIES, UPLOADS, VENDOR_SPLIT, BILLING,
     forecast_baseline: boot.forecast_baseline || null,

@@ -69,7 +69,7 @@
     .diag-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
     @media (max-width: 1080px) { .diag-grid { grid-template-columns: 1fr; } }
 
-    /* Practice-scope chip row — mirrors the Forecaster + Business Units pattern. */
+    /* Business-unit-scope chip row — mirrors the Forecaster + Business Units pattern. */
     .prac-scope-tabs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
       padding: 6px; border-radius: var(--r-pill); background: var(--s-overlay);
       border: 1px solid var(--b-light); max-width: max-content; }
@@ -100,7 +100,7 @@
       </div>
     </section>
 
-    <!-- Practice scope chips + period selector. Without these, the user
+    <!-- Business unit scope chips + period selector. Without these, the user
          picker silently scopes to whatever sticky practice + period was last
          set elsewhere, with no on-page indication. -->
     <section class="mb-6 flex items-center gap-3" style="flex-wrap: wrap; justify-content: space-between;">
@@ -121,7 +121,7 @@
           <div class="text-xs text-muted fw-700 mb-2" style="letter-spacing:0.08em; text-transform:uppercase;">Pick a user</div>
           <div class="user-picker" id="user-picker">
             <svg class="search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input id="user-search" class="input" placeholder="Search by name or practice…" autocomplete="off">
+            <input id="user-search" class="input" placeholder="Search by name or business unit…" autocomplete="off">
             <div class="results" id="user-results"></div>
           </div>
         </div>
@@ -240,7 +240,7 @@
       const all = scopedUsers();
       document.getElementById("user-count").textContent = all.length;
       const Q = (q || "").toLowerCase();
-      // Fallback pill when a user has no practice assigned (most auto-created
+      // Fallback pill when a user has no business unit assigned (most auto-created
       // Copilot users until admin maps them in Admin > Users).
       const prOrFallback = u => A.practiceById(u.practice_id) || { short: "—", name: "Unassigned" };
       const filtered = !Q ? all : all.filter(u => {
@@ -316,7 +316,7 @@
           <div class="big">${A.fmtUsd(u.spend_total)}</div>
           <div class="sub">${(() => {
             const pRoll = A.PRACTICE_ROLLUP.find(p => p.id === u.practice_id);
-            return pRoll ? `vs practice avg ${A.fmtUsd(pRoll.spend / pRoll.users, 0)}` : 'no practice assigned';
+            return pRoll ? `vs business unit avg ${A.fmtUsd(pRoll.spend / pRoll.users, 0)}` : 'no business unit assigned';
           })()}</div>
         </div>`;
 
@@ -551,7 +551,7 @@
       pSel.addEventListener("change", () => AEUFShell.setPeriod(pSel.value));
     }
 
-    // Practice-scope chip row (mirror of Forecaster + Business Units). Without
+    // Business-unit-scope chip row (mirror of Forecaster + Business Units). Without
     // it the user picker was silently narrowing to whichever scope was last
     // sticky from another page, with no on-page indication.
     function renderScopeChips() {
@@ -560,7 +560,7 @@
       const totalUsers = A.USERS.length;
       const chips = [
         `<button data-id="all" class="${active === 'all' ? 'active' : ''}">
-          <span class="swatch" style="background: var(--grad-brand-135);"></span>All practices
+          <span class="swatch" style="background: var(--grad-brand-135);"></span>All business units
           <span class="scope-amt">${A.fmtInt(totalUsers)}</span>
         </button>`
       ];

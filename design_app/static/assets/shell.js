@@ -1,4 +1,4 @@
-/* AEUF — common app shell: nav, practice scope (persisted), theme toggle, tweaks panel.
+/* AEUF — common app shell: nav, business unit scope (persisted), theme toggle, tweaks panel.
    Each page should call AEUFShell.mount({page: "enterprise" | ... }) and provide
    <header id="app-nav"></header> at the top of <body>. */
 (function () {
@@ -63,7 +63,7 @@
   const LS_THEME    = "aeuf.theme";
   const LS_TWEAKS   = "aeuf.tweaks";
 
-  // Practice scope is PER-PAGE, not persisted: each tab opens at its own default (Users → you,
+  // Business unit scope is PER-PAGE, not persisted: each tab opens at its own default (Users → you,
   // Business Units → top-spend BU, Cost Analysis → org-wide) and never inherits a practice chosen
   // on another tab. It stays in memory so switching the scope re-renders live within a page, but
   // a navigation (full reload) resets it. (Theme + tweaks still persist via localStorage.)
@@ -113,7 +113,7 @@
   }
 
   function renderNav(activePage, showPeriod) {
-    // Practice scope is no longer a global nav widget — each page that cares
+    // Business unit scope is no longer a global nav widget — each page that cares
     // owns its own scope UI (Cost Analysis hero dropdown, Business Units +
     // Forecaster chip rows, Users page filter). The localStorage state still
     // persists across pages so a chosen practice carries over.
@@ -313,7 +313,7 @@
       nav.innerHTML = renderNav(page, showPeriod);
       const periodSel = nav.querySelector("#nav-period");
       if (periodSel) periodSel.addEventListener("change", () => setPeriod(periodSel.value));
-      // Practice scope is page-owned now (chip rows on Forecaster + Business
+      // Business unit scope is page-owned now (chip rows on Forecaster + Business
       // Units, dropdown on Cost Analysis, built-in filter on Users).
       nav.querySelector(".theme-toggle").addEventListener("click", () => {
         setTheme(getTheme() === "dark" ? "light" : "dark");

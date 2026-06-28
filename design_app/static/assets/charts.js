@@ -103,19 +103,27 @@
     const cp = weeks.map(w => w.copilot);
     const cc = weeks.map(w => w["claude-code"]);
     const x  = weeks.map(w => w.week);
-    Plotly.newPlot(host, [
+    // Only draw the Claude Code series when there's actual Claude usage —
+    // a Copilot-only deployment (no ccusage uploaded) shouldn't show a flat
+    // zero Claude line or an irrelevant vendor legend.
+    const hasCC = cc.some(v => (v || 0) > 0);
+    const traces = [
       { type: "scatter", mode: "lines+markers", x, y: cp, name: "Copilot",
         line: { color: V().copilot, width: 2.5, shape: "spline", smoothing: 0.8 },
         marker: { size: 5, color: V().copilot, line: { color: "white", width: 1 } },
         hovertemplate: "<b>Copilot</b><br>%{x|%-d %b}<br>$%{y:,.0f}<extra></extra>" },
-      { type: "scatter", mode: "lines+markers", x, y: cc, name: "Claude Code",
-        line: { color: V().cc, width: 2.5, shape: "spline", smoothing: 0.8 },
-        marker: { size: 5, color: V().cc, line: { color: "white", width: 1 } },
-        hovertemplate: "<b>Claude Code</b><br>%{x|%-d %b}<br>$%{y:,.0f}<extra></extra>" },
-    ], baseLayout({
+    ];
+    if (hasCC) {
+      traces.push(
+        { type: "scatter", mode: "lines+markers", x, y: cc, name: "Claude Code",
+          line: { color: V().cc, width: 2.5, shape: "spline", smoothing: 0.8 },
+          marker: { size: 5, color: V().cc, line: { color: "white", width: 1 } },
+          hovertemplate: "<b>Claude Code</b><br>%{x|%-d %b}<br>$%{y:,.0f}<extra></extra>" });
+    }
+    Plotly.newPlot(host, traces, baseLayout({
       height: opts.height || 280,
       margin: { t: 24, b: 36, l: 56, r: 16 },
-      showlegend: true,
+      showlegend: hasCC,
       legend: { orientation: "h", y: 1.12, x: 0, xanchor: "left", font: { size: 11 } },
       xaxis: { showgrid: false, color: V().muted, tickformat: "%-d %b" },
       yaxis: { showgrid: true, gridcolor: V().grid, tickprefix: "$", tickformat: ",.0f", color: V().muted },

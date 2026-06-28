@@ -2,7 +2,7 @@
 <html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8">
-  <title>AEUF — Practices</title>
+  <title>AEUF — Business Units</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -59,17 +59,17 @@
   <main class="page">
     <section class="page-header">
       <div class="titlebox">
-        <div class="crumb">Practices · BU view</div>
+        <div class="crumb">Business units · BU view</div>
         <h1>How is each Business Unit using agentic tools?</h1>
         <div class="divider-bar"></div>
         <p class="subtitle">
           Business Unit - scoped roll-ups for BU owners: spend, vendor mix, model preferences, and a ranked
-          user table. Switch practice via the tabs below; "All practices" jumps back to the org-wide Overview.
+          user table. Switch business unit via the tabs below; "All business units" jumps back to the org-wide Overview.
         </p>
       </div>
     </section>
 
-    <!-- Practice tabs -->
+    <!-- Business unit tabs -->
     <section class="mb-6">
       <div class="prac-tabs" id="prac-tabs"></div>
     </section>
@@ -86,7 +86,7 @@
         <div class="card-head">
           <div>
             <h2>Spend by vendor</h2>
-            <div class="text-xs text-muted mt-2">Practice-scoped, native cost</div>
+            <div class="text-xs text-muted mt-2">Business-unit-scoped, native cost</div>
           </div>
         </div>
         <div class="grid" style="grid-template-columns: 1fr 1.1fr; align-items: center; gap: 18px;">
@@ -124,7 +124,7 @@
       <div class="card">
         <div class="card-head">
           <div>
-            <h2>Users in this practice</h2>
+            <h2>Users in this business unit</h2>
             <div class="text-xs text-muted mt-2">Top 15 by spend · click to drill in</div>
           </div>
           <a href="users.html" class="text-xs text-magenta fw-700" style="text-decoration: underline;">Open user view →</a>
@@ -135,19 +135,19 @@
         <div class="card-head">
           <div>
             <h2>Top models</h2>
-            <div class="text-xs text-muted mt-2">Scaled to this practice's spend</div>
+            <div class="text-xs text-muted mt-2">Scaled to this business unit's spend</div>
           </div>
         </div>
         <div id="model-bar"></div>
       </div>
     </section>
 
-    <!-- Practice comparison -->
+    <!-- Business unit comparison -->
     <section class="card mb-6">
       <div class="card-head">
         <div>
           <h2>How does this compare?</h2>
-          <div class="text-xs text-muted mt-2">All four practices side by side · Copilot vs Claude split</div>
+          <div class="text-xs text-muted mt-2">All business units side by side · Copilot vs Claude split</div>
         </div>
       </div>
       <div id="compare-list" class="flex-col gap-3"></div>
@@ -162,7 +162,7 @@
     const A = window.AEUF, C = window.AEUFCharts;
 
     // Default to the HIGHEST-SPEND business unit (deterministic + the most relevant one to
-    // land on), not an arbitrary list position. "All practices" isn't a resting state here —
+    // land on), not an arbitrary list position. "All business units" isn't a resting state here —
     // it navigates back to the org-wide Overview — so this page always opens on a single BU.
     const _topBU = (A.PRACTICE_ROLLUP || [])
       .filter(r => r && r.id && r.id !== "all")
@@ -180,11 +180,11 @@
 
     function renderTabs() {
       const host = document.getElementById("prac-tabs");
-      // "All practices" first — this page is single-BU-focused, so the chip
+      // "All business units" first — this page is single-BU-focused, so the chip
       // jumps back to Overview rather than try to render an aggregated view
       // (which would duplicate Overview's UI).
       const allChip = `<button data-id="all" title="Switch to org-wide Overview">
-        <span class="swatch" style="background: var(--grad-brand-135);"></span>All practices
+        <span class="swatch" style="background: var(--grad-brand-135);"></span>All business units
       </button>`;
       const chips = A.PRACTICES.map(p => {
         // Some practices may have zero spend in this period → no rollup row;
@@ -223,7 +223,7 @@
       const enterpriseAvg = enterpriseTotal / A.USERS.length;
       const dvAvg = ((avgPerUser - enterpriseAvg) / enterpriseAvg * 100);
       document.getElementById("prac-hero").innerHTML = `
-        <div class="ptag" style="color:${p.color}">Practice · ${p.short}</div>
+        <div class="ptag" style="color:${p.color}">Business unit · ${p.short}</div>
         <div class="pname">${esc(p.name)}</div>
         <div class="row">
           <div class="stat"><div class="v">${A.fmtUsd(roll.spend)}</div><div class="l">Inference cost</div></div>
@@ -238,7 +238,7 @@
 
       // Metrics — practices share the org-pooled bill by inference share
       // (licence fees aren't attributable per practice).
-      // Attribute the org-pooled bill by the practice's share of org INFERENCE over the SAME
+      // Attribute the org-pooled bill by the business unit's share of org INFERENCE over the SAME
       // window the page is showing (enterpriseTotal). Previously this used a different
       // denominator (the bill-month inference), which mismatched the displayed % and could make
       // the share EXCEED the whole bill. Using enterpriseTotal keeps it == pctOfTotal% × bill,
@@ -274,7 +274,7 @@
       })).filter(r => r.users > 0);
       const planColors = Object.fromEntries(planMix.map(p => [p.label, p.color]));
       if (planMix.length === 0) {
-        document.getElementById("plan-donut").innerHTML = '<div class="empty">No Claude Code users in this practice</div>';
+        document.getElementById("plan-donut").innerHTML = '<div class="empty">No Claude Code users in this business unit</div>';
         document.getElementById("plan-rows").innerHTML = "";
       } else {
         C.donut(document.getElementById("plan-donut"),

@@ -138,7 +138,7 @@
 
     .r-chip-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; }
 
-    /* Practice-scope chip row — mirrors the Business Units page pattern, plus an "All practices" chip. */
+    /* Business-unit-scope chip row — mirrors the Business Units page pattern, plus an "All business units" chip. */
     .prac-scope-tabs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
       padding: 6px; border-radius: var(--r-pill); background: var(--s-overlay);
       border: 1px solid var(--b-light); max-width: max-content; }
@@ -176,7 +176,7 @@
       </div>
     </section>
 
-    <!-- Practice scope chips (aggregate only — single-user picks one user directly) -->
+    <!-- Business unit scope chips (aggregate only — single-user picks one user directly) -->
     <section class="mb-6" id="prac-scope-section">
       <div class="prac-scope-tabs" id="prac-scope-tabs"></div>
     </section>
@@ -257,7 +257,7 @@
           <div class="card-head">
             <div>
               <h2>Observed patterns</h2>
-              <div class="desc">Detections from the canonical events table — practice-grouped using the taxonomy adopted from Microsoft's AI Engineering Coach (MIT). Each finding cites the R-codes it's evidence for.</div>
+              <div class="desc">Detections from the canonical events table — business-unit-grouped using the taxonomy adopted from Microsoft's AI Engineering Coach (MIT). Each finding cites the R-codes it's evidence for.</div>
             </div>
           </div>
           <div id="obs-list" class="obs-list"></div>
@@ -434,7 +434,7 @@
       // Title + subtitle
       if (state.scope === "user") {
         const u = b.user;
-        // Practice may be unassigned (e.g. auto-created Copilot users before
+        // Business unit may be unassigned (e.g. auto-created Copilot users before
         // an admin maps them); render a neutral pill instead of throwing.
         const pr = A.practiceById(u.practice_id) || { pillClass: "pill-slate", short: "—", name: "Unassigned", color: "#94A3B8" };
         document.getElementById("title").textContent = `User forecast — ${u.display_name}`;
@@ -905,21 +905,21 @@
       render();
     });
 
-    // Practice-scope chip row (Aggregate scope only). "All practices" first,
+    // Business-unit-scope chip row (Aggregate scope only). "All business units" first,
     // then one chip per practice with this scope's monthly spend.
     function renderScopeChips() {
       const host = document.getElementById("prac-scope-tabs");
       const section = document.getElementById("prac-scope-section");
       // Hide in Single user mode — that mode picks a user directly via the
-      // user-select dropdown, practice scope only narrows the candidate list.
+      // user-select dropdown, business unit scope only narrows the candidate list.
       if (state.scope === "user") { section.style.display = "none"; return; }
       section.style.display = "";
       const active = AEUFShell.getPractice();
-      // "All practices" chip — uses the brand gradient swatch.
+      // "All business units" chip — uses the brand gradient swatch.
       const allSpend = A.USERS.reduce((s, u) => s + (u.spend_total || 0), 0);
       const chips = [
         `<button data-id="all" class="${active === 'all' ? 'active' : ''}">
-          <span class="swatch" style="background: var(--grad-brand-135);"></span>All practices
+          <span class="swatch" style="background: var(--grad-brand-135);"></span>All business units
           <span class="scope-amt">${A.fmtUsd(allSpend)}</span>
         </button>`
       ];

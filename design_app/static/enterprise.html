@@ -106,7 +106,7 @@
             Spend is unified across vendors after cross-vendor user identity has been resolved — a person
             who appears in both Copilot and Claude Code counts once in the user total. Native cost is the
             sum of what each vendor reports; normalised cost is recomputed against a single canonical
-            pricebook so totals are comparable across tools. Switch practice scope in the top-right to
+            pricebook so totals are comparable across tools. Switch business unit scope in the top-right to
             filter every chart on this page; open <b>Forecaster</b> to project spend under tool-mix and
             optimisation scenarios.
           </p>
@@ -149,7 +149,7 @@
     const C = window.AEUFCharts;
 
     function currentPractice() {
-      // OVERVIEW IS ALWAYS ORG-WIDE. Practice scope from the nav dropdown is
+      // OVERVIEW IS ALWAYS ORG-WIDE. Business unit scope from the nav dropdown is
       // honoured on Cost Analysis (its own BU dropdown) and Business Units
       // (per-BU tabs), but not here — having Overview filter by practice was
       // confusing cross-page (user picks CTO in Business Units → Overview
@@ -177,11 +177,19 @@
     function render() {
       const s = scoped();
       const pid = s.pid;
-      const practiceLabel = pid ? A.practiceById(pid).name : "All practices";
+      const practiceLabel = pid ? A.practiceById(pid).name : "All business units";
 
+      // Vendor phrasing adapts to what's actually deployed — a Copilot-only
+      // org (no Claude usage) shouldn't be told it's a "cross-vendor" view.
+      const vendors = A.hasClaude ? "GitHub Copilot and Claude Code" : "GitHub Copilot";
       document.getElementById("subtitle").innerHTML = pid
-        ? `Cost view scoped to <b style="color: ${A.practiceById(pid).color}">${esc(practiceLabel)}</b> — ${s.users.length} users across GitHub Copilot and Claude Code.`
-        : `Cross-vendor usage across <b>GitHub Copilot</b> and <b>Claude Code</b>, with a single canonical pricebook and one user identity per person.`;
+        ? `Cost view scoped to <b style="color: ${A.practiceById(pid).color}">${esc(practiceLabel)}</b> — ${s.users.length} users across ${vendors}.`
+        : (A.hasClaude
+            ? `Cross-vendor usage across <b>GitHub Copilot</b> and <b>Claude Code</b>, with a single canonical pricebook and one user identity per person.`
+            : `<b>GitHub Copilot</b> usage, with a single canonical pricebook and one user identity per person.`);
+      // The Both-vendors / Stacked toggle is only meaningful with two vendors.
+      const trendToggle = document.getElementById("trend-toggle");
+      if (trendToggle) trendToggle.style.display = A.hasClaude ? "" : "none";
 
       // Period pill — driven by the real data window from /api/bootstrap.totals.
       // Formatted Australian-style: "13 Mar → 24 May 2026" instead of the
@@ -190,13 +198,13 @@
       document.getElementById("period-text").textContent =
         A.fmtPeriodRange(A.totals.period) || "—";
 
-      // Metrics — two layouts based on practice scope:
+      // Metrics — two layouts based on business unit scope:
       // - Org view (pid == null): BILLED cost cards (subscription + usage-based)
       //   from the billing engine, which only attributes at org level because
       //   the AIC pool is org-wide.
       // - Scoped view (pid set): INFERENCE-cost cards for the practice (sum of
-      //   what providers were paid for this practice's users) + a banner
-      //   explaining that billed cost can't be honestly attributed per-practice
+      //   what providers were paid for this business unit's users) + a banner
+      //   explaining that billed cost can't be honestly attributed per-business-unit
       //   because the pool is shared. Avg cost per user becomes
       //   practice-inference / practice-users (a real number).
       const totalSpend = s.cpSpend + s.ccSpend;                    // practice inference total
@@ -232,28 +240,28 @@
         // Hide the org-level bill cards (would mislead via pool semantics).
         const avgPracticeUser = totalSpend / Math.max(s.users.length, 1);
         // Show "X% of org" only when org inference > 0; otherwise the share is
-        // 0/0 and the literal "0.0% of org" misreads as "this practice is
+        // 0/0 and the literal "0.0% of org" misreads as "this business unit is
         // negligible" when in fact the denominator is the problem (R1 F9).
         const orgShareSuffix = infBill > 0
           ? ` (${(totalSpend / infBill * 100).toFixed(1)}% of org)`
           : "";
         metricsHost.innerHTML = `
-          ${metricCard("Practice users", A.fmtInt(s.users.length),
+          ${metricCard("Business unit users", A.fmtInt(s.users.length),
             `${A.fmtInt(s.cpUsers)} Copilot · ${A.fmtInt(s.ccUsers)} Claude Code`, "users")}
-          ${metricCard("Practice inference cost (USD)", A.fmtUsd(totalSpend),
-            `what providers charged for this practice's usage${orgShareSuffix}`,
+          ${metricCard("Business unit inference cost (USD)", A.fmtUsd(totalSpend),
+            `what providers charged for this business unit's usage${orgShareSuffix}`,
             "dollar", "brand")}
           ${metricCard("Avg inference per user (USD)", A.fmtUsd(avgPracticeUser, 0),
             "practice inference ÷ practice users", "trend")}
           ${metricCard("Org billed cost (USD)", A.fmtUsd(curBill),
-            "pool-shared — see All practices for billed view", "scale", null, null,
-            "Copilot's AIC pool is shared across the whole org; per-practice billed cost can't be honestly attributed without modelling who tipped the pool into overage. The headline number you see here is the ORG bill. Switch to All practices to see the bill view.")}
+            "pool-shared — see All business units for billed view", "scale", null, null,
+            "Copilot's AIC pool is shared across the whole org; per-business-unit billed cost can't be honestly attributed without modelling who tipped the pool into overage. The headline number you see here is the ORG bill. Switch to All business units to see the bill view.")}
         `;
         // Banner explaining scope semantics for the bill
         const banner = document.getElementById("scope-banner");
         if (banner) {
           banner.innerHTML = `<div style="background:var(--harmony-sheer);border:1px solid var(--harmony);border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:0.84rem;color:var(--t-primary);">
-            <strong>Pool-shared billing:</strong> Copilot bills the whole org against one AIC pool — per-practice billed cost isn't attributed honestly without modelling who pushed it into overage. The card values here are <em>inference cost</em> (what providers charged for this practice's usage), not the practice's share of the bill. Switch to <a href="#" id="banner-clear" style="text-decoration:underline;font-weight:600;">All practices</a> for the bill view.
+            <strong>Pool-shared billing:</strong> Copilot bills the whole org against one AIC pool — per-business-unit billed cost isn't attributed honestly without modelling who pushed it into overage. The card values here are <em>inference cost</em> (what providers charged for this business unit's usage), not the business unit's share of the bill. Switch to <a href="#" id="banner-clear" style="text-decoration:underline;font-weight:600;">All business units</a> for the bill view.
           </div>`;
           const clear = document.getElementById('banner-clear');
           if (clear) clear.addEventListener('click', (e) => {
@@ -281,31 +289,33 @@
         const banner = document.getElementById("scope-banner");
         if (banner) banner.innerHTML = "";
 
-        // Headline comparison: seat vs usage-based delta. Stays prominent so
-        // the ongoing pre-/post-2026-06-01 transition is always visible —
-        // the user explicitly asked for "important to see the comparison
-        // (and probably ongoing too so we can compare base to current - or
-        // future)". Render in the org view only; per-practice attribution
-        // of bill numbers is dishonest per the pool semantics (PR #20).
+        // What are we on track to spend this month? Run-rate the in-flight
+        // month's usage-based bill to month-end, using the same day counters the
+        // overage forecast uses (anchored on the latest data month, not the wall
+        // clock). Org view only — per-business-unit bill attribution is dishonest
+        // under the shared-pool semantics (PR #20).
         const compareHost = document.getElementById("compare-banner");
         if (compareHost) {
-          const delta    = usageBill - curBill;
-          const deltaPct = curBill > 0 ? (delta / curBill * 100) : 0;
-          const dir      = delta > 0 ? "higher" : (delta < 0 ? "lower" : "the same");
-          // Direction-coded colour: more-expensive = warning, cheaper = success.
-          const accent   = delta > 0 ? "var(--warning, #f59e0b)"
-                          : delta < 0 ? "var(--success, #22c55e)"
-                          : "var(--t-muted)";
-          const sign     = delta > 0 ? "+" : (delta < 0 ? "−" : "");
-          const absDelta = A.fmtUsd(Math.abs(delta));
-          const pctText  = curBill > 0 ? ` (${sign}${Math.abs(deltaPct).toFixed(0)}%)` : "";
+          const ov     = (window.AEUF_BOOT && window.AEUF_BOOT.overage) || {};
+          const fc     = (ov.forecasts || []).find(f => f.vendor === "copilot") || (ov.forecasts || [])[0] || {};
+          const daysIn = fc.days_in_month || 0;
+          const daysEl = fc.days_elapsed  || 0;
+          const mtd    = usageBill;  // usage-based spend so far this month
+          const projected = (daysEl > 0 && daysIn > 0) ? mtd * daysIn / daysEl : mtd;
+          let moLabel = "this month";
+          if (ov.period && /^\d{4}-\d{2}$/.test(ov.period)) {
+            const [y, m] = ov.period.split("-");
+            moLabel = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" })
+              .format(new Date(Number(y), Number(m) - 1, 1));
+          }
+          const dayCtx = (daysEl > 0 && daysIn > 0) ? ` over ${daysEl} of ${daysIn} days` : "";
           compareHost.innerHTML = `<div style="background:var(--harmony-sheer);border:1px solid var(--harmony);border-radius:8px;padding:12px 18px;margin-top:14px;display:flex;align-items:baseline;gap:16px;flex-wrap:wrap;">
-            <div style="font-size:0.78rem;letter-spacing:0.05em;color:var(--t-muted);text-transform:uppercase;font-weight:600;">Bill model comparison</div>
+            <div style="font-size:0.78rem;letter-spacing:0.05em;color:var(--t-muted);text-transform:uppercase;font-weight:600;">Forecasted this month</div>
             <div style="font-size:0.95rem;color:var(--t-primary);">
-              Usage-based would bill <strong style="color:${accent};">${sign}${absDelta}${pctText}</strong> ${dir} than today's subscription model.
+              On track for <strong style="color:var(--harmony);">${A.fmtUsd(projected)}</strong> in ${moLabel}.
             </div>
             <div style="font-size:0.82rem;color:var(--t-muted);margin-left:auto;">
-              Today: <strong>${A.fmtUsd(curBill)}</strong> seat fees · From ${transition}: <strong>${A.fmtUsd(usageBill)}</strong> usage-based
+              Month-to-date <strong>${A.fmtUsd(mtd)}</strong>${dayCtx} · linear run-rate
             </div>
           </div>`;
         }
@@ -334,7 +344,7 @@
       }
       C.weeklyTrend(document.getElementById("weekly-trend"), s.weeks);
 
-      // Practice cards
+      // Business unit cards
       const card = document.getElementById("practice-card");
       const cardsHost = document.getElementById("practice-cards");
       const topUsersCard = document.getElementById("top-users-card");

@@ -84,7 +84,7 @@
 
      Returns { current_total, usage_total, per_vendor: {...} } per scenario.
 
-     Per-user / per-practice scope: bills are pooled at the org level, so we
+     Per-user / per-business-unit scope: bills are pooled at the org level, so we
      scale this scope's per-vendor inference vs the billing snapshot's per-
      vendor totals — the *delta* from baseline shows the bill impact of the
      scenario. */
