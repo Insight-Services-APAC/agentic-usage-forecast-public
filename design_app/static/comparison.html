@@ -149,7 +149,7 @@
       const maxd = [fresh.copilot, fresh["claude-code"]].filter(Boolean).sort().pop();
       const moEl = document.getElementById("vendor-donut-period");
       if (moEl && maxd) {
-        moEl.textContent = "· " + new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" }).format(new Date(maxd));
+        moEl.textContent = "· " + A.fmtMonth(new Date(maxd));
       }
       const billing = A.BILLING || {};
       const vendorsBill = billing.vendors || {};
@@ -162,7 +162,7 @@
       C.donut(document.getElementById("vendor-donut"), vData, { height: 240 });
       document.getElementById("vendor-rows").innerHTML = vData.map(d => `
         <div class="row-line">
-          <span class="name"><span class="vsw vsw-${d.vendor === 'copilot' ? 'copilot' : 'cc'}"></span>${A.VENDORS[d.vendor].label}</span>
+          <span class="name">${A.vendorSwatch(d.vendor)}${A.vendorLabel(d.vendor)}</span>
           <span class="meta">${d.sub}</span>
           <span class="val">${A.fmtUsd(d.spend)}</span>
         </div>`).join("");

@@ -548,7 +548,7 @@ npx ccusage claude daily --json &gt; <span style="color: var(--harmony);">my</sp
               return `<tr>
                 <td class="text-muted text-sm"><code style="font-size:0.78rem;">${esc(r.started_at)}</code></td>
                 <td><code style="background:var(--s-overlay); padding: 2px 7px; border-radius: 4px; font-size: 0.78rem;">${esc(r.file_name)}</code></td>
-                <td><span class="vsw vsw-${r.vendor === 'copilot' ? 'copilot' : 'cc'}"></span>${esc((A.VENDORS && A.VENDORS[r.vendor]?.short) || r.vendor)}</td>
+                <td>${A.vendorSwatch(r.vendor)}${esc(A.vendorLabel(r.vendor, { short: true }))}</td>
                 <td class="text-xs text-muted">${esc(r.user_key || '(auto)')}</td>
                 <td class="right tnum">${(r.rows_ingested || 0).toLocaleString()}</td>
                 <td class="right tnum fw-700">${(r.new_rows || 0).toLocaleString()}</td>

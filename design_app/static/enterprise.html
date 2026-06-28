@@ -132,13 +132,10 @@
       if (!sel) return;
       const meta = (window.AEUF_BOOT && window.AEUF_BOOT.period) || { options: [], current: "all" };
       const current = AEUFShell.getPeriodFromUrl();
-      const monthFmt = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" });
       const opts = [`<option value="last30">Last 30 days</option>`].concat(
         (meta.options || []).map(p => {
           const [y, m] = (p.period || "").split("-");
-          const label = y && m
-            ? monthFmt.format(new Date(Number(y), Number(m) - 1, 1))
-            : p.period;
+          const label = y && m ? A.fmtMonth(p.period) : p.period;
           return `<option value="${p.period}">${label}</option>`;
         })
       ).concat([`<option value="all">All periods</option>`]);
@@ -304,9 +301,7 @@
           const projected = (daysEl > 0 && daysIn > 0) ? mtd * daysIn / daysEl : mtd;
           let moLabel = "this month";
           if (ov.period && /^\d{4}-\d{2}$/.test(ov.period)) {
-            const [y, m] = ov.period.split("-");
-            moLabel = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" })
-              .format(new Date(Number(y), Number(m) - 1, 1));
+            moLabel = A.fmtMonth(ov.period);
           }
           const dayCtx = (daysEl > 0 && daysIn > 0) ? ` over ${daysEl} of ${daysIn} days` : "";
           compareHost.innerHTML = `<div style="background:var(--harmony-sheer);border:1px solid var(--harmony);border-radius:8px;padding:12px 18px;margin-top:14px;display:flex;align-items:baseline;gap:16px;flex-wrap:wrap;">
@@ -334,8 +329,7 @@
         } else if (periodCur && periodCur !== "all") {
           const [y, m] = periodCur.split("-");
           if (y && m) {
-            label = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" })
-              .format(new Date(Number(y), Number(m) - 1, 1));
+            label = A.fmtMonth(periodCur);
           }
         }
         wkSub.textContent = periodCur && periodCur !== "all"

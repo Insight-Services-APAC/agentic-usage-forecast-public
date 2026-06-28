@@ -18,6 +18,7 @@ import statistics
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, get_args
@@ -149,6 +150,45 @@ def _get_rw_conn() -> duckdb.DuckDBPyConnection:
     return connect(DB_PATH)
 
 
+@contextmanager
+def _ro_conn():
+    """Read-only connection scoped to a ``with`` block. CLOSE-ONLY — opens no
+    transaction; callers that need BEGIN/COMMIT/ROLLBACK run it themselves."""
+    conn = _get_conn()
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _rw_conn():
+    """Read-write connection scoped to a ``with`` block. CLOSE-ONLY — opens no
+    transaction; callers that need BEGIN/COMMIT/ROLLBACK run it themselves."""
+    conn = _get_rw_conn()
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def _stringify_ts(row: dict, *fields: str) -> dict:
+    """Copy ``row`` with each named timestamp field stringified (``str()`` when
+    truthy, ``None`` otherwise). Matches the per-row shape the admin list
+    endpoints ship."""
+    d = dict(row)
+    for f in fields:
+        d[f] = str(d[f]) if d.get(f) else None
+    return d
+
+
+def _sync_response(result: dict, ok: tuple[str, ...] = ("success",)) -> JSONResponse:
+    """Map a sync handler's ``result`` dict to a JSONResponse: 200 when
+    ``result['status']`` is in ``ok``, else 500. Identical mapping to the
+    inline forms it replaces."""
+    return JSONResponse(result, status_code=200 if result.get("status") in ok else 500)
+
+
 def _build_capabilities_section(conn: duckdb.DuckDBPyConnection) -> list[dict]:
     """Build the model-capability list for AEUF_BOOT.
 
@@ -168,7 +208,7 @@ def _build_capabilities_section(conn: duckdb.DuckDBPyConnection) -> list[dict]:
     PR #33 incident where the new YAML was not shipped in the image.
     """
     try:
-        catalog = CapabilityCatalog.load()
+        catalog = CapabilityCatalog.load_cached()
     except FileNotFoundError:
         log.warning(
             "model_capabilities.yaml not found — R1 will fall back to generic advice. "
@@ -310,8 +350,7 @@ def build_bootstrap_data(
     practice contribute. Other aggregates (billing, users) stay org-wide
     and are filtered client-side by the existing practice-scope mechanism.
     """
-    conn = _get_conn()
-    try:
+    with _ro_conn() as conn:
         # Resolve the period filter once; every query then reuses it. Empty
         # bounds (full window) → SQL predicates fall back to no-op.
         #
@@ -337,6 +376,11 @@ def build_bootstrap_data(
         if practice_slug == "all":
             practice_slug = None
         all_periods     = list_periods(conn)
+        # Read the licences/billing config ONCE — compute_bill + forecast_overage
+        # are called ~3× below and each would otherwise re-read the YAML. The
+        # functions default to load_config() when config is None; passing the
+        # same dict is behaviour-identical.
+        _bill_config = load_billing_config()
         # Practices (with colours + design pill classes)
         practices = []
         for r in conn.execute(
@@ -575,6 +619,23 @@ def build_bootstrap_data(
                 "agent_kind": agent, "vendor": vendor,
                 "spend": float(spend or 0), "events": int(evs or 0),
             })
+        # opus_share denominator/numerator in ONE pass (was a per-user query —
+        # N+1). Same period window + arithmetic as the per-user loop below:
+        # numerator = period Opus spend, denominator = period total spend.
+        opus_share_rows = conn.execute(
+            f"""
+            SELECT canonical_user_key,
+                   COALESCE(SUM(CASE WHEN lower(model) LIKE '%opus%' THEN native_cost_usd END), 0) AS opus,
+                   COALESCE(SUM(native_cost_usd), 0) AS tot
+            FROM unified_user_costs
+            WHERE {period_clause}
+            GROUP BY 1
+            """, period_params,
+        ).fetchall()
+        opus_share_by_uk: dict[str, float] = {
+            uk: (float(opus or 0) / float(tot)) if tot and tot > 0 else 0.0
+            for uk, opus, tot in opus_share_rows
+        }
         users = []
         for r in user_rows:
             (uk, dn, pr_slug, vendors_s, plan_cc, st_total, st_cp, st_cc, evs,
@@ -587,17 +648,7 @@ def build_bootstrap_data(
             # MUST share the outer query's period filter, otherwise the
             # numerator sums all-time Opus against a period-scoped denominator
             # and ratios can exceed 100% for long-tenured users.
-            opus_share = 0.0
-            if st_total and st_total > 0:
-                op_row = conn.execute(
-                    f"""
-                    SELECT COALESCE(SUM(native_cost_usd),0)
-                    FROM unified_user_costs
-                    WHERE canonical_user_key = ? AND lower(model) LIKE '%opus%'
-                      AND {period_clause}
-                    """, [uk, *period_params],
-                ).fetchone()
-                opus_share = float(op_row[0] or 0) / float(st_total)
+            opus_share = opus_share_by_uk.get(uk, 0.0)
             users.append({
                 "user_key":      uk,
                 "display_name":  dn,
@@ -668,7 +719,7 @@ def build_bootstrap_data(
         else:
             _ba = p_end or (today or date.today())
             bill_start, bill_end = period_bounds(_ba.strftime("%Y-%m"))
-        billing = billing_to_dict(compute_bill(conn, period_start=bill_start, period_end=bill_end))
+        billing = billing_to_dict(compute_bill(conn, period_start=bill_start, period_end=bill_end, config=_bill_config))
 
         # Overage forecast — run-rate projection of billable ai-credit
         # consumption vs the pooled allowance. Always the LATEST (in-progress)
@@ -676,7 +727,7 @@ def build_bootstrap_data(
         # overage THIS month?" is the question, not "did a closed month breach".
         # The org/pool-level signal + per-user drivers; no-pool vendors excluded.
         from dataclasses import asdict as _asdict
-        _ov = forecast_overage(conn, period=None)
+        _ov = forecast_overage(conn, period=None, config=_bill_config)
         # Overage is always a calendar month (the pool month). When there's no forecast to take
         # the month from, fall back to the current month — NOT the page period, which may be the
         # rolling "last30"/"all" and would leak into the UI.
@@ -756,7 +807,7 @@ def build_bootstrap_data(
         forecast_baseline = None
         if _fc_period:
             _fb_start, _fb_end = period_bounds(_fc_period)
-            _fb_bill = billing_to_dict(compute_bill(conn, period_start=_fb_start, period_end=_fb_end))
+            _fb_bill = billing_to_dict(compute_bill(conn, period_start=_fb_start, period_end=_fb_end, config=_bill_config))
             _fb_users = [
                 {"user_key": r[0], "name": r[1], "copilot": float(r[2] or 0), "claude": float(r[3] or 0),
                  "_practice": r[4]}  # private scope field, stripped before return
@@ -1032,7 +1083,7 @@ def build_bootstrap_data(
             users, viewer, key_field="user_key", name_fields=("display_name",),
             practice_field="practice_slug", drop_fields=("model_split", "agent_split"),
         )
-        # Org-wide top-spender leaderboard names: a manager must not see the
+        # Org-wide top-spender leaderboard names: a bu_owner must not see the
         # cross-practice leaderboard by name, so no practice_field here (only the
         # caller's own row survives for non-admins).
         spend_insights["top_drivers"] = _redact_individuals(
@@ -1117,8 +1168,6 @@ def build_bootstrap_data(
             # ``ALLOWED_SEVERITIES`` set is built from this list.
             "severities":       list(get_args(Severity)),
         }
-    finally:
-        conn.close()
 
 
 # ── HTML page serving ───────────────────────────────────────────────────────
@@ -1239,9 +1288,11 @@ limiter = Limiter(key_func=_rate_limit_key, default_limits=["300/minute", "30/se
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     """Attach baseline security headers to every response.
 
-    CSP keeps 'unsafe-inline' because the static UI inlines lots of small
-    bootstrap scripts and inline styles. A strict CSP would break the
-    landing page. Tighten this when the UI moves to nonce'd scripts.
+    CSP script-src is nonce-based: it DROPS 'unsafe-inline' (each inline
+    bootstrap script carries the per-response nonce stamped by _render_page)
+    and keeps 'unsafe-eval' for Plotly's bundle, which uses Function()/eval
+    internally. style-src still allows 'unsafe-inline' — the UI relies on many
+    inline style="" attributes and style injection is not script execution.
     """
     async def dispatch(self, request, call_next):
         response = await call_next(request)
@@ -1319,11 +1370,8 @@ app.mount("/assets", StaticFiles(directory=str(STATIC_DIR / "assets")), name="as
 def health() -> dict:
     """Container Apps readiness probe. Returns 200 once the events table is initialised."""
     try:
-        conn = _get_conn()
-        try:
+        with _ro_conn() as conn:
             conn.execute("SELECT 1 FROM events LIMIT 1")
-        finally:
-            conn.close()
         return {"status": "ok"}
     except Exception as e:
         # /health is the one unauthenticated endpoint — do NOT echo the
@@ -1341,12 +1389,9 @@ def _ensure_schema_on_startup() -> None:
     first start (idempotent — no-ops if /data/licenses.yaml already exists).
     """
     ensure_licenses_seed()
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         ensure_events_schema(conn)
         ensure_identity_schema(conn)
-    finally:
-        conn.close()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -1459,8 +1504,7 @@ async def ingest_copilot(request: Request, file: UploadFile = File(...)) -> dict
     # streamed to disk so it never buffers the whole body in RAM (injection:0002).
     await _save_upload_capped(file, target, _upload_cap_bytes("AEUF_MAX_UPLOAD_MB", 2048))
     started = datetime.now()
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         ensure_events_schema(conn)
         ensure_identity_schema(conn)
         df = cp_ingest(target, source=f"copilot:{file.filename}:{ingest_id}")
@@ -1480,8 +1524,6 @@ async def ingest_copilot(request: Request, file: UploadFile = File(...)) -> dict
         # Refresh + normalise
         pricing_refresh(conn)
         normalise(conn)
-    finally:
-        conn.close()
     return {"ingest_id": ingest_id, "rows": len(df), "new_rows": new_rows,
             "cost": cost, "new_users": new_users}
 
@@ -1549,8 +1591,7 @@ async def ingest_ccusage(
     # export is small, so this closes the non-admin upload-DoS (injection:0002).
     await _save_upload_capped(file, target, _upload_cap_bytes("AEUF_MAX_CCUSAGE_MB", 50))
     started = datetime.now()
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         ensure_events_schema(conn)
         ensure_identity_schema(conn)
         df = cc_ingest(target, actor=user_key, source=f"claude-code:{file.filename}:{ingest_id}")
@@ -1590,8 +1631,6 @@ async def ingest_ccusage(
         )
         pricing_refresh(conn)
         normalise(conn)
-    finally:
-        conn.close()
     return {
         "ingest_id": ingest_id, "rows": len(df), "new_rows": new_rows,
         "cost": cost, "self_service": not is_admin,
@@ -1768,7 +1807,7 @@ def api_bootstrap(request: Request, period: str | None = None,
                   practice: str | None = None) -> JSONResponse:
     """JSON-only data feed (alternative to the in-HTML inline). Requires an
     authenticated principal; per-individual data is scoped to the caller's role
-    (admin: all; manager: own practice; viewer: self) — aggregates are org-wide."""
+    (admin: all; bu_owner: own practice; viewer: self) — aggregates are org-wide."""
     user = get_user(request)  # 401 if no principal — never serve org data anonymously
     return JSONResponse(build_bootstrap_data(period=period, practice=practice, viewer=user))
 
@@ -1778,11 +1817,8 @@ def api_periods(request: Request) -> JSONResponse:
     """List every billing period (YYYY-MM) with data in the events table.
     Used by the period picker in the global nav."""
     get_user(request)  # require authentication
-    conn = _get_conn()
-    try:
+    with _ro_conn() as conn:
         return JSONResponse({"periods": list_periods(conn)})
-    finally:
-        conn.close()
 
 
 @app.get("/api/comparison")
@@ -1792,8 +1828,7 @@ def api_comparison(request: Request) -> JSONResponse:
     (consumed_aics_override, etc.) apply. Org-wide billing aggregate — visible
     to every authenticated role; requires authentication."""
     get_user(request)  # require authentication (aggregate data → no per-role scoping)
-    conn = _get_conn()
-    try:
+    with _ro_conn() as conn:
         periods = list_periods(conn)
         rows = []
         for p in periods:
@@ -1803,8 +1838,6 @@ def api_comparison(request: Request) -> JSONResponse:
         # Roll-up across all periods (uses full window, no period filter).
         all_b = billing_to_dict(compute_bill(conn))
         return JSONResponse({"periods": rows, "all": all_b})
-    finally:
-        conn.close()
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -1821,8 +1854,7 @@ def admin_claude_labels() -> JSONResponse:
     """List each Claude-Code label (actor) with a friendly name, events, spend, and date span —
     powers the 'tidy duplicate Claude labels' cleanup. Deleting one removes ONLY that label's
     Claude rows; Copilot is never touched (the delete is vendor-scoped)."""
-    conn = _get_conn()
-    try:
+    with _ro_conn() as conn:
         rows = conn.execute(
             "SELECT e.actor_id, COALESCE(MAX(u.display_name), e.actor_id) AS name, "
             "       COUNT(*) AS events, ROUND(SUM(e.native_cost_usd), 2) AS spend, "
@@ -1835,8 +1867,6 @@ def admin_claude_labels() -> JSONResponse:
              "spend": float(r[3] or 0), "first_day": str(r[4]), "last_day": str(r[5]), "email": r[6]}
             for r in rows
         ]})
-    finally:
-        conn.close()
 
 
 class ClaudeLabelDelete(BaseModel):
@@ -1905,8 +1935,7 @@ def admin_practice_coverage() -> JSONResponse:
     Returned shape: {vendor: {with_practice: int, no_practice: int,
     coverage_pct: float}}.
     """
-    conn = _get_conn()
-    try:
+    with _ro_conn() as conn:
         rows = conn.execute(
             """
             SELECT vendor,
@@ -1927,8 +1956,6 @@ def admin_practice_coverage() -> JSONResponse:
                 "coverage_pct":  round(100 * withp / total, 1) if total else 0,
             }
         return JSONResponse({"vendors": out})
-    finally:
-        conn.close()
 
 
 @app.get("/api/admin/users", dependencies=[Depends(require_admin)])
@@ -1950,8 +1977,7 @@ def admin_list_users(q: str = "", practice: str = "", limit: int = 1000) -> JSON
     user_key that rolled up into it, so admin save/delete actions can
     propagate cleanly and the UI can show "appears under N rows" detail.
     """
-    conn = _get_conn()
-    try:
+    with _ro_conn() as conn:
         where = []
         params: list = []
         if q:
@@ -2005,14 +2031,11 @@ def admin_list_users(q: str = "", practice: str = "", limit: int = 1000) -> JSON
             "last_seen":       str(r[11]) if r[11] else None,
         } for r in rows]
         return JSONResponse({"users": out})
-    finally:
-        conn.close()
 
 
 @app.patch("/api/admin/users/{user_key}", dependencies=[Depends(require_admin)])
 def admin_patch_user(user_key: str, patch: UserPatch) -> JSONResponse:
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         # Update each vendor-row's editable fields.
         updates, params = [], []
         if patch.display_name is not None:
@@ -2045,14 +2068,11 @@ def admin_patch_user(user_key: str, patch: UserPatch) -> JSONResponse:
             params,
         )
         return JSONResponse({"updated": "ok"})
-    finally:
-        conn.close()
 
 
 @app.delete("/api/admin/users/{user_key}", dependencies=[Depends(require_admin)])
 def admin_delete_user(user_key: str, drop_events: bool = True) -> JSONResponse:
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         if drop_events:
             conn.execute(
                 "DELETE FROM events WHERE actor_id IN "
@@ -2061,8 +2081,6 @@ def admin_delete_user(user_key: str, drop_events: bool = True) -> JSONResponse:
             )
         conn.execute("DELETE FROM users WHERE user_key = ?", [user_key])
         return JSONResponse({"deleted": user_key, "events_dropped": bool(drop_events)})
-    finally:
-        conn.close()
 
 
 # ── Canonical-user endpoints (PATCH + DELETE propagate to every underlying
@@ -2076,8 +2094,7 @@ def admin_patch_user_by_email(email: str, patch: UserPatch) -> JSONResponse:
     norm_email = (email or "").strip().lower()
     if not norm_email:
         raise HTTPException(400, "email path param is required")
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         updates, params = [], []
         if patch.display_name is not None:
             updates.append("display_name = ?")
@@ -2116,8 +2133,6 @@ def admin_patch_user_by_email(email: str, patch: UserPatch) -> JSONResponse:
             params,
         )
         return JSONResponse({"updated_rows": int(n_before)})
-    finally:
-        conn.close()
 
 
 @app.delete("/api/admin/users/by-email/{email}", dependencies=[Depends(require_admin)])
@@ -2128,8 +2143,7 @@ def admin_delete_user_by_email(email: str, drop_events: bool = True) -> JSONResp
     norm_email = (email or "").strip().lower()
     if not norm_email:
         raise HTTPException(400, "email path param is required")
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         # Snapshot affected rows for the response + events drop
         user_rows = conn.execute(
             "SELECT user_key, actor_id FROM users WHERE LOWER(email) = ?",
@@ -2158,14 +2172,11 @@ def admin_delete_user_by_email(email: str, drop_events: bool = True) -> JSONResp
             "deleted_keys":    [r[0] for r in user_rows],
             "events_dropped":  events_dropped,
         })
-    finally:
-        conn.close()
 
 
 @app.get("/api/admin/ingests", dependencies=[Depends(require_admin)])
 def admin_list_ingests(limit: int = 200) -> JSONResponse:
-    conn = _get_conn()
-    try:
+    with _ro_conn() as conn:
         rows = conn.execute(
             f"""
             SELECT ingest_id, file_index, started_at, completed_at,
@@ -2187,28 +2198,22 @@ def admin_list_ingests(limit: int = 200) -> JSONResponse:
             "status": r[14], "error_msg": r[15],
         } for r in rows]
         return JSONResponse({"ingests": out})
-    finally:
-        conn.close()
 
 
 @app.delete("/api/admin/ingests/{ingest_id}", dependencies=[Depends(require_admin)])
 def admin_delete_ingest(ingest_id: str) -> JSONResponse:
     """Delete every event whose source mentions this ingest_id, plus the ingest record."""
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         events_deleted = conn.execute(
             "DELETE FROM events WHERE source LIKE ?", [f"%{ingest_id}%"]
         ).fetchall()
         conn.execute("DELETE FROM ingest_runs WHERE ingest_id = ?", [ingest_id])
         return JSONResponse({"deleted_ingest": ingest_id})
-    finally:
-        conn.close()
 
 
 @app.get("/api/admin/pricing", dependencies=[Depends(require_admin)])
 def admin_list_pricing() -> JSONResponse:
-    conn = _get_conn()
-    try:
+    with _ro_conn() as conn:
         rows = conn.execute(
             """
             SELECT vendor, model,
@@ -2241,15 +2246,12 @@ def admin_list_pricing() -> JSONResponse:
                 "updated_at":          str(r[14]) if r[14] else None,
             })
         return JSONResponse({"pricing": out})
-    finally:
-        conn.close()
 
 
 @app.patch("/api/admin/pricing/{vendor}/{model:path}", dependencies=[Depends(require_admin)])
 def admin_patch_pricing(vendor: str, model: str, patch: PricingPatch) -> JSONResponse:
     _validate_pricing_route(vendor, model)
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         ensure_pricing_schema_migration(conn)
         updates, params = [], []
         for col in ("input_cost_per_token", "output_cost_per_token",
@@ -2269,16 +2271,13 @@ def admin_patch_pricing(vendor: str, model: str, patch: PricingPatch) -> JSONRes
         # Auto-renormalise so events reflect the new rate immediately.
         _normalise_events(conn)
         return JSONResponse({"updated": "ok", "vendor": vendor, "model": model})
-    finally:
-        conn.close()
 
 
 @app.post("/api/admin/pricing/{vendor}/{model:path}/reset", dependencies=[Depends(require_admin)])
 def admin_pricing_reset(vendor: str, model: str) -> JSONResponse:
     """Reset a row back to the LiteLLM-fetched original rates."""
     _validate_pricing_route(vendor, model)
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         conn.execute(
             """
             UPDATE pricing SET
@@ -2294,28 +2293,22 @@ def admin_pricing_reset(vendor: str, model: str) -> JSONResponse:
         )
         _normalise_events(conn)
         return JSONResponse({"reset": "ok"})
-    finally:
-        conn.close()
 
 
 @app.post("/api/admin/pricing/refresh", dependencies=[Depends(require_admin)])
 @limiter.limit("3/minute")
 def admin_pricing_refresh(request: Request) -> JSONResponse:
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         pricing_refresh(conn)
         _normalise_events(conn)
         return JSONResponse({"refreshed": "ok"})
-    finally:
-        conn.close()
 
 
 @app.post("/api/admin/pricing/discount/{vendor}", dependencies=[Depends(require_admin)])
 def admin_pricing_vendor_discount(vendor: str, patch: DiscountPatch) -> JSONResponse:
     """Apply an enterprise discount % to every LiteLLM-sourced row for `vendor`.
     Manual overrides are left untouched."""
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         ensure_pricing_schema_migration(conn)
         disc = max(0.0, min(float(patch.discount_pct), 100.0))
         factor = 1.0 - disc / 100.0
@@ -2335,8 +2328,6 @@ def admin_pricing_vendor_discount(vendor: str, patch: DiscountPatch) -> JSONResp
         )
         _normalise_events(conn)
         return JSONResponse({"vendor": vendor, "discount_pct": disc})
-    finally:
-        conn.close()
 
 
 # ── Licences config (admin editor) ──────────────────────────────────────────
@@ -2486,13 +2477,9 @@ def admin_sync_github_identities(request: Request, req: IdentitySyncRequest) -> 
             status_code=400,
         )
     _authorize_sync_target(slug, using_env_token=body_token is None)
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         result = sync_github_identities(conn, scope=req.scope, slug=slug, token=token)
-    finally:
-        conn.close()
-    status = 200 if result.get("status") == "success" else 500
-    return JSONResponse(result, status_code=status)
+    return _sync_response(result)
 
 
 class CopilotBillingSyncRequest(BaseModel):
@@ -2516,8 +2503,7 @@ def _run_copilot_billing_sync(
     The APP is the sole DuckDB writer: the store is on an SMB-mounted Azure File, so
     a separate job process must NEVER open it for writing (advisory locks aren't
     reliable over SMB). Both triggers therefore run this in-process."""
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         result = ingest_copilot_billing_day(conn, token, enterprise=enterprise, day=day)
         ok = result.get("status") in ("success", "partial")
         if sync_licence_count and ok:
@@ -2528,8 +2514,6 @@ def _run_copilot_billing_sync(
                 normalise(conn)
             except Exception as e:  # noqa: BLE001 — rows already committed
                 result["normalise_warning"] = str(e)
-    finally:
-        conn.close()
     return result
 
 
@@ -2555,7 +2539,7 @@ def admin_sync_copilot_billing(request: Request, req: CopilotBillingSyncRequest)
     result = _run_copilot_billing_sync(
         token=token, enterprise=enterprise, day=day, sync_licence_count=req.sync_licence_count,
     )
-    return JSONResponse(result, status_code=200 if result.get("status") in ("success", "partial") else 500)
+    return _sync_response(result, ok=("success", "partial"))
 
 
 # ── In-process nightly Copilot billing sync ─────────────────────────────────
@@ -2591,11 +2575,8 @@ async def _nightly_scheduler_loop() -> None:
     hour = nightly_hour_utc()
     log.info("nightly copilot sync scheduler started (fires %02d:00 UTC)", hour)
     try:  # startup catch-up (bounded)
-        conn = _get_conn()
-        try:
+        with _ro_conn() as conn:
             last = _last_synced_day(conn)
-        finally:
-            conn.close()
         for day in catchup_days(last, datetime.now(UTC).date()):
             log.info("nightly catch-up %s: %s", day, await asyncio.to_thread(_nightly_sync_one, day))
     except Exception as e:  # noqa: BLE001 — never let catch-up kill the loop
@@ -2646,8 +2627,7 @@ def admin_sync_log(limit: int = 25) -> JSONResponse:
     the entire audit log into JSON for a malicious-admin (or just a typo).
     """
     safe_limit = max(1, min(int(limit), 200))
-    conn = _get_conn()
-    try:
+    with _ro_conn() as conn:
         rows = conn.execute(
             "SELECT sync_id, started_at, completed_at, source, scope, target_slug, "
             "       fetched, matched, updated, status, error_msg "
@@ -2663,8 +2643,6 @@ def admin_sync_log(limit: int = 25) -> JSONResponse:
             "fetched": int(r[6] or 0), "matched": int(r[7] or 0),
             "updated": int(r[8] or 0), "status": r[9], "error_msg": r[10],
         } for r in rows]})
-    finally:
-        conn.close()
 
 
 # ── Member-CSV identity import (no GitHub PAT path) ─────────────────────────
@@ -2685,13 +2663,9 @@ async def admin_import_identity_csv(
     target = _safe_upload_target(upload_dir, file.filename)
     # Admin-only member CSV (login,email rows) — generous cap, streamed to disk.
     await _save_upload_capped(file, target, _upload_cap_bytes("AEUF_MAX_UPLOAD_MB", 2048))
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         result = sync_identities_from_file(conn, path=target, slug=file.filename or "member-csv-upload")
-    finally:
-        conn.close()
-    status = 200 if result.get("status") == "success" else 500
-    return JSONResponse(result, status_code=status)
+    return _sync_response(result)
 
 
 # ── Graph email → department → practice sync (no PAT path) ──────────────────
@@ -2728,8 +2702,7 @@ def admin_sync_graph_practices(
             {"error": f"missing credential(s) in Container App env: {', '.join(missing)}"},
             status_code=400,
         )
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         mapping = dept_practice_store.load_mapping(conn)
         result = sync_practices_from_graph(
             conn,
@@ -2739,10 +2712,7 @@ def admin_sync_graph_practices(
             mapping=mapping,
             apply=not req.dry_run,
         )
-    finally:
-        conn.close()
-    status = 200 if result.get("status") == "success" else 500
-    return JSONResponse(result, status_code=status)
+    return _sync_response(result)
 
 
 # ── BU role mapping (email → practice) CRUD ─────────────────────────────────
@@ -2760,22 +2730,16 @@ def _known_practice_slugs(conn) -> set[str]:
 
 @app.get("/api/admin/bu-roles", dependencies=[Depends(require_admin)])
 def admin_bu_roles_list() -> JSONResponse:
-    conn = _get_conn()
-    try:
+    with _ro_conn() as conn:
         rows = bu_role_mapping_store.list_mappings(conn)
         return JSONResponse({"mappings": [
-            {**r, "created_at": str(r["created_at"]) if r["created_at"] else None,
-                  "updated_at": str(r["updated_at"]) if r["updated_at"] else None}
-            for r in rows
+            _stringify_ts(r, "created_at", "updated_at") for r in rows
         ]})
-    finally:
-        conn.close()
 
 
 @app.post("/api/admin/bu-roles", dependencies=[Depends(require_admin)])
 def admin_bu_roles_upsert(patch: BuRoleMappingPatch) -> JSONResponse:
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         known = _known_practice_slugs(conn)
         if known and patch.practice.strip().lower() not in known:
             raise HTTPException(
@@ -2787,20 +2751,15 @@ def admin_bu_roles_upsert(patch: BuRoleMappingPatch) -> JSONResponse:
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
         return JSONResponse({"upserted": patch.email.strip().lower()})
-    finally:
-        conn.close()
 
 
 @app.delete("/api/admin/bu-roles/{email}", dependencies=[Depends(require_admin)])
 def admin_bu_roles_delete(email: str) -> JSONResponse:
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         removed = bu_role_mapping_store.delete_mapping(conn, email)
         if removed == 0:
             raise HTTPException(404, f"no mapping for {email!r}")
         return JSONResponse({"deleted": email.strip().lower()})
-    finally:
-        conn.close()
 
 
 # ── Department → practice mapping CRUD ──────────────────────────────────────
@@ -2811,22 +2770,16 @@ class DepartmentMappingPatch(BaseModel):
 
 @app.get("/api/admin/department-mappings", dependencies=[Depends(require_admin)])
 def admin_dept_mappings_list() -> JSONResponse:
-    conn = _get_conn()
-    try:
+    with _ro_conn() as conn:
         rows = dept_practice_store.list_mappings(conn)
         return JSONResponse({"mappings": [
-            {**r, "created_at": str(r["created_at"]) if r["created_at"] else None,
-                  "updated_at": str(r["updated_at"]) if r["updated_at"] else None}
-            for r in rows
+            _stringify_ts(r, "created_at", "updated_at") for r in rows
         ]})
-    finally:
-        conn.close()
 
 
 @app.post("/api/admin/department-mappings", dependencies=[Depends(require_admin)])
 def admin_dept_mappings_upsert(patch: DepartmentMappingPatch) -> JSONResponse:
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         known = _known_practice_slugs(conn)
         if known and patch.practice_slug.strip().lower() not in known:
             raise HTTPException(
@@ -2840,8 +2793,6 @@ def admin_dept_mappings_upsert(patch: DepartmentMappingPatch) -> JSONResponse:
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
         return JSONResponse({"upserted": patch.department.strip().lower()})
-    finally:
-        conn.close()
 
 
 @app.delete("/api/admin/department-mappings", dependencies=[Depends(require_admin)])
@@ -2853,14 +2804,11 @@ def admin_dept_mappings_delete(department: str) -> JSONResponse:
     segments — `Engineering/IT` would never match the route. Query-param
     delete sidesteps the encoding rule entirely.
     """
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         removed = dept_practice_store.delete_mapping(conn, department)
         if removed == 0:
             raise HTTPException(404, f"no mapping for department {department!r}")
         return JSONResponse({"deleted": department.strip().lower()})
-    finally:
-        conn.close()
 
 
 # ── Practices CRUD — N managers per practice via practice_managers table ────
@@ -2877,8 +2825,7 @@ def admin_practices_list() -> JSONResponse:
     yet — practice slugs are referenced from too many places to safely delete
     from the UI). Managers are loaded from the practice_managers join table.
     """
-    conn = _get_conn()
-    try:
+    with _ro_conn() as conn:
         # Single query: LEFT JOIN to pick up zero-manager practices too.
         rows = conn.execute(
             "SELECT p.name, p.display_name, p.colour, p.owner_name, "
@@ -2898,8 +2845,6 @@ def admin_practices_list() -> JSONResponse:
             if mgr:
                 out[slug]["managers"].append(mgr)
         return JSONResponse({"practices": list(out.values())})
-    finally:
-        conn.close()
 
 
 # ── DANGER zone: typed-confirm full-data wipe ───────────────────────────────
@@ -2996,13 +2941,10 @@ def admin_rehash_claude(request: Request) -> JSONResponse:
     the ccusage data can't be re-collected; copilot uses delete + re-ingest instead."""
     from aeuf.adapters import claude_code
     from aeuf.core.store import stamp_vendor_scheme
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         updated = claude_code.rehash_canonical_rows(conn)
         stamp_vendor_scheme(conn, claude_code.VENDOR)
         remaining = check_events_hash_scheme(conn)
-    finally:
-        conn.close()
     log.warning(
         "REHASH claude-code executed by admin=%s: %d rows re-hashed to v2 (project='' assumed)",
         get_user(request).email, updated,
@@ -3035,8 +2977,7 @@ def admin_practices_replace_managers(slug: str, patch: PracticeManagersPatch) ->
         if email and email not in seen:
             seen.add(email)
             cleaned.append(email)
-    conn = _get_rw_conn()
-    try:
+    with _rw_conn() as conn:
         existing = conn.execute(
             "SELECT 1 FROM practices WHERE name = ?", [slug],
         ).fetchone()
@@ -3052,5 +2993,3 @@ def admin_practices_replace_managers(slug: str, patch: PracticeManagersPatch) ->
                 [(slug, e) for e in cleaned],
             )
         return JSONResponse({"slug": slug, "managers": cleaned})
-    finally:
-        conn.close()

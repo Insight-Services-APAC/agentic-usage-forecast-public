@@ -40,7 +40,7 @@ forecaster. _All figures shown are from the bundled **synthetic** demo dataset._
 - **Per-period overrides.** When GitHub's billing engine applies filters the CSV doesn't surface, paste the official `consumed AICs` number from their calculator into `data/licenses.yaml` (or via Admin → Licences) and the dashboard matches their invoice exactly.
 - **Cross-vendor user identity.** Pulls GitHub SAML SSO mappings (`login → email`) via GraphQL `samlIdentityProvider.externalIdentities`; same person across Copilot + Claude Code collapses to one canonical row.
 - **Forecasts forward.** Project current & usage-based bills across 30 / 90 / 365-day horizons with tool-mix sliders and a six-lever optimisation diagnostic.
-- **Business-unit attribution.** Eight BUs with colour-coded rollups and per-practice drilldowns.
+- **Business-unit attribution.** Eight BUs with colour-coded rollups and per-business-unit drilldowns.
 
 ## Architecture
 
@@ -93,13 +93,21 @@ AEUF_AUTH_BYPASS=1 AEUF_LOCAL_DEV=1 \
 .venv/bin/pytest -q                                # run the tests
 ```
 
+`bulk_setup` is **required before the first `uvicorn` run** — the server creates
+empty tables on startup but does not seed demo data, so skipping it yields a
+blank dashboard. (`run-local.sh` already runs it for you.)
+
+First-run seeding needs **internet**: it fetches a pinned LiteLLM price table
+from `raw.githubusercontent.com` with no offline fallback. To seed offline, pass
+a local copy: `python -m aeuf.tools.bulk_setup --litellm-source path/to/model_prices.json`.
+
 Open <http://localhost:3420/>. The Enterprise overview is the landing page; pick a month from the period dropdown in the top nav. All configuration (env vars + config files) is documented in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md).
 
 ### Real data
 
 Upload your Copilot CSV via **Upload → Copilot CSV**. The CSV must match GitHub's "Premium Request Usage Report" schema. After ingest the data is auto-attributed to users; assign BU and SSO email via **Admin → Users** or run a GitHub SAML sync via **Admin → Identity sync** (needs a PAT with `admin:org` or `read:enterprise`).
 
-Once `users.email` is populated, run `python -m aeuf.tools.sync_practices --dry-run` to preview which users would be auto-stamped with a practice via their Entra `department` (mapping in `data/department_to_practice.csv`). Drop `--dry-run` to apply. Manual practice assignments are never overwritten.
+Once `users.email` is populated, run `python -m aeuf.tools.sync_practices --dry-run` to preview which users would be auto-stamped with a business unit via their Entra `department` (mapping in `data/department_to_practice.csv`). Drop `--dry-run` to apply. Manual business-unit assignments are never overwritten.
 
 ## Deploy to your own Azure
 
@@ -133,7 +141,7 @@ design_app/               FastAPI server + static UI (the only UI)
   ├─ auth.py              Entra Easy Auth middleware
   └─ static/              HTML + JS + CSS (no build step)
 infra/                    Bicep + deploy.sh + entra-setup.md
-tests/                    pytest suite (120+ tests)
+tests/                    pytest suite (400+ tests)
 data/                     runtime data + seed configs (mostly gitignored)
 docs/                     research notes, specs, configuration + deploy guides
 .github/workflows/        CI/CD (validate on PR, deploy on main)

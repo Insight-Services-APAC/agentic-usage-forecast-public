@@ -49,11 +49,10 @@
   function periodOptionsHtml() {
     const meta = (window.AEUF_BOOT && window.AEUF_BOOT.period) || { options: [] };
     const cur = getPeriodFromUrl();
-    const monthFmt = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" });
     const sel = v => (v === cur ? " selected" : "");
     const months = (meta.options || []).map(p => {
       const [y, m] = (p.period || "").split("-");
-      const label = (y && m) ? monthFmt.format(new Date(Number(y), Number(m) - 1, 1)) : p.period;
+      const label = (y && m) ? window.AEUF.fmtMonth(p.period) : p.period;
       return `<option value="${p.period}"${sel(p.period)}>${label}</option>`;
     }).join("");
     return `<option value="last30"${sel("last30")}>Last 30 days</option>${months}`

@@ -292,7 +292,7 @@
       // Header
       const initials = u.display_name.split(" ").map(s => s[0]).slice(0,2).join("").toUpperCase();
       const planChip = u.plan_cc ? `<span class="pill" style="background:rgba(212,14,140,0.10); color:var(--harmony);"><span class="dot"></span>${A.PLANS[u.plan_cc].label}${A.PLANS[u.plan_cc].price ? " · $" + A.PLANS[u.plan_cc].price + "/mo" : ""}</span>` : "";
-      const vendorChips = u.vendors.map(v => `<span class="pill ${v==='copilot'?'indigo':'magenta'}"><span class="vsw vsw-${v==='copilot'?'copilot':'cc'}"></span>${A.VENDORS[v].label}</span>`).join(" ");
+      const vendorChips = u.vendors.map(v => `<span class="pill ${v==='copilot'?'indigo':'magenta'}">${A.vendorSwatch(v)}${A.vendorLabel(v)}</span>`).join(" ");
 
       document.getElementById("uhdr").innerHTML = `
         <div class="flex gap-4" style="align-items:flex-start;">
@@ -381,7 +381,7 @@
       C.donut(document.getElementById("vendor-donut"), vSplit, { height: 220 });
       document.getElementById("vendor-rows").innerHTML = vSplit.map(d => `
         <div class="row-line">
-          <span class="name"><span class="vsw vsw-${d.vendor === 'copilot' ? 'copilot' : 'cc'}"></span>${A.VENDORS[d.vendor].label}</span>
+          <span class="name">${A.vendorSwatch(d.vendor)}${A.vendorLabel(d.vendor)}</span>
           <span class="meta">${A.fmtInt(d.events)} events</span>
           <span class="val">${A.fmtUsd(d.spend)}</span>
         </div>`).join("");
@@ -539,11 +539,10 @@
     function wirePeriodDropdown() {
       const pSel = document.getElementById("hero-period-scope");
       const meta = (window.AEUF_BOOT && window.AEUF_BOOT.period) || { options: [], current: "all" };
-      const monthFmt = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" });
       pSel.innerHTML = `<option value="last30">Last 30 days</option>`
         + (meta.options || []).map(p => {
             const [y, m] = (p.period || "").split("-");
-            const label = y && m ? monthFmt.format(new Date(Number(y), Number(m) - 1, 1)) : p.period;
+            const label = y && m ? A.fmtMonth(p.period) : p.period;
             return `<option value="${p.period}">${label}</option>`;
           }).join("")
         + `<option value="all">All periods</option>`;

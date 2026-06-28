@@ -14,13 +14,11 @@
     "claude-code": _nullsafe(w["claude-code"]),
   }));
   const PRACTICE_ROLLUP = boot.practice_rollup || [];
-  const PLAN_MIX  = boot.plan_mix || [];
   const MODELS    = boot.models || [];
   // Capability catalog: per-model SWE-bench scores, tier, and pre-computed
   // best-swap suggestions. Used by R1 to produce concrete substitution
   // advice instead of generic "use Sonnet" messages.
   const CAPABILITIES = boot.capabilities || [];
-  const UPLOADS   = boot.uploads || [];
   const totals    = boot.totals || {};
   const VENDOR_SPLIT = boot.vendor_split || [];
   const BILLING   = boot.billing || {};
@@ -32,7 +30,6 @@
   const POOL_THRESHOLD    = Number(boot.pool_threshold_usd || 0);
   const SPEND_INSIGHTS    = boot.spend_insights || { concentration: [], top_drivers: [], segments: [] };
   const ORGANIZATIONS     = boot.organizations || [];
-  const PRODUCTS          = boot.products || [];
 
   const VENDORS = {
     "copilot":     { label: "GitHub Copilot",  short: "Copilot",     color: "#5990f0" },
@@ -115,6 +112,28 @@
       return `${_auDayMonth.format(d0)} → ${_auFull.format(d1)}`;
     }
     return `${_auFull.format(d0)} → ${_auFull.format(d1)}`;
+  };
+  // Month-and-year label: "2026-05" or a Date → "May 2026". Used for period
+  // dropdown labels, donut/period captions, overage month tags. A "YYYY-MM"
+  // string is anchored to the 1st in local time (matches the prior inline
+  // `new Date(Number(y), Number(m) - 1, 1)` reconstruction); a Date passes
+  // straight through. Falls back to the raw input if it can't be parsed.
+  const _auMonthYear = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" });
+  const fmtMonth = periodOrDate => {
+    if (!periodOrDate) return "";
+    let d;
+    if (periodOrDate instanceof Date) {
+      d = periodOrDate;
+    } else {
+      const m = String(periodOrDate).match(/^(\d{4})-(\d{2})/);
+      if (m) {
+        d = new Date(Number(m[1]), Number(m[2]) - 1, 1);
+      } else {
+        d = new Date(periodOrDate);
+      }
+    }
+    if (isNaN(d.getTime())) return String(periodOrDate);
+    return _auMonthYear.format(d);
   };
 
   const practiceById = id => PRACTICES.find(p => p.id === id);
@@ -300,6 +319,20 @@
   }
   window.esc = esc;
 
+  // Vendor swatch dot + label helpers. Standardise the inline
+  // `<span class="vsw vsw-${v==='copilot'?'copilot':'cc'}"></span>` + label
+  // duplicated across the dashboards. CSS classes (.vsw / .vsw-copilot /
+  // .vsw-cc) live in styles.css. The two real vendors are "copilot" and
+  // "claude-code"; vendorSwatch keys off "claude-code" → cc, everything else
+  // → copilot (identical output to the prior `==='copilot'?...:'cc'` form for
+  // both live vendors).
+  function vendorSwatch(vendor) {
+    return `<span class="vsw vsw-${vendor === "claude-code" ? "cc" : "copilot"}"></span>`;
+  }
+  function vendorLabel(vendor, { short } = {}) {
+    return VENDORS[vendor]?.[short ? "short" : "label"] ?? vendor;
+  }
+
   // Whether this deployment has any Claude-Code usage in scope. Copilot-only
   // deployments (no ccusage uploaded) use this to hide Claude-specific UI.
   const HAS_CLAUDE =
@@ -307,14 +340,15 @@
     || (totals && ((totals.spend_cc || 0) > 0 || (totals.cc_users || 0) > 0));
   window.AEUF = {
     esc, hasClaude: HAS_CLAUDE,
-    PRACTICES, VENDORS, PLANS, MODELS, CAPABILITIES, USERS, WEEKS, PRACTICE_ROLLUP, PLAN_MIX,
-    OPTIMISATIONS, DETECTIONS, SEVERITIES, UPLOADS, VENDOR_SPLIT, BILLING,
+    PRACTICES, VENDORS, PLANS, MODELS, CAPABILITIES, USERS, WEEKS, PRACTICE_ROLLUP,
+    OPTIMISATIONS, DETECTIONS, SEVERITIES, VENDOR_SPLIT, BILLING,
     forecast_baseline: boot.forecast_baseline || null,
     capabilityFor, dominantSwappableFrontier,
-    CUMULATIVE_AIC, POOL_THRESHOLD, SPEND_INSIGHTS, ORGANIZATIONS, PRODUCTS,
+    CUMULATIVE_AIC, POOL_THRESHOLD, SPEND_INSIGHTS, ORGANIZATIONS,
     BOOT: { data_freshness: FRESHNESS, period: PERIOD },
     totals,
-    fmtUsd, fmtInt, fmtPct, fmtTokens, fmtDateAU, fmtPeriodRange,
+    fmtUsd, fmtInt, fmtPct, fmtTokens, fmtDateAU, fmtPeriodRange, fmtMonth,
+    vendorSwatch, vendorLabel,
     practiceById, userById, userModelSplit, userAgentSplit, userVendorSplit, userDaily,
     practiceWeekly, diagnose, recommendedCodes,
   };

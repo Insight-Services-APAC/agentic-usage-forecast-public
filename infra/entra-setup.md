@@ -48,12 +48,17 @@ The middleware in `design_app/auth.py` reads the `roles` claim with these exact 
 
 ## 5. Patch the redirect URI after Container Apps deploys
 
-After `az deployment group create` finishes, grab the FQDN from the
-deployment output:
+The simplest source of the FQDN is the **phase-1 console output** — `deploy.sh
+phase1` prints `App FQDN:` and `Redirect URI:` directly. If you need to fetch it
+afterwards, note that `deploy.sh` names its deployments `aeuf-p1-<timestamp>` /
+`aeuf-p2-<timestamp>` — there is **no** deployment named `main`, so
+`-n main` will fail. Look the latest phase-1 deployment up by prefix:
 
 ```bash
 RG=rg-aeuf   # or your AZURE_RESOURCE_GROUP
-APP_FQDN=$(az deployment group show -g "$RG" -n main \
+P1=$(az deployment group list -g "$RG" \
+  --query "[?starts_with(name,'aeuf-p1')] | [0].name" -o tsv)
+APP_FQDN=$(az deployment group show -g "$RG" -n "$P1" \
   --query properties.outputs.appFqdn.value -o tsv)
 echo "$APP_FQDN"   # e.g. <your-app>.<random>.<region>.azurecontainerapps.io
 ```

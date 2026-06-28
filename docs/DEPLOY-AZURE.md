@@ -72,13 +72,30 @@ export AEUF_GITHUB_ENTERPRISE_SLUG=your-enterprise
 export AEUF_GITHUB_ADMIN_TOKEN=<classic enterprise PAT with manage_billing:enterprise>
 ```
 
+> **⚠️ `deploy.sh phase2` does NOT pass these billing-API params.** Phase 2
+> passes its parameters inline and **omits** `githubEnterpriseSlug` and
+> `nightlySyncEnabled`, so re-running `phase2` reverts them to the Bicep defaults
+> (slug → empty, nightly → `false`) — silently disabling the live Copilot billing
+> API and the nightly sync, even if you exported the env vars above. Until
+> `deploy.sh` is fixed, either:
+> - **(a)** configure the billing token/slug in the **Admin UI** after deploy
+>   (it persists in the DB, not via Bicep), or
+> - **(b)** deploy via
+>   `az deployment group create … --parameters infra/main.bicepparam` instead of
+>   `deploy.sh phase2` — the `.bicepparam` reads `AEUF_GITHUB_ENTERPRISE_SLUG` /
+>   `AEUF_NIGHTLY_SYNC_ENABLED` from your environment, so the values stick.
+
 Optional — RBAC mode (run `preflight` first to pick one):
 
 ```bash
-# true  → managed identity for ACR pull + Storage (needs Owner / User Access Admin)
-# false → ACR admin user + storage key (works with plain Contributor)  [default]
+# true  → managed identity for ACR pull + Storage (needs Owner / User Access Admin)  [default]
+# false → ACR admin user + storage key (Contributor opt-out — works with plain Contributor)
 export AEUF_USE_MANAGED_IDENTITY=true
 ```
+
+> The secure default is `AEUF_USE_MANAGED_IDENTITY=true` (managed identity; needs
+> Owner / User Access Administrator on the RG). If you only have plain Contributor,
+> opt out with `AEUF_USE_MANAGED_IDENTITY=false`.
 
 See [`CONFIGURATION.md`](CONFIGURATION.md) for the full variable list and defaults.
 
@@ -101,6 +118,12 @@ App FQDN:     https://aeuf-app.<region-hash>.azurecontainerapps.io/
 Redirect URI: https://aeuf-app.<region-hash>.azurecontainerapps.io/.auth/login/aad/callback
 ACR name:     aeuf<env><hash>
 ```
+
+The `<env>` in the ACR/storage names is `AEUF_ENV` (default `prod`). **Note:**
+local `./deploy.sh build` only finds a `prod`-suffixed ACR — for a non-prod
+`AEUF_ENV`, build via the GitHub workflow or `az acr build` directly. Changing
+`envName` also creates a brand-new, **separate** set of storage/ACR resources
+(it does not rename the existing ones).
 
 ---
 
@@ -193,6 +216,13 @@ Configure on the GitHub repo (Settings → Secrets and variables → Actions):
 | `AZURE_RESOURCE_GROUP` | Target resource group | `rg-aeuf` |
 | `AEUF_CONTAINER_APP_NAME` | Container App name | `aeuf-app` |
 
+> **⚠️ Trap — `AZURE_RESOURCE_GROUP` is not just a "default".** If your RG is
+> **not** `rg-aeuf`, you **must** set this Actions **Variable**. Otherwise CI's
+> ACR discovery runs against `rg-aeuf`, finds nothing, and the build job fails
+> with the misleading error
+> `No ACR with tag project=aeuf found in rg-aeuf. Run infra/deploy.sh phase1 first.`
+> — even though you ran `phase1` correctly, just in a different RG.
+
 The federated-credential setup for the service principal (so OIDC trusts your
 repo's `main` branch and PRs) is documented in
 [`../infra/README.md`](../infra/README.md) under "GitHub OIDC federation".
@@ -202,3 +232,11 @@ Once configured, **push to `main`** (paths under `design_app/`, `src/aeuf/`,
 build, updates the Container App, polls the new revision until Healthy, and
 smoke-tests `/health`. Pull requests run a build + test validation job with **no**
 Azure access (so fork PRs are safe).
+
+> **⚠️ CI auto-deploy is IMAGE-ONLY.** The workflow's deploy step runs
+> `az containerapp update --image …` only — it does **not** apply Bicep
+> (`infra/main.bicep`). Any change to env vars, health probes, RBAC mode, scale,
+> Key Vault, or the GitHub billing-API params requires a manual
+> `./infra/deploy.sh phase2` (or `az deployment group create`). A merged change
+> under `infra/**` rebuilds and rolls the image, but leaves the deployed infra
+> **unchanged** — the new Bicep is never applied by CI.

@@ -50,10 +50,6 @@ DEMO_LEAD_COPILOT_USERNAME: Final[str] = "synth_user_00001"
 COPILOT_PLAN: Final[str] = "enterprise"
 
 
-def _slugify_name(name: str) -> str:
-    return name.lower().replace(" ", "_").replace("-", "_")
-
-
 def _display_name_for_copilot(username: str) -> str:
     """Convert 'synth_user_00042' → 'Synth User 00042' for display."""
     parts = username.replace("_", " ").title()

@@ -41,7 +41,6 @@ if TYPE_CHECKING:
 
 
 GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
-PAGE_SIZE = 100   # GraphQL max for externalIdentities
 
 
 # ── GraphQL queries ─────────────────────────────────────────────────────────

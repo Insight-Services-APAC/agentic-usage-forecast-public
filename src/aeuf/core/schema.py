@@ -124,9 +124,6 @@ CANONICAL_EVENT_COLUMNS: Final[tuple[Column, ...]] = (
 )
 
 
-_COLUMN_INDEX: Final[dict[str, Column]] = {c.name: c for c in CANONICAL_EVENT_COLUMNS}
-
-
 def column_names() -> tuple[str, ...]:
     """Return canonical column names in their declared (storage) order."""
     return tuple(c.name for c in CANONICAL_EVENT_COLUMNS)

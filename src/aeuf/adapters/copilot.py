@@ -27,20 +27,6 @@ REQUIRED_SOURCE_COLUMNS: Final[frozenset[str]] = frozenset({
     "organization", "cost_center_name", "aic_quantity", "aic_gross_amount",
 })
 
-# Columns GitHub has carried at various times but which the canonical row can
-# survive without. Tolerated whether present or absent. Known drift:
-#   - premiumRequestUsageReport (≤ Apr 2026): had `exceeds_quota`, no `repository`.
-#   - AIUsageReport (May 2026+): dropped `exceeds_quota`, added `repository`,
-#     and `total_monthly_quota` went to 0 (per-seat quota retired).
-#   - AIUsageReport (Jun 2026+, all-credit billing): `total_monthly_quota`
-#     returned as a pooled allowance; `sku`/`unit_type` flipped from
-#     premium-request to ai-credit (see module docstring & AGENTS.md).
-OPTIONAL_SOURCE_COLUMNS: Final[frozenset[str]] = frozenset({
-    "unit_type", "applied_cost_per_quantity", "gross_amount",
-    "discount_amount", "net_amount", "total_monthly_quota",
-    "exceeds_quota", "repository",
-})
-
 # Columns hashed to form the per-row idempotency key. This is the row's IDENTITY
 # (the bucket the usage belongs to) — deliberately NOT the measures (`quantity`,
 # `aic_quantity`, cost). That makes re-ingesting a partial-month export upsert

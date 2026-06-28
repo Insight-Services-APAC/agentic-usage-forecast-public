@@ -106,18 +106,79 @@
     </section>
 
     <div class="admin-tabs" id="admin-tabs">
-      <button class="active" data-pane="users">Users</button>
-      <button data-pane="files">Files &amp; data</button>
-      <button data-pane="pricing">Cost table</button>
-      <button data-pane="licences">Licences</button>
-      <button data-pane="identity">Identity sync</button>
+      <button class="active" data-pane="setup">Setup</button>
       <button data-pane="practices">Business units</button>
-      <button data-pane="bu-roles">BU role mapping</button>
+      <button data-pane="licences">Licences</button>
+      <button data-pane="files">Files &amp; data</button>
+      <button data-pane="users">Users</button>
+      <button data-pane="identity">Identity sync</button>
       <button data-pane="dept-mappings">Department mapping</button>
+      <button data-pane="bu-roles">BU role mapping</button>
+      <button data-pane="pricing">Cost table</button>
     </div>
 
+    <!-- ─────────────────────────── Setup tab ─────────────────────────── -->
+    <section class="pane active" id="pane-setup">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Getting started</h2>
+            <div class="text-xs text-muted mt-2">
+              First-run checklist for a new org. Work top to bottom — each step
+              links to the tab (or page) where you do it. Optional steps only
+              matter if you use the relevant integration.
+            </div>
+          </div>
+        </div>
+        <ol style="margin:14px 0 0 0; padding-left:22px; line-height:1.7; font-size:0.92rem; color:var(--t-primary);">
+          <li>
+            <strong>Define your business units</strong> —
+            seeded from <code>data/practices.csv</code> on first run; edit the
+            manager links on <a href="#" data-goto-pane="practices">Business units</a>.
+          </li>
+          <li>
+            <strong>Set your billing model</strong> —
+            seat counts, rates, and AIC pool per vendor
+            (<code>data/licenses.yaml</code>) on <a href="#" data-goto-pane="licences">Licences</a>.
+          </li>
+          <li>
+            <strong>Get usage data in</strong> —
+            upload a Copilot CSV or Claude Code (ccusage) export on the
+            <a href="upload.html">Upload page</a>; review ingests under
+            <a href="#" data-goto-pane="files">Files &amp; data</a>.
+            <span class="text-muted">(Copilot billing API is an <em>optional</em> alternative to the CSV →
+            <a href="#" data-goto-pane="identity">Identity sync</a>.)</span>
+          </li>
+          <li>
+            <em>optional</em> — <strong>(GitHub SAML) Resolve identities</strong> —
+            so one person's Copilot + Claude usage collapses into a single row →
+            <a href="#" data-goto-pane="identity">Identity sync</a>.
+          </li>
+          <li>
+            <strong>Attribute users to business units</strong> —
+            automatically via the Entra Graph manager chain
+            (<em>optional</em>; set up <a href="#" data-goto-pane="dept-mappings">Department mapping</a> first)
+            or manually on <a href="#" data-goto-pane="users">Users</a>.
+          </li>
+          <li>
+            <strong>Review users</strong> →
+            <a href="#" data-goto-pane="users">Users</a>.
+          </li>
+          <li>
+            <em>optional</em> — <strong>Negotiated rates</strong> on
+            <a href="#" data-goto-pane="pricing">Cost table</a>;
+            scope the <code>bu_owner</code> role on
+            <a href="#" data-goto-pane="bu-roles">BU role mapping</a>.
+          </li>
+        </ol>
+        <div class="text-xs text-muted" style="margin-top:16px;">
+          Full guide: <code>ONBOARDING.md</code> and <code>docs/CONFIGURATION.md</code>.
+        </div>
+      </div>
+    </section>
+
     <!-- ─────────────────────────── Users tab ─────────────────────────── -->
-    <section class="pane active" id="pane-users">
+    <section class="pane" id="pane-users">
       <!-- Business-unit-coverage banner. Populated by loadPracticeCoverage()
            when a vendor has <80% of users with a business unit assigned.
            Cost Analysis BU filter silently returns "no data" for vendors
@@ -313,6 +374,9 @@
               <code>AEUF_GITHUB_ADMIN_TOKEN</code> Container App secret, or
               entered below for a one-off run (not persisted).
             </div>
+            <div class="text-xs text-muted mt-2" style="font-style:italic;">
+              Optional — only if you use GitHub SAML SSO / Entra Graph.
+            </div>
           </div>
         </div>
         <div class="admin-toolbar" style="margin-top: 12px;">
@@ -320,7 +384,7 @@
             <option value="org" selected>Org scope</option>
             <option value="enterprise">Enterprise scope</option>
           </select>
-          <input class="input" id="gh-slug" placeholder="org or enterprise slug, e.g. acme-apac" value="acme-apac" style="min-width: 320px;">
+          <input class="input" id="gh-slug" placeholder="org or enterprise slug, e.g. acme-apac" style="min-width: 320px;">
           <input class="input" id="gh-token" type="password" placeholder="optional: paste PAT (else uses env var)" style="min-width: 320px;">
           <div class="right">
             <button class="btn btn-primary" id="gh-sync-btn">Run sync now</button>
@@ -344,7 +408,7 @@
           </div>
         </div>
         <div class="admin-toolbar" style="margin-top: 12px;">
-          <input class="input" id="cb-ent" placeholder="enterprise slug (else env)" value="acme-enterprise" style="min-width: 280px;">
+          <input class="input" id="cb-ent" placeholder="enterprise slug (else env)" style="min-width: 280px;">
           <input class="input" id="cb-day" type="date" style="max-width: 180px;" title="Day to fetch (default: yesterday)">
           <input class="input" id="cb-token" type="password" placeholder="optional: paste PAT (else uses env var)" style="min-width: 300px;">
           <div class="right">
@@ -465,6 +529,9 @@
               mapping row, a <code>bu_owner</code> default-denies (sees
               nothing). Admins and viewers ignore this table.
             </div>
+            <div class="text-xs text-muted mt-2" style="font-style:italic;">
+              Optional — only if you use GitHub SAML SSO / Entra Graph.
+            </div>
           </div>
         </div>
         <div class="admin-toolbar" style="margin-top: 12px;">
@@ -496,6 +563,9 @@
               Consumed by the Graph business-unit sync above. Add a row for every
               department string HR sets on Entra users that doesn't already
               map; the sync will then auto-stamp those users on the next run.
+            </div>
+            <div class="text-xs text-muted mt-2" style="font-style:italic;">
+              Optional — only if you use GitHub SAML SSO / Entra Graph.
             </div>
           </div>
         </div>
@@ -529,6 +599,7 @@
       btn.addEventListener('click', () => {
         document.querySelectorAll('.admin-tabs button').forEach(b => b.classList.toggle('active', b === btn));
         document.querySelectorAll('.pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + btn.dataset.pane));
+        if (btn.dataset.pane === 'setup')         {}  // static pane — no data load
         if (btn.dataset.pane === 'users')         { loadUsers(); loadPracticeCoverage(); }
         if (btn.dataset.pane === 'files')         loadIngests();
         if (btn.dataset.pane === 'pricing')       loadPricing();
@@ -538,6 +609,16 @@
         if (btn.dataset.pane === 'bu-roles')      loadBuRoles();
         if (btn.dataset.pane === 'dept-mappings') loadDeptMappings();
       });
+    });
+
+    // Setup-checklist links switch tabs by clicking the matching tab button.
+    // Delegated (no inline on*= handlers — nonce CSP drops 'unsafe-inline').
+    document.addEventListener('click', (e) => {
+      const el = e.target.closest('[data-goto-pane]');
+      if (!el) return;
+      e.preventDefault();
+      const tab = document.querySelector('.admin-tabs button[data-pane="' + el.dataset.gotoPane + '"]');
+      if (tab) tab.click();
     });
 
     function toast(msg, kind) {
@@ -682,7 +763,7 @@
             <button class="action-btn danger" data-act="delete">Delete</button>
           </td>
         </tr>`;
-      }).join("");
+      }).join("") || `<tr><td colspan="9" class="text-muted text-sm" style="padding:18px;text-align:center;">No users yet. Upload a Copilot CSV or ccusage export on the Upload page, or run a billing-API sync — users appear here automatically.</td></tr>`;
       document.getElementById('users-count').textContent = data.users.length.toLocaleString() + ' users';
     }
 
@@ -771,7 +852,7 @@
             <button class="action-btn danger" data-act="delete-ingest">Delete</button>
           </td>
         </tr>
-      `).join("");
+      `).join("") || `<tr><td colspan="8" class="text-muted text-sm" style="padding:18px;text-align:center;">No data ingested yet. Add data on the Upload page; this tab is the ingest history + maintenance.</td></tr>`;
     }
 
     document.querySelector('#ingests-table tbody').addEventListener('click', async (e) => {
@@ -1390,7 +1471,7 @@
             <div class="text-xs text-muted" style="margin-top:3px;">${(p.managers || []).length} manager${(p.managers || []).length !== 1 ? 's' : ''}</div>
           </td>
           <td style="vertical-align:top;padding-top:10px;"><button class="btn btn-ghost btn-sm" data-prac-save>Save</button></td>
-        </tr>`).join('') || `<tr><td colspan="4" class="text-muted text-sm" style="padding:18px;text-align:center;">No business units yet — seed via bulk_setup or first-run auto-seed.</td></tr>`;
+        </tr>`).join('') || `<tr><td colspan="4" class="text-muted text-sm" style="padding:18px;text-align:center;">No business units yet. They're seeded from data/practices.csv on first run — see the Setup tab.</td></tr>`;
 
       tbody.querySelectorAll('[data-prac-save]').forEach(btn => {
         btn.addEventListener('click', async () => {

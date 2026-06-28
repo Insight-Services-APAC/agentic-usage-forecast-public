@@ -23,13 +23,52 @@ Claude Code in token classes) and bills on its own model. AEUF:
 6. Attributes spend to **users and business units (practices)**.
 7. **Forecasts** forward and simulates tool-mix / optimisation what-ifs.
 
+## Agent quickstart
+
+Enough to act from the first screen. Deep detail follows in the sections below.
+
+**Run / test.**
+
+```bash
+scripts/run-local.sh                 # blessed local entrypoint: seeds the demo DB via
+                                     #   `python -m aeuf.tools.bulk_setup` if data/events.duckdb
+                                     #   is missing, then serves on :3420 with auth bypassed
+                                     #   (AEUF_AUTH_BYPASS=1 + AEUF_LOCAL_DEV=1 — local-dev only).
+                                     #   ⚠️ first-run seeding fetches the LiteLLM pricebook over the network.
+# Raw alternative (no seeding, no bypass):
+pip install -e '.[dev]'             # `dev` pulls in the `web` extra (fastapi, uvicorn,
+                                     #   python-multipart, jinja2, slowapi)
+uvicorn design_app.server:app --port 3420
+.venv/bin/pytest -q                  # tests (~406)
+ruff check . && ruff format --check .   # lint
+```
+
+**Where to change each concern** (one-line map):
+
+| Concern | File(s) |
+|---|---|
+| Canonical schema | `src/aeuf/core/schema.py` |
+| Adapters | `src/aeuf/adapters/{copilot,claude_code}.py` |
+| Pricebook | `src/aeuf/core/pricing.py` |
+| Billing | `src/aeuf/core/billing.py` + `data/licenses.yaml` |
+| Forecast | `src/aeuf/core/forecast.py` — **MUST mirror `design_app/static/assets/forecast.js`** |
+| UI | `design_app/static/` |
+
+**Deploy.** CI is **image-only** — merging a Bicep change passes CI green but does NOT
+apply it. Infra changes need a manual `infra/deploy.sh` run. See §Deploy model.
+
+**All settings + auth.** `docs/CONFIGURATION.md` is the canonical settings reference;
+`docs/DEPLOY-AZURE.md` covers deploy; roles are in §Auth & roles below.
+
+**Before committing.** Run the [Quality gate](#quality-gate).
+
 ## Status
 
 Beta. Ingests Copilot + Claude Code. The Copilot usage-based-billing
 reconciliation matches GitHub's official calculator for a real enterprise (via
 per-period overrides — see Billing). Anthropic's Claude Enterprise rates in
 `data/licenses.yaml` are **placeholders** pending confirmation from your Anthropic
-account contact. 120 tests pass; `ruff` clean.
+account contact. The pytest suite (~406 tests) passes; `ruff` clean.
 
 ## Architecture
 
@@ -64,6 +103,72 @@ into each page above `assets/data.js`. There is no SPA framework and no client b
 > Jun 2026 (its one reusable module moved to `src/aeuf/core/forecast.py`). Do not add new
 > views as Streamlit pages — add a `design_app/static/<page>.html` + wire it into the
 > `AEUF_BOOT` payload in `design_app/server.py`.
+
+## Auth & roles
+
+Container Apps Easy Auth validates the user against Entra and forwards
+`X-MS-CLIENT-PRINCIPAL`; `design_app/auth.py` parses it (`_parse_principal`) and maps
+the Entra `roles` claim to **three app roles**:
+
+| Role | Sees |
+|---|---|
+| `aeuf.admin` | all data; the admin UI. |
+| `aeuf.bu_owner` | their business unit's named individuals only — and **default-denies to "self"** when their practice is unmapped (was a privilege-escalation bug; see `AeufUser.can_see_practice`). |
+| `aeuf.viewer` / no role | their own row only. |
+
+**Unauthenticated → 401** (`get_user` raises) — org data is never served anonymously.
+
+Redaction lives in `build_bootstrap_data`, which calls `auth.visibility(viewer)` →
+`(mode, practice_slug, email)` with `mode ∈ {all, practice, self}`, then runs
+`_redact_individuals` over the per-named-individual arrays (`users[]`, spend top-drivers,
+overage drivers, forecast per-user). `_redact_individuals` hides **out-of-scope NAMED
+individuals** (name/email/key → `(hidden)`/anon) while **preserving array length and every
+numeric field** — so billing, totals, plan-mix and every org-wide aggregate stay visible to
+**every authenticated role**. Admin endpoints gate on `Depends(require_admin)` (**403** on
+the wrong role).
+
+- **Local-dev bypass**: `AEUF_AUTH_BYPASS=1` **+** `AEUF_LOCAL_DEV=1` (treats every request
+  as `admin@local`). Refused — loudly — in a deployed env (`CONTAINER_APP_NAME` /
+  `WEBSITE_SITE_NAME` present). `scripts/run-local.sh` sets both for you.
+- **Bootstrap admin**: `AEUF_FORCE_ADMINS` (comma-separated emails) always promote to
+  `aeuf.admin`, surviving an Entra misconfiguration.
+- ⚠️ **There is no `manager` role** — it's `aeuf.bu_owner`. (The UI label is "business
+  unit"; the role/code keep "practice" — see §Conventions.)
+
+## Deploy model (read before touching `infra/`)
+
+CI (`.github/workflows/deploy.yml`) on merge to `main` is **image-only**: it builds/pushes
+the container image and runs `az containerapp update --image …`. **It does NOT apply
+Bicep.** Infra changes — `infra/*.bicep` (scale, env vars, secrets, Easy Auth) — require a
+manual **two-phase** `infra/deploy.sh` run:
+
+- **`phase1`** — deploys Bicep with `enableAuth=false` + a bootstrap image (so the app comes
+  up before the real image exists).
+- **`phase2`** — re-deploys with auth **on**, **preserving** the already-pushed image. Needs
+  `AEUF_ENTRA_CLIENT_ID` / `AEUF_ENTRA_CLIENT_SECRET`; set `AEUF_FORCE_ADMINS` first or
+  nobody can reach the admin UI.
+
+⚠️ **A merged Bicep change passes CI green but does NOT deploy** — someone must run
+`infra/deploy.sh` by hand. Full walkthrough: `docs/DEPLOY-AZURE.md`.
+
+## Security model
+
+Don't regress these (each has a test and a one-line rationale in `server.py`):
+
+- **Nonce-based CSP** via `SecurityHeadersMiddleware`: `script-src` carries a per-response
+  `'nonce-…'` (stamped by `_render_page` onto every inline `<script>`) and has **NO
+  `'unsafe-inline'`**. `'unsafe-eval'` is **kept** — Plotly's bundle uses `Function()`/`eval`
+  internally. `style-src` keeps `'unsafe-inline'` (inline `style=""` attributes; not script
+  execution).
+- **Upload caps**: streamed, byte-counted (`_save_upload_capped` / `_read_upload_capped`) →
+  **413** over the limit (env-tunable, e.g. `AEUF_MAX_UPLOAD_MB`; see CONFIGURATION.md).
+- **Confused-deputy guard**: `_authorize_sync_target` allowlists the org/enterprise the
+  server's own high-privilege PAT may target (`AEUF_GITHUB_ALLOWED_SLUGS` ∪
+  `AEUF_GITHUB_ENTERPRISE_SLUG`). Don't bypass it — a request supplying its own token may
+  target anything that token authorizes.
+- **Secrets**: sync tokens are `SecretStr` (masked in logs).
+- **Output-encode** any DB-stored string rendered into `innerHTML` through `esc()`
+  (`assets/data.js`) — the stored-XSS defence the nonce CSP backstops.
 
 ## Data sources
 
@@ -349,8 +454,10 @@ AGENTS.md / CLAUDE.md / README.md
 ## Stack
 
 - **Python 3.11+** — `pandas`, `duckdb`, `pyyaml` (runtime); `pytest`, `ruff` (dev).
-  The FastAPI UI also needs `fastapi`, `uvicorn[standard]`, `python-multipart`, `jinja2`
-  (installed alongside `-e '.[dev]'` — see `README.md`).
+  The FastAPI UI deps live in the **`web` extra** (`fastapi`, `uvicorn[standard]`,
+  `python-multipart`, `jinja2`, `slowapi`); `pip install -e '.[dev]'` pulls `web` in
+  transitively, so one install covers everything. `scripts/run-local.sh` is the blessed
+  local entrypoint — see §Agent quickstart.
 - **DuckDB** as the analytical store — file-backed `data/events.duckdb`, reads CSV
   natively, scales to tens of millions of rows on a laptop.
 - **FastAPI + vanilla JS + Plotly** for the UI — static HTML, no SPA framework, no client build.
@@ -360,11 +467,13 @@ AGENTS.md / CLAUDE.md / README.md
 ## Commands
 
 ```bash
-# Environment (one-time)
+# Environment (one-time) — `.[dev]` pulls in the `web` extra (fastapi, uvicorn,
+# python-multipart, jinja2, slowapi); no need to list web deps by hand.
 python -m venv .venv
-.venv/bin/pip install -e '.[dev]' fastapi 'uvicorn[standard]' python-multipart jinja2
+.venv/bin/pip install -e '.[dev]'
 
-# Serve the canonical UI (bind 0.0.0.0 so host port-forwarding works)
+# Serve the canonical UI (scripts/run-local.sh wraps this + seeds + bypasses auth;
+# bind 0.0.0.0 so host port-forwarding works)
 .venv/bin/python -m uvicorn design_app.server:app --host 0.0.0.0 --port 3420
 
 # Seed a demo DB end-to-end (synthetic data — ingest → identity → pricing → normalise)
@@ -408,6 +517,11 @@ the schema and pipeline work.
 - **Dates**: `DATE` in DuckDB, ISO `YYYY-MM-DD` in JSON, UTC throughout. Collect ccusage with `--timezone UTC`. In DuckDB SQL use `DATE '2026-04-01'`, not strings — cast at the boundary.
 - **Token counts**: `BIGINT` — they can genuinely be very large.
 - **Model names**: keep vendor-native — never rename or canonicalise the string. The pricebook bridges (`claude-sonnet-4-20250514` ↔ `Claude Sonnet 4.6`).
+- **"business unit" vs "practice" is an intentional split, not drift.** The UI says
+  "business unit"; the code/schema/seed/tooling deliberately keep **"practice"** —
+  `practices` table, `practice_slug`, `data/practices.csv`, `department_to_practice`,
+  `sync_practices`, `?practice=`. The UI label is a presentation choice. **Do NOT rename**
+  these internal identifiers to match the UI.
 - **Idempotency**: every adapter row computes a stable `source_row_hash`; re-ingestion of the same file is a no-op.
 - **Grouping**: `username` is not unique across orgs — group by `(organization, username)`. `quantity` is fractional — never round.
 - **Performance**: don't load full CSVs into pandas when a DuckDB SQL query suffices.

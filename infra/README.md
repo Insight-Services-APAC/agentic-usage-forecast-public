@@ -34,8 +34,13 @@ The Bicep supports two security models — pick based on what your Azure RBAC ac
 
 | Mode | Bicep flag | What it does | What it requires of YOUR account |
 |---|---|---|---|
-| **Contributor mode** (default) | `useManagedIdentity=false` | ACR pull via admin username + password (stored in a Container App secret). Backup job authenticates to Storage via the storage account key (stored in a Job secret). **Zero role assignments.** | Plain `Contributor` on the RG. The default for most enterprise Azure subscriptions. |
-| **Managed Identity mode** | `useManagedIdentity=true` | ACR pull via system-assigned managed identity + AcrPull role. Backup via MI + Storage Blob Data Contributor. No long-lived secrets. | `Owner` or `User Access Administrator` on the RG (so you can create role assignments). |
+| **Managed Identity mode** (default) | `useManagedIdentity=true` | ACR pull via system-assigned managed identity + AcrPull role. Backup via MI + Storage Blob Data Contributor. No long-lived secrets. | `Owner` or `User Access Administrator` on the RG (so you can create role assignments). |
+| **Contributor mode** (opt-out) | `useManagedIdentity=false` | ACR pull via admin username + password (stored in a Container App secret). Backup job authenticates to Storage via the storage account key (stored in a Job secret). **Zero role assignments.** | Plain `Contributor` on the RG. The fallback for most enterprise Azure subscriptions. |
+
+> The **secure default is `useManagedIdentity=true`** (Managed Identity) across
+> `main.bicep`, `main.bicepparam`, and `deploy.sh`. It needs Owner / User Access
+> Administrator on the RG. Opt out with `AEUF_USE_MANAGED_IDENTITY=false` if you
+> only hold plain Contributor.
 
 If you don't know which one you have, run **`./deploy.sh preflight`** — it inspects your effective roles on the RG and recommends a mode.
 
@@ -216,9 +221,15 @@ The app can pull `(github_login → SSO email)` mappings from GitHub's SAML prov
 - **Container App secret (preferred for prod)**: pass `githubAdminToken=<pat>` to `phase2`. Bicep wires it to the `AEUF_GITHUB_ADMIN_TOKEN` env var via a managed secret, and the **Admin → Identity sync** tab will use it without anyone seeing the value.
 - **One-off in-UI**: leave the param empty; admin pastes a token into the form for a single sync run (not persisted).
 
-The PAT needs one of:
-- `admin:org` for org-scope sync (e.g. `your-org`)
+Use **least-privilege, read-only** scopes — the sync only **reads**
+`externalIdentities`, so the write/destroy blast radius of `admin:org` is
+unnecessary (and `main.bicep` explicitly warns against it):
+- `read:org` for org-scope sync (e.g. `your-org`)
 - `read:enterprise` for enterprise-scope sync (e.g. `your-enterprise`)
+- `manage_billing:enterprise` is needed **only** for the Copilot billing-API
+  ingestion, not for identity sync
+
+Do **not** grant `admin:org`.
 
 ## Cost guardrails
 

@@ -21,7 +21,6 @@
   function cssVar(name) {
     return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   }
-  const FONT = { family: "Inter, sans-serif", size: 12, color: cssVar("--t-body") || "#4a4252" };
   const CFG = { displayModeBar: false, responsive: true };
 
   const VCOLORS = () => ({
@@ -53,29 +52,6 @@
       hovertemplate: "<b>%{label}</b><br>%{value:$,.0f} · %{percent}<extra></extra>",
       sort: false,
     }], baseLayout({ margin: { t: 8, b: 8, l: 8, r: 8 }, height: opts.height || 240 }), CFG);
-  }
-
-  // ─── Horizontal bar (categorical) ───
-  function hbar(host, data, opts = {}) {
-    // data: array of {label, value, color}
-    const sorted = [...data].sort((a, b) => a.value - b.value);
-    Plotly.newPlot(host, [{
-      type: "bar",
-      orientation: "h",
-      x: sorted.map(d => d.value),
-      y: sorted.map(d => d.label),
-      marker: { color: sorted.map(d => d.color || V().harmony) },
-      text: sorted.map(d => "$" + Math.round(d.value).toLocaleString("en-US")),
-      textposition: "outside",
-      textfont: { color: V().muted, size: 11 },
-      hovertemplate: "<b>%{y}</b><br>$%{x:,.0f}<extra></extra>",
-      cliponaxis: false,
-    }], baseLayout({
-      height: opts.height || Math.max(220, 32 * sorted.length + 40),
-      margin: { t: 12, b: 28, l: opts.leftMargin || 180, r: 80 },
-      xaxis: { showgrid: true, gridcolor: V().grid, zerolinecolor: V().grid, tickprefix: "$", tickformat: ",.0f", color: V().muted },
-      yaxis: { showgrid: false, color: V().text, tickfont: { size: 12 } },
-    }), CFG);
   }
 
   // ─── Stacked horizontal bar by vendor (top models view) ───
@@ -199,34 +175,6 @@
     }), CFG);
   }
 
-  // ─── Savings waterfall ───
-  function waterfall(host, baseline, savedSegments, finalAmount, opts = {}) {
-    // savedSegments: [{ code, label, saved }]
-    const labels = ["Baseline"].concat(savedSegments.map(s => `${s.code}`)).concat(["Scenario"]);
-    const values = [baseline].concat(savedSegments.map(s => -s.saved)).concat([finalAmount]);
-    const measure = ["absolute"].concat(savedSegments.map(_ => "relative")).concat(["total"]);
-    Plotly.newPlot(host, [{
-      type: "waterfall",
-      orientation: "v",
-      measure, x: labels, y: values, text: values.map((v, i) =>
-        i === 0 || i === values.length - 1
-          ? "$" + Math.round(v).toLocaleString("en-US")
-          : "−$" + Math.round(-v).toLocaleString("en-US")),
-      textposition: "outside",
-      textfont: { color: V().muted, size: 11 },
-      connector: { line: { color: V().grid, width: 1, dash: "dot" } },
-      increasing: { marker: { color: V().error } },
-      decreasing: { marker: { color: V().success } },
-      totals:     { marker: { color: V().heart } },
-      hovertemplate: "<b>%{x}</b><br>$%{y:,.0f}<extra></extra>",
-    }], baseLayout({
-      height: opts.height || 280,
-      margin: { t: 30, b: 36, l: 60, r: 16 },
-      xaxis: { showgrid: false, color: V().text, tickfont: { size: 11 } },
-      yaxis: { showgrid: true, gridcolor: V().grid, tickprefix: "$", tickformat: ",.0f", color: V().muted },
-    }), CFG);
-  }
-
   // ─── Vendor comparison (baseline vs scenario, animated) ───
   function vendorDiff(host, baselineCp, baselineCc, scenarioCp, scenarioCc) {
     const colors = VCOLORS();
@@ -264,24 +212,6 @@
       data: [{}, { x: [cp, cc], text: [`$${Math.round(cp).toLocaleString()}`, `$${Math.round(cc).toLocaleString()}`] }],
       traces: [0, 1],
     }, { transition: { duration: 400, easing: "cubic-out" }, frame: { duration: 400, redraw: false } });
-  }
-
-  // ─── Sparkline (inline tables) ───
-  function sparkline(host, points, color = "#d40e8c") {
-    const x = points.map((_, i) => i);
-    Plotly.newPlot(host, [{
-      type: "scatter", mode: "lines",
-      x, y: points,
-      line: { color, width: 1.6, shape: "spline" },
-      fill: "tozeroy", fillcolor: hexA(color, 0.18),
-      hoverinfo: "skip",
-    }], {
-      width: 80, height: 24,
-      margin: { t: 2, b: 2, l: 2, r: 2 },
-      paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
-      xaxis: { visible: false }, yaxis: { visible: false },
-      showlegend: false,
-    }, { displayModeBar: false, staticPlot: true });
   }
 
   function hexA(hex, a) {
@@ -366,8 +296,8 @@
   }
 
   window.AEUFCharts = {
-    donut, hbar, modelBar, weeklyTrend, dailyArea, projection,
-    waterfall, vendorDiff, vendorDiffUpdate, sparkline,
+    donut, modelBar, weeklyTrend, dailyArea, projection,
+    vendorDiff, vendorDiffUpdate,
     cumulativeAIC,
     V, VCOLORS, hexA,
   };

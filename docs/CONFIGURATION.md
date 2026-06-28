@@ -31,6 +31,17 @@ unset variable falls back to the listed default.
 | `AEUF_LOG_LEVEL` | Log level for the `aeuf` loggers (`DEBUG`/`INFO`/`WARNING`/…). Invalid values fall back to `INFO`. | `INFO` | Optional |
 | `AEUF_GRAPH_MAX_MANAGER_HOPS` | Max manager-chain hops to walk when deriving a practice from the Entra/Graph org tree. | `5` | Optional |
 
+### Upload size limits
+
+These cap inbound upload sizes. Values `<1` clamp to 1 MiB; a non-integer value
+falls back to the listed default.
+
+| Name | Controls | Default | Required? |
+|---|---|---|---|
+| `AEUF_MAX_UPLOAD_MB` | Cap (MiB) for admin-only enterprise/member CSV uploads (streamed to disk, 413 over cap). | `2048` | Optional |
+| `AEUF_MAX_CCUSAGE_MB` | Per-file cap (MiB) for self-service ccusage JSON uploads (any authenticated user). | `50` | Optional |
+| `AEUF_MAX_CCUSAGE_TOTAL_MB` | Combined cap (MiB) across all files in one ccusage multi-file request (also capped at 200 files). | `200` | Optional |
+
 ### Authentication & authorisation
 
 | Name | Controls | Default | Required? |
@@ -61,12 +72,15 @@ the environment (or passed as CLI flags to `aeuf.tools.sync_practices`).
 
 Enable the live Copilot AI-credit usage sync (an alternative to uploading the
 CSV export). The PAT must be a classic enterprise token with
-`manage_billing:enterprise`.
+`manage_billing:enterprise`. Prefer the narrowest scope: `read:org`/`read:enterprise`
+for identity sync, `manage_billing:enterprise` for the Copilot billing API. Avoid
+`admin:org`.
 
 | Name | Controls | Default | Required? |
 |---|---|---|---|
 | `AEUF_GITHUB_ENTERPRISE_SLUG` | GitHub enterprise slug to query (e.g. `your-enterprise`). | none | Required to use the Copilot billing API / nightly sync |
-| `AEUF_GITHUB_ADMIN_TOKEN` | Classic enterprise PAT with `manage_billing:enterprise` for the billing API. Stored as a Container App secret (or in Key Vault — see `AEUF_USE_KEY_VAULT`). | none | Required to use the Copilot billing API / nightly sync |
+| `AEUF_GITHUB_ADMIN_TOKEN` | Classic enterprise PAT for the billing API. Stored as a Container App secret (or in Key Vault — see `AEUF_USE_KEY_VAULT`). Prefer the narrowest scope: `read:org`/`read:enterprise` for identity sync, `manage_billing:enterprise` for the Copilot billing API. Avoid `admin:org`. | none | Required to use the Copilot billing API / nightly sync |
+| `AEUF_GITHUB_ALLOWED_SLUGS` | Comma-separated allow-list of orgs/enterprises the server's own privileged PAT may target (confused-deputy guard, CWE-441). A sync request supplying its OWN token may target anything that token authorizes; a request that falls back to `AEUF_GITHUB_ADMIN_TOKEN` is rejected (403) unless the target is in this list. The configured `AEUF_GITHUB_ENTERPRISE_SLUG` is always implicitly allowed. | empty (only the configured enterprise slug allowed) | Optional |
 
 ### Nightly Copilot billing sync
 
@@ -101,8 +115,9 @@ These are consumed by the deploy tooling, not the running app. See
 | `AZURE_LOCATION` | Azure region for the resource group. | `australiaeast` *(change to your region)* | Optional |
 | `PROJECT_NAME` | Resource name prefix; the Container App is `${PROJECT_NAME}-app` (e.g. `aeuf-app`). | `aeuf` | Optional |
 | `AEUF_ENV` | Environment suffix baked into globally-unique storage / ACR names (`aeuf<envName><hash>`). One of `prod` / `dev` / `staging` / `test` / `sbx` (Bicep `@allowed`-gated). | `prod` | Optional |
-| `AEUF_USE_MANAGED_IDENTITY` | `true` switches the Container App + backup job to managed identity for ACR pulls and Storage writes (needs Owner / User Access Administrator on the RG to create role assignments). `false` uses ACR admin user + storage key (works with plain Contributor). Deploy-time only. | `false` | Optional |
-| `AEUF_USE_KEY_VAULT` | When `true`, the GitHub admin token is stored in Key Vault and read via a live reference (system identity → Key Vault Secrets User) instead of an inline Container App secret. Read by `infra/main.bicepparam`. | `true` (Bicep param default `false`, but `main.bicepparam` reads this env var with a default of `true`) | Optional |
+| `AEUF_USE_MANAGED_IDENTITY` | `true` switches the Container App + backup job to managed identity for ACR pulls and Storage writes (needs Owner / User Access Administrator on the RG to create role assignments). `false` uses ACR admin user + storage key (works with plain Contributor). Deploy-time only. SECURE DEFAULT. Managed-identity mode REQUIRES the deployer to have Owner / User Access Administrator on the RG (to create AcrPull/Storage role assignments). Set `=false` for plain-Contributor key-based mode (ACR admin user + storage key). | `true` | Optional |
+| `AEUF_USE_KEY_VAULT` | When `true`, the GitHub admin token is stored in Key Vault and read via a live reference (system identity → Key Vault Secrets User) instead of an inline Container App secret. Read by `infra/main.bicepparam`. | `true` (both the Bicep param and the `main.bicepparam` env-read default to `true`) | Optional |
+| `AEUF_ENABLE_AUTH` | Easy Auth (Entra, fail-closed) on the Container App. Secure default `true`. `false` only for a deliberate, never-public bootstrap; `deploy.sh`'s phased bootstrap sets it explicitly per phase. Read by `infra/main.bicepparam`. | `true` | Optional |
 
 > **Tip:** `./infra/deploy.sh preflight` inspects your RBAC on the target RG and
 > recommends whether to set `AEUF_USE_MANAGED_IDENTITY=true` (Owner / UAA) or keep

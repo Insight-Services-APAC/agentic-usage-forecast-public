@@ -140,11 +140,10 @@
     (function wireHero() {
       const pSel = document.getElementById("hero-period-scope");
       const meta = (window.AEUF_BOOT && window.AEUF_BOOT.period) || { options: [], current: "all" };
-      const monthFmt = new Intl.DateTimeFormat("en-AU", { month: "long", year: "numeric" });
       pSel.innerHTML = `<option value="last30">Last 30 days</option>`
         + (meta.options || []).map(p => {
             const [y, m] = (p.period || "").split("-");
-            const label = y && m ? monthFmt.format(new Date(Number(y), Number(m) - 1, 1)) : p.period;
+            const label = y && m ? A.fmtMonth(p.period) : p.period;
             return `<option value="${p.period}">${label}</option>`;
           }).join("")
         + `<option value="all">All periods</option>`;

@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Forecasted current-month spend on the home page (run-rates the in-flight
+  month's usage-based bill to month-end: "On track for $X in <month>"),
+  replacing the seat-vs-usage bill-model comparison strip.
+- Claude-aware UI: Copilot-only deployments (no ccusage data) hide the Claude
+  weekly-trend line, the both-vendors/stacked toggle, and "cross-vendor" copy —
+  shown only when Claude Code usage is present.
+
+### Changed
+
+- Terminology: user-facing "practice" → "business unit" across the UI (internal
+  identifiers, the `practices` table/API, `?practice=` params, `data/practices.csv`
+  unchanged).
+
+### Security
+
+- Per-role data visibility enforced server-side: admin=all; bu_owner=their
+  business unit; viewer=self; unauthenticated=HTTP 401. Out-of-scope individuals
+  redacted without dropping rows (aggregates stay correct). Reads now require
+  authentication.
+- Stored-XSS hardening + nonce-based CSP (script-src drops 'unsafe-inline';
+  'unsafe-eval' kept for Plotly; Google Fonts + SRI-pinned Plotly CDNs allowed).
+- Confused-deputy protection: server PAT allow-listed to configured
+  orgs/enterprises (`AEUF_GITHUB_ALLOWED_SLUGS` / `AEUF_GITHUB_ENTERPRISE_SLUG`);
+  `/api/admin/sync/*` rejects other targets (403).
+- Upload DoS caps: streamed, byte-counted, role-aware (`AEUF_MAX_CCUSAGE_MB` 50 /
+  `AEUF_MAX_UPLOAD_MB` 2048).
+- Secure-by-default deploy: Bicep ships enableAuth=true, useManagedIdentity=true,
+  useKeyVault=true; storage-key/ACR-admin app secrets gated off in MI mode;
+  /health no longer echoes exceptions. Supply chain: SHA-pinned Actions,
+  digest-pinned Docker base, SRI-pinned Plotly, requirements.lock, CI
+  security-scan job.
+
 ## [0.1.0] - 2026-06-26 — Initial public release
 
 First public, MIT-licensed release of AEUF (Agentic Engineering Usage &

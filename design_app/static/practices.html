@@ -261,7 +261,7 @@
       C.donut(document.getElementById("vendor-donut"), vData, { height: 220 });
       document.getElementById("vendor-rows").innerHTML = vData.map(d => `
         <div class="row-line">
-          <span class="name"><span class="vsw vsw-${d.vendor === 'copilot' ? 'copilot' : 'cc'}"></span>${A.VENDORS[d.vendor].label}</span>
+          <span class="name">${A.vendorSwatch(d.vendor)}${A.vendorLabel(d.vendor)}</span>
           <span class="meta">${A.fmtInt(d.users)} users</span>
           <span class="val">${A.fmtUsd(d.spend)}</span>
         </div>`).join("");
@@ -303,7 +303,7 @@
         <tbody>
           ${top.map(u => {
             const planChip = u.plan_cc ? `<span class="pill outline">${A.PLANS[u.plan_cc].label}</span>` : `<span class="text-faint text-xs">—</span>`;
-            const vBadges = u.vendors.map(v => `<span class="vsw vsw-${v==='copilot'?'copilot':'cc'}" title="${A.VENDORS[v].label}"></span>`).join("");
+            const vBadges = u.vendors.map(v => `<span class="vsw vsw-${v==='copilot'?'copilot':'cc'}" title="${A.vendorLabel(v)}"></span>`).join("");
             // Behavioural triggers = warn/alert diagnostic signals. Gives the BU owner an at-a-
             // glance "who should I have a chat with" without opening each user.
             const flags = A.recommendedCodes(u);
