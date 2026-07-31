@@ -240,7 +240,7 @@ seat mapping) and feeds it through `copilot.transform()` — so API rows map to 
 schema and dedupe against CSV rows identically. Triggers: an **in-process nightly scheduler**
 (`AEUF_NIGHTLY_SYNC_ENABLED`; the app schedules itself — no external trigger, no shared secret,
 no Easy-Auth exclusion — safe because it is the sole DuckDB writer with `maxReplicas=1`), and
-on-demand from Admin → Identity sync. Token: classic `manage_billing:enterprise` PAT
+on-demand from Admin → API sync. Token: classic `manage_billing:enterprise` PAT
 (enterprise-scope, reads all orgs), in Key Vault, read via a live KV reference. The **CSV upload
 stays as a backfill/fallback**. Full design: `docs/specs/copilot-billing-api-ingestion.md`;
 validated facts in the `copilot-billing-api` note.
@@ -495,7 +495,7 @@ ruff check . && ruff format --check .
 
 Real data is normally loaded through the UI: **Upload → Copilot CSV** or **Upload →
 Claude Code JSON**. Ingest auto-creates `users` rows; assign business unit / SSO email
-via **Admin → Users**, or run a GitHub SAML sync via **Admin → Identity sync**.
+via **Admin → Users**, or run a GitHub SAML sync via **Admin → API sync**.
 Once emails are populated, `python -m aeuf.tools.sync_practices` (Microsoft Graph,
 client-credentials flow against the AEUF app reg) stamps practice slugs from
 each user's Entra `department` via the editable `data/department_to_practice.csv`

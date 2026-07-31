@@ -87,6 +87,28 @@
       flex: 1; min-width: 220px;
       background-image: linear-gradient(90deg, var(--harmony) var(--p, 0%), var(--b-medium) var(--p, 0%));
     }
+    /* Per-day billing ingest strip — one cell per day, so a hole is visible at a glance. */
+    .cov-strip { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 4px; }
+    .cov-cell {
+      width: 14px; height: 22px; border-radius: 3px; cursor: default;
+      border: 1px solid rgba(0,0,0,0.06);
+    }
+    /* State classes are `cov-` prefixed: the status string comes from the DB and is
+       interpolated into class=, so a bare `.empty` would inherit the global
+       empty-state rule in styles.css (padding: 40px) and blow the cell up. */
+    .cov-cell.cov-success      { background: var(--success); }
+    .cov-cell.cov-partial      { background: var(--warning); }
+    .cov-cell.cov-error        { background: var(--error); }
+    .cov-cell.cov-empty        { background: var(--purple-mid); }
+    .cov-cell.cov-missing      { background: var(--b-medium); }
+    .cov-cell.cov-unknown      { background: var(--heart); }
+    /* Not defects: a day not yet due, or before the first ever sync. Muted so they
+       read as "nothing to see", never as a gap. */
+    .cov-cell.cov-pending      { background: repeating-linear-gradient(45deg, var(--b-light), var(--b-light) 3px, transparent 3px, transparent 6px); }
+    .cov-cell.cov-out-of-range { background: transparent; }
+    .cov-key { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+    .cov-key span { display: inline-flex; align-items: center; gap: 5px; }
+    .cov-key i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
   </style>
 </head>
 <body data-screen-label="06 Admin">
@@ -111,7 +133,7 @@
       <button data-pane="licences">Licences</button>
       <button data-pane="files">Files &amp; data</button>
       <button data-pane="users">Users</button>
-      <button data-pane="identity">Identity sync</button>
+      <button data-pane="api-sync">API sync</button>
       <button data-pane="dept-mappings">Department mapping</button>
       <button data-pane="bu-roles">BU role mapping</button>
       <button data-pane="pricing">Cost table</button>
@@ -147,12 +169,12 @@
             <a href="upload.html">Upload page</a>; review ingests under
             <a href="#" data-goto-pane="files">Files &amp; data</a>.
             <span class="text-muted">(Copilot billing API is an <em>optional</em> alternative to the CSV →
-            <a href="#" data-goto-pane="identity">Identity sync</a>.)</span>
+            <a href="#" data-goto-pane="api-sync">API sync</a>.)</span>
           </li>
           <li>
             <em>optional</em> — <strong>(GitHub SAML) Resolve identities</strong> —
             so one person's Copilot + Claude usage collapses into a single row →
-            <a href="#" data-goto-pane="identity">Identity sync</a>.
+            <a href="#" data-goto-pane="api-sync">API sync</a>.
           </li>
           <li>
             <strong>Attribute users to business units</strong> —
@@ -358,8 +380,8 @@
       </div>
     </section>
 
-    <!-- ────────────────────── Identity sync tab ────────────────────── -->
-    <section class="pane" id="pane-identity">
+    <!-- ──────────────────────── API sync tab ─────────────────────────── -->
+    <section class="pane" id="pane-api-sync">
       <div class="card mb-4">
         <div class="card-head">
           <div>
@@ -469,7 +491,7 @@
         <div id="graph-sync-result" class="text-xs text-muted" style="margin-top: 10px;"></div>
       </div>
 
-      <div class="card">
+      <div class="card mb-4">
         <div class="card-head">
           <div>
             <h2>Recent sync runs</h2>
@@ -482,6 +504,51 @@
               <th>Started</th><th>Source</th><th>Scope</th><th>Slug</th>
               <th class="right">Fetched</th><th class="right">Matched</th>
               <th class="right">Rows updated</th><th>Status</th><th>Error</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Copilot billing ingest coverage</h2>
+            <div class="text-xs text-muted mt-2">
+              Per-day state from <code>billing_sync_log</code>. <strong>missing</strong> = the day was
+              due and never ingested; <strong>partial</strong> = some users errored, so that day's spend
+              is under-reported; <strong>empty</strong> = the sync ran clean but GitHub returned no
+              usage at all, which is what a silently descoped token looks like. The nightly catch-up
+              only walks forward from the newest success, so none of these are retried
+              automatically: re-run the affected days above.
+            </div>
+          </div>
+        </div>
+        <div class="row" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:14px;">
+          <input type="date" id="bf-start" class="input" style="max-width:190px;">
+          <input type="date" id="bf-end" class="input" style="max-width:190px;">
+          <label class="text-xs text-muted" style="display:inline-flex; align-items:center; gap:6px;">
+            <input type="checkbox" id="bf-force"> re-run days already ingested
+          </label>
+          <button class="btn btn-secondary" id="bf-btn">Backfill range</button>
+          <span id="bf-progress" class="text-xs text-muted"></span>
+        </div>
+        <div id="billing-coverage" class="cov-strip"></div>
+        <div class="cov-key text-xs text-muted">
+          <span><i style="background:var(--success)"></i> success</span>
+          <span><i style="background:var(--warning)"></i> partial</span>
+          <span><i style="background:var(--error)"></i> error</span>
+          <span><i style="background:var(--purple-mid)"></i> empty (ran, no data)</span>
+          <span><i style="background:var(--b-medium)"></i> missing</span>
+          <span><i style="background:var(--b-light)"></i> not due yet / before first sync</span>
+          <span id="billing-coverage-summary" class="fw-700"></span>
+        </div>
+        <div class="table-scroll" style="overflow-x: auto; margin-top: 16px;">
+          <table class="tbl" id="billing-log-table">
+            <thead><tr>
+              <th>Synced at</th><th>Day</th><th class="right">Users</th>
+              <th class="right">Rows</th><th class="right">New rows</th>
+              <th>Status</th><th>Error</th>
             </tr></thead>
             <tbody></tbody>
           </table>
@@ -621,7 +688,7 @@
         if (btn.dataset.pane === 'files')         loadIngests();
         if (btn.dataset.pane === 'pricing')       loadPricing();
         if (btn.dataset.pane === 'licences')      loadLicences();
-        if (btn.dataset.pane === 'identity')      loadSyncLog();
+        if (btn.dataset.pane === 'api-sync')      { loadSyncLog(); loadBillingLog(); pollBackfill(); }
         if (btn.dataset.pane === 'practices')     loadPractices();
         if (btn.dataset.pane === 'bu-roles')      loadBuRoles();
         if (btn.dataset.pane === 'dept-mappings') loadDeptMappings();
@@ -705,7 +772,7 @@
         // Wire the inline "People Sync" button to switch tabs.
         const btn = document.getElementById('run-people-sync');
         if (btn) btn.addEventListener('click', () => {
-          const tab = document.querySelector('[data-pane="identity"]');
+          const tab = document.querySelector('[data-pane="api-sync"]');
           if (tab) tab.click();
         });
       } catch (_) {
@@ -1230,7 +1297,7 @@
       else      { toast('Add failed', 'error'); }
     });
 
-    // ── Identity sync tab ────────────────────────────────────────────────
+    // ── API sync tab ─────────────────────────────────────────────────────
     async function loadSyncLog() {
       const data = await fetch('/api/admin/sync/github-identities/log?limit=25').then(r => r.json());
       const tbody = document.querySelector('#sync-log-table tbody');
@@ -1248,6 +1315,108 @@
             : '<span class="pill alert">error</span>'}</td>
           <td class="text-xs text-muted">${r.error_msg ? esc(r.error_msg.slice(0, 80)) : ''}</td>
         </tr>`).join('') || `<tr><td colspan="9" class="text-muted text-sm" style="padding:18px; text-align:center;">No syncs run yet.</td></tr>`;
+    }
+
+    // Backfill: the POST returns 202 immediately and the sweep runs server-side, so
+    // progress comes from polling. Refresh the coverage strip as days land.
+    let bfPoll = null;
+    function renderBackfill(p) {
+      const el = document.getElementById('bf-progress');
+      if (!p || (!p.running && !p.started)) { el.textContent = ''; return; }
+      if (p.running) {
+        el.innerHTML = `<span style="color:var(--warning);">running: ${p.done}/${p.total} day(s)`
+          + `${p.skipped ? `, ${p.skipped} already ingested` : ''}…</span>`;
+      } else if (p.error) {
+        el.innerHTML = `<span style="color:var(--error);">✗ ${esc(p.error)}</span>`;
+      } else {
+        const repaired = (p.results || []).filter(r => r.new_rows > 0).length;
+        const failed = (p.results || []).filter(r => r.status === 'error').length;
+        el.innerHTML = `<span style="color:${failed ? 'var(--warning)' : 'var(--success)'};">`
+          + `done: ${p.done} run, ${repaired} repaired`
+          + `${p.skipped ? `, ${p.skipped} skipped` : ''}`
+          + `${failed ? `, ${failed} still failing` : ''}</span>`;
+      }
+    }
+    async function pollBackfill() {
+      const p = await fetch('/api/admin/sync/copilot-billing/range')
+        .then(r => r.json()).catch(() => null);
+      renderBackfill(p);
+      if (p && p.running) {
+        // Covers a reload mid-sweep: adopt the run in progress rather than
+        // showing an idle button while the server is still working.
+        document.getElementById('bf-btn').disabled = true;
+        if (!bfPoll) bfPoll = setInterval(pollBackfill, 3000);
+      } else {
+        if (bfPoll) { clearInterval(bfPoll); bfPoll = null; loadBillingLog(); }
+        document.getElementById('bf-btn').disabled = false;
+      }
+    }
+    document.getElementById('bf-btn').addEventListener('click', async () => {
+      const btn = document.getElementById('bf-btn');
+      const start = document.getElementById('bf-start').value;
+      const end = document.getElementById('bf-end').value;
+      if (!start || !end) { toast('Pick a start and end date', 'error'); return; }
+      btn.disabled = true;
+      const r = await fetch('/api/admin/sync/copilot-billing/range', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ start, end, force: document.getElementById('bf-force').checked }),
+      });
+      const j = await r.json();
+      if (r.status === 202) {
+        toast('Backfill started');
+        renderBackfill(j.progress);
+        if (!bfPoll) bfPoll = setInterval(pollBackfill, 3000);
+      } else {
+        document.getElementById('bf-progress').innerHTML =
+          `<span style="color:var(--error);">✗ ${esc(j.error || 'could not start')}</span>`;
+        btn.disabled = false;
+      }
+    });
+
+    async function loadBillingLog() {
+      const data = await fetch('/api/admin/sync/copilot-billing/log?limit=50&days=60')
+        .then(r => r.json()).catch(() => null);
+      if (!data) return;
+      if (data.error) {
+        // A broken DB must not render as an empty (and therefore reassuring) board.
+        document.getElementById('billing-coverage').innerHTML = '';
+        document.getElementById('billing-coverage-summary').innerHTML =
+          `<span style="color:var(--error);">could not read the sync log: ${esc(data.error)}</span>`;
+        return;
+      }
+
+      const strip = document.getElementById('billing-coverage');
+      strip.innerHTML = (data.coverage || []).map(c => {
+        const why = c.error ? ` — ${c.error.slice(0, 160)}` : '';
+        return `<div class="cov-cell cov-${esc(c.status)}" title="${esc(c.day)}: ${esc(c.status)}${esc(why)}"></div>`;
+      }).join('');
+
+      const s = data.summary || {};
+      const bad = s.needs_attention || 0;
+      const ingested = (s.by_status || {}).success || 0;
+      const sum = document.getElementById('billing-coverage-summary');
+      if (bad) {
+        sum.innerHTML = `<span style="color:var(--error);">${bad} day(s) need attention</span>`;
+      } else if (!ingested) {
+        // "no gaps" over an empty log is true but reassuring for the wrong reason.
+        sum.innerHTML = '<span style="color:var(--t-muted);">nothing ingested yet</span>';
+      } else {
+        sum.innerHTML = `<span style="color:var(--success);">${ingested} day(s) ingested, no gaps</span>`;
+      }
+
+      const PILL = { success: 'success', partial: 'warning', empty: 'warning' };
+      const pill = st => `<span class="pill ${PILL[st] || 'error'}">${esc(st)}</span>`;
+      const tbody = document.querySelector('#billing-log-table tbody');
+      tbody.innerHTML = (data.runs || []).map(r => `
+        <tr>
+          <td><code style="font-size:0.78rem;">${esc(r.synced_at) || '—'}</code></td>
+          <td><code>${esc(r.day)}</code></td>
+          <td class="right tnum">${r.users}</td>
+          <td class="right tnum">${r.rows}</td>
+          <td class="right tnum fw-700">${r.new_rows}</td>
+          <td>${pill(r.status)}</td>
+          <td class="text-xs text-muted">${r.error ? esc(r.error.slice(0, 120)) : ''}</td>
+        </tr>`).join('') || `<tr><td colspan="7" class="text-muted text-sm" style="padding:18px; text-align:center;">No billing syncs recorded yet.</td></tr>`;
     }
 
     document.getElementById('cb-sync-btn').addEventListener('click', async () => {
@@ -1268,9 +1437,17 @@
           body: JSON.stringify(body),
         });
         const j = await r.json();
+        const tally = `${esc(j.day)} · ${j.users} users · +${j.new_rows} new rows (${j.rows} fetched)`;
         if (r.ok && j.status === 'success') {
-          out.innerHTML = `<span style="color:var(--success);">✓ ${esc(j.day)} · ${j.users} users · +${j.new_rows} new rows (${j.rows} fetched)</span>`;
+          out.innerHTML = `<span style="color:var(--success);">✓ ${tally}</span>`;
           toast('Copilot billing sync complete');
+        } else if (r.ok && j.status === 'partial') {
+          // Partial writes rows but loses the failed users' usage for that day —
+          // call it out rather than showing a bare ✓ or a bare ✗.
+          out.innerHTML = `<span style="color:var(--warning);">⚠ partial — ${tally}<br>`
+            + `${j.users_failed} user(s) failed; that day's spend is under-reported. `
+            + `Re-run it. ${esc(j.error || '')}</span>`;
+          toast('Copilot billing sync partial', 'error');
         } else {
           out.innerHTML = `<span style="color:var(--error);">✗ ${esc(j.error || 'sync failed')}</span>`;
           toast('Billing sync failed', 'error');
@@ -1279,6 +1456,7 @@
         out.innerHTML = `<span style="color:var(--error);">✗ ${esc(String(e))}</span>`;
       } finally {
         btn.disabled = false;
+        loadBillingLog();
       }
     });
 

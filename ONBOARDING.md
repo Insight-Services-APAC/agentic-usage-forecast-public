@@ -86,7 +86,7 @@ Copilot rows are keyed by GitHub login; Claude rows are keyed by email. To
 collapse the same person across both vendors into one row, sync their SSO email
 from GitHub:
 
-- **GitHub SAML identity sync** (**Admin → Identity sync**). Provide a PAT:
+- **GitHub SAML identity sync** (**Admin → API sync**). Provide a PAT:
   - **Enterprise** scope — PAT with `read:enterprise`.
   - **Org** scope — PAT with `admin:org`.
   This writes each login's SSO email so the `unified_user_costs` view links

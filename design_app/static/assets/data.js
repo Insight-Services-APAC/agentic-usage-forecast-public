@@ -172,23 +172,15 @@
     return (u.agent_split || []).filter(r => (r.spend || 0) > 0);
   }
 
-  function makeDaily(n, baseCp, baseCc) {
-    const out = []; const today = new Date();
-    for (let i = n-1; i >= 0; i--) {
-      const d = new Date(today); d.setDate(d.getDate() - i);
-      const dow = d.getDay();
-      const work = dow === 0 || dow === 6 ? 0.25 : 1;
-      const burst = Math.random() > 0.92 ? 2.2 : 1;
-      out.push({
-        date: d.toISOString().slice(0, 10),
-        copilot: Math.round(baseCp * work * burst * (0.7 + Math.random()*0.7)),
-        cc:      Math.round(baseCc * work * burst * (0.6 + Math.random()*0.9)),
-      });
-    }
-    return out;
-  }
+  // Real per-user daily spend, served dense and zero-filled in AEUF_BOOT.
+  // This used to be `makeDaily`, which spread the user's 60-day total across 60
+  // days with Math.random(). It looked exactly like real data and drew an
+  // unbroken line straight through an 11-day ingest outage in Jul 2026, which is
+  // why that outage went unnoticed. Never reintroduce a synthetic series here:
+  // if the data is not available, render nothing and say so.
+  // Empty for viewers whose scope redacts this user (see _redact_individuals).
   function userDaily(u) {
-    return makeDaily(60, (u.spend_copilot||0)/60, (u.spend_cc||0)/60);
+    return Array.isArray(u && u.daily) ? u.daily : [];
   }
 
   function practiceWeekly(_practiceId) {

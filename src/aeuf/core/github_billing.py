@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -202,10 +203,16 @@ def ingest_copilot_billing_day(
     enterprise: str,
     day: date,
     transport: GetTransport | None = None,
+    pace_seconds: float = 0.0,
 ) -> dict:
     """Fetch one day of per-user AI-credit usage for the whole enterprise and upsert it.
 
     Never raises — returns a status dict (so the cron Job / admin endpoint can surface it).
+
+    `pace_seconds` sleeps between per-user calls. One night is ~45 sequential requests,
+    which GitHub tolerates; a multi-week backfill is that many times the number of days,
+    and bursts of authenticated requests are what trip the secondary rate limit. Defaults
+    to 0 so the nightly is unchanged; the range backfill passes a small value.
     """
     ensure_billing_sync_log(conn)
     ensure_events_schema(conn)
@@ -229,7 +236,9 @@ def ingest_copilot_billing_day(
             )
         frames: list[pd.DataFrame] = []
         per_user_errors: list[str] = []
-        for login, org in seats:
+        for i, (login, org) in enumerate(seats):
+            if pace_seconds > 0 and i:
+                time.sleep(pace_seconds)
             try:
                 # GitHub forbids organization+user together (HTTP 400), so fetch by user
                 # only (enterprise-wide for that user) and attribute `org` from the seat

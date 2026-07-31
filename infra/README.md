@@ -218,7 +218,7 @@ The `AEUF_FORCE_ADMINS` env var is set by Bicep. Change the parameter value (or 
 ### GitHub identity sync (cross-vendor user reconciliation)
 The app can pull `(github_login → SSO email)` mappings from GitHub's SAML provider so a person who appears under Copilot and Claude collapses to one canonical user. Provide a PAT via either:
 
-- **Container App secret (preferred for prod)**: pass `githubAdminToken=<pat>` to `phase2`. Bicep wires it to the `AEUF_GITHUB_ADMIN_TOKEN` env var via a managed secret, and the **Admin → Identity sync** tab will use it without anyone seeing the value.
+- **Container App secret (preferred for prod)**: pass `githubAdminToken=<pat>` to `phase2`. Bicep wires it to the `AEUF_GITHUB_ADMIN_TOKEN` env var via a managed secret, and the **Admin → API sync** tab will use it without anyone seeing the value.
 - **One-off in-UI**: leave the param empty; admin pastes a token into the form for a single sync run (not persisted).
 
 Use **least-privilege, read-only** scopes — the sync only **reads**

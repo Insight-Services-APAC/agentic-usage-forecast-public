@@ -1660,3 +1660,416 @@ def test_practices_crud_requires_admin(app_with_isolated_db):
     assert client.patch("/api/admin/practices/ops", headers=viewer,
                         json={"display_name": "X"}).status_code == 403
     assert client.delete("/api/admin/practices/ops", headers=viewer).status_code == 403
+
+
+# ── billing_sync_log visibility ─────────────────────────────────────────────
+# The Copilot billing ingest recorded per-day status + error since day one, but
+# nothing surfaced it, so a failed or partial night was invisible — and
+# `catchup_days` only walks forward from the newest success, so such a day is
+# never retried. These pin the read path that makes the hole visible.
+def _seed_billing_log(rows: list[tuple]) -> None:
+    from aeuf.core.github_billing import ensure_billing_sync_log
+    from aeuf.core.store import connect
+    from design_app import server as server_mod
+
+    conn = connect(server_mod.DB_PATH)
+    try:
+        ensure_billing_sync_log(conn)
+        for r in rows:
+            conn.execute(
+                "INSERT INTO billing_sync_log VALUES (?, 'ai_credit_day', ?, ?, ?, ?, ?, ?, ?)", r
+            )
+    finally:
+        conn.close()
+
+
+def test_billing_sync_log_requires_admin(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    resp = client.get(
+        "/api/admin/sync/copilot-billing/log",
+        headers=_principal_header("viewer@example.com", [ROLE_VIEWER]),
+    )
+    assert resp.status_code == 403, f"viewer should be 403, got {resp.status_code}"
+
+
+def test_billing_sync_log_survives_absent_table(app_with_isolated_db):
+    """A DB that never synced has no billing_sync_log table. The endpoint reads
+    through a read-only connection, so it cannot CREATE IF NOT EXISTS its way out.
+    Every day must read `out-of-range`, NOT `missing`: nothing was ever expected, and
+    a wall of red on a fresh deploy is the fastest way to train an operator to ignore
+    this view."""
+    client = TestClient(app_with_isolated_db)
+    resp = client.get(
+        "/api/admin/sync/copilot-billing/log?days=5",
+        headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["runs"] == []
+    assert [c["status"] for c in body["coverage"]] == ["out-of-range"] * 5
+    assert body["summary"]["needs_attention"] == 0
+
+
+def test_billing_sync_log_coverage_takes_best_status_per_day(app_with_isolated_db):
+    """A day synced twice (failed nightly, then a manual re-run) is as good as its
+    best attempt — otherwise a repaired day would still read as broken."""
+    from datetime import UTC, datetime, timedelta
+
+    yesterday = datetime.now(UTC).date() - timedelta(days=1)
+    d1 = yesterday.isoformat()                              # error then success
+    d2 = (yesterday - timedelta(days=1)).isoformat()        # partial only
+    d3 = (yesterday - timedelta(days=2)).isoformat()        # due, never attempted
+    d4 = (yesterday - timedelta(days=3)).isoformat()        # oldest row: sets the range floor
+    base = datetime(2026, 7, 22, 17, 0, 0)
+    _seed_billing_log([
+        (base, "ent", d4, 44, 85, 85, "success", None),
+        (base, "ent", d1, 0, 0, 0, "error", "GitHub HTTP 502"),
+        (base + timedelta(hours=1), "ent", d1, 44, 85, 85, "success", None),
+        (base, "ent", d2, 40, 70, 70, "partial", "4 per-user errors; first: bob: HTTP 403"),
+    ])
+    client = TestClient(app_with_isolated_db)
+    resp = client.get(
+        "/api/admin/sync/copilot-billing/log?days=4",
+        headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    by_day = {c["day"]: c["status"] for c in body["coverage"]}
+    assert by_day[d1] == "success", "a repaired day must not read as failed"
+    assert by_day[d2] == "partial", "partial must stay visible — its spend is under-reported"
+    assert by_day[d3] == "missing", "a due day with no row at all is a real gap"
+    counts = body["summary"]["by_status"]
+    assert counts["partial"] == 1 and counts["missing"] == 1
+    assert body["summary"]["needs_attention"] == 2
+    # The error text is the whole point: it is the only record of WHY a day failed.
+    assert "403" in next(c["error"] for c in body["coverage"] if c["day"] == d2)
+    assert len(body["runs"]) == 4
+
+
+def test_billing_sync_log_limit_is_clamped(app_with_isolated_db):
+    """Mirrors the identity sync-log clamp: ?limit=999999 must not render the
+    entire audit log, and ?days must not build an unbounded coverage array."""
+    client = TestClient(app_with_isolated_db)
+    resp = client.get(
+        "/api/admin/sync/copilot-billing/log?limit=999999&days=99999",
+        headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
+    )
+    assert resp.status_code == 200, resp.text
+    assert len(resp.json()["coverage"]) == 365
+
+
+def test_billing_sync_log_zero_row_success_is_empty_not_green(app_with_isolated_db):
+    """A run that raised nothing but wrote no rows is logged `success`
+    (github_billing.py:248-262). Rendering that green would hide the exact outage
+    this view exists to catch: a token that silently loses enterprise scope gets
+    empty arrays back, not a 403."""
+    from datetime import UTC, datetime, timedelta
+
+    day = (datetime.now(UTC).date() - timedelta(days=2)).isoformat()
+    _seed_billing_log([(datetime(2026, 7, 22, 17, 0, 0), "ent", day, 0, 0, 0, "success", None)])
+    client = TestClient(app_with_isolated_db)
+    body = client.get(
+        "/api/admin/sync/copilot-billing/log?days=3",
+        headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
+    ).json()
+    assert next(c["status"] for c in body["coverage"] if c["day"] == day) == "empty"
+    assert body["summary"]["needs_attention"] >= 1
+    assert body["runs"][0]["status"] == "empty", "the runs table must agree with the strip"
+
+
+def test_billing_sync_log_unknown_status_is_labelled_not_blank(app_with_isolated_db):
+    """An unrecognised status must not fall through as a raw string: it lands in a CSS
+    class with no matching rule and renders as an invisible cell, which reads as
+    'nothing here' rather than 'I do not understand this'."""
+    from datetime import UTC, datetime, timedelta
+
+    day = (datetime.now(UTC).date() - timedelta(days=2)).isoformat()
+    _seed_billing_log([(datetime(2026, 7, 22, 17, 0, 0), "ent", day, 1, 1, 1, "running", None)])
+    client = TestClient(app_with_isolated_db)
+    body = client.get(
+        "/api/admin/sync/copilot-billing/log?days=3",
+        headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
+    ).json()
+    assert next(c["status"] for c in body["coverage"] if c["day"] == day) == "unknown"
+
+
+def test_billing_sync_log_orders_same_timestamp_rows_by_day(app_with_isolated_db):
+    """A range backfill writes many rows within the same second. Without the period
+    tiebreak the runs table lists them in arbitrary order, which is how the first
+    browser smoke of this view showed 29 Jul above 5 Jul."""
+    from datetime import datetime
+
+    same = datetime(2026, 7, 22, 17, 0, 0)
+    _seed_billing_log([
+        (same, "ent", "2026-07-05", 44, 85, 85, "success", None),
+        (same, "ent", "2026-07-29", 44, 85, 85, "success", None),
+        (same, "ent", "2026-07-14", 44, 85, 85, "success", None),
+    ])
+    client = TestClient(app_with_isolated_db)
+    body = client.get(
+        "/api/admin/sync/copilot-billing/log",
+        headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
+    ).json()
+    assert [r["day"] for r in body["runs"]] == ["2026-07-29", "2026-07-14", "2026-07-05"]
+
+
+# ── Range backfill ──────────────────────────────────────────────────────────
+# The nightly catch-up cannot close a hole below its high-water mark, so a sweep is
+# the only repair path. These pin the guards, not the GitHub calls.
+def test_backfill_range_requires_admin(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    resp = client.post(
+        "/api/admin/sync/copilot-billing/range",
+        headers=_principal_header("viewer@example.com", [ROLE_VIEWER]),
+        json={"start": "2026-07-01", "end": "2026-07-05"},
+    )
+    assert resp.status_code == 403
+
+
+def test_backfill_range_rejects_bad_input(app_with_isolated_db, monkeypatch):
+    monkeypatch.setenv("AEUF_GITHUB_ENTERPRISE_SLUG", "acme")
+    monkeypatch.setenv("AEUF_GITHUB_ADMIN_TOKEN", "t0ken")
+    from design_app import server as server_mod
+
+    client = TestClient(app_with_isolated_db)
+    admin = _principal_header("admin@example.com", [ROLE_ADMIN])
+
+    def post(body):
+        # The endpoint is rate-limited to 2/minute, which trips partway through
+        # this table of cases; reset between calls so we assert validation, not
+        # the limiter (that has its own test).
+        server_mod.limiter.reset()
+        return client.post("/api/admin/sync/copilot-billing/range", headers=admin, json=body)
+
+    assert post({"start": "not-a-date", "end": "2026-07-05"}).status_code == 400
+    assert post({"start": "2026-07-05", "end": "2026-07-01"}).status_code == 400
+    # An unbounded sweep would hammer GitHub for hours; the cap is the guard.
+    too_long = post({"start": "2020-01-01", "end": "2026-07-01"})
+    assert too_long.status_code == 400
+    assert "max" in too_long.json()["error"]
+
+
+def test_backfill_range_refuses_concurrent_runs(app_with_isolated_db, monkeypatch):
+    """Two sweeps at once would double-fetch and interleave writes. The guard is a
+    flag set before the first await, which on one event loop is atomic."""
+    from design_app import server as server_mod
+
+    monkeypatch.setenv("AEUF_GITHUB_ENTERPRISE_SLUG", "acme")
+    monkeypatch.setenv("AEUF_GITHUB_ADMIN_TOKEN", "t0ken")
+    monkeypatch.setitem(server_mod._backfill, "running", True)
+    client = TestClient(app_with_isolated_db)
+    resp = client.post(
+        "/api/admin/sync/copilot-billing/range",
+        headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
+        json={"start": "2026-07-01", "end": "2026-07-05"},
+    )
+    assert resp.status_code == 409
+    assert "already running" in resp.json()["error"]
+
+
+def test_backfill_skips_only_real_successes(app_with_isolated_db):
+    """`partial` and zero-row `success` must NOT be skipped: both look done and are
+    under-reported, and skipping them leaves exactly the hole the sweep is for."""
+    from datetime import date, datetime
+
+    from design_app import server as server_mod
+    from aeuf.core.store import connect
+
+    base = datetime(2026, 7, 22, 17, 0, 0)
+    _seed_billing_log([
+        (base, "ent", "2026-07-01", 44, 85, 85, "success", None),   # genuinely done
+        (base, "ent", "2026-07-02", 40, 70, 70, "partial", "4 errors"),
+        (base, "ent", "2026-07-03", 0, 0, 0, "success", None),      # ran, no rows
+        (base, "ent", "2026-07-04", 0, 0, 0, "error", "HTTP 502"),
+    ])
+    conn = connect(server_mod.DB_PATH)
+    try:
+        good = server_mod._billing_days_already_good(conn, date(2026, 7, 1), date(2026, 7, 5))
+    finally:
+        conn.close()
+    assert good == {"2026-07-01"}
+
+
+def test_backfill_status_endpoint_is_admin_only(app_with_isolated_db):
+    client = TestClient(app_with_isolated_db)
+    assert client.get(
+        "/api/admin/sync/copilot-billing/range",
+        headers=_principal_header("viewer@example.com", [ROLE_VIEWER]),
+    ).status_code == 403
+    assert client.get(
+        "/api/admin/sync/copilot-billing/range",
+        headers=_principal_header("admin@example.com", [ROLE_ADMIN]),
+    ).status_code == 200
+
+
+# ── Real per-user daily series (replaces the synthetic chart) ───────────────
+def test_user_daily_series_is_dense_and_real(app_with_isolated_db):
+    """The series must cover every day in the window, zero-filled. A sparse series
+    would let the stacked area chart interpolate across an ingest gap, which is how
+    the Jul 2026 outage stayed invisible on the users page for 11 days."""
+    from datetime import UTC, date, datetime, timedelta
+
+    from design_app import server as server_mod
+
+    today = datetime.now(UTC).date()
+    conn = server_mod._get_rw_conn()
+    try:
+        _insert_event(conn, (today - timedelta(days=3)).isoformat(), "copilot")
+        _insert_event(conn, (today - timedelta(days=3)).isoformat(), "claude-code")
+    finally:
+        conn.close()
+    boot = server_mod.build_bootstrap_data(include_user_daily=True)
+    users, win = boot["users"], boot["daily_window"]
+    assert users, "fixture must materialise a user or this test guards nothing"
+    daily = users[0]["daily"]
+    # Dense across the WHOLE declared window: every day present exactly once, so the
+    # area chart cannot interpolate over a gap.
+    assert len(daily) == win["days"], "window must be dense, not just days with events"
+    expected = {
+        (date.fromisoformat(win["start"]) + timedelta(days=i)).isoformat()
+        for i in range(win["days"])
+    }
+    assert {d["date"] for d in daily} == expected
+    assert all(set(d) == {"date", "copilot", "cc"} for d in daily)
+    # Real spend lands on the real day, and only there.
+    spent = [d for d in daily if d["copilot"] or d["cc"]]
+    assert [d["date"] for d in spent] == [(today - timedelta(days=3)).isoformat()]
+    # Both vendors are bucketed separately: `claude-code` must not fall into copilot.
+    assert spent[0]["cc"] > 0 and spent[0]["copilot"] > 0
+    # No randomness: the same call twice must produce identical numbers.
+    assert server_mod.build_bootstrap_data(
+        include_user_daily=True)["users"][0]["daily"] == daily
+
+
+def test_user_daily_series_is_redacted_for_out_of_scope_viewers(app_with_isolated_db):
+    """Drive the PRODUCTION call site, not the helper. The previous version of this
+    test passed drop_fields itself, so deleting "daily" from build_bootstrap_data
+    would have left it green while the per-individual series leaked."""
+    from datetime import UTC, datetime, timedelta
+
+    from design_app import server as server_mod
+
+    today = datetime.now(UTC).date()
+    conn = server_mod._get_rw_conn()
+    try:
+        _insert_event(conn, (today - timedelta(days=3)).isoformat(), "copilot")
+    finally:
+        conn.close()
+
+    outsider = server_mod.AeufUser(
+        email="nobody@example.com", name="Nobody", oid=None, roles={ROLE_VIEWER},
+    )
+    scoped = server_mod.build_bootstrap_data(viewer=outsider, include_user_daily=True)
+    assert scoped["users"], "redaction must preserve array length"
+    assert not [u for u in scoped["users"] if "daily" in u], \
+        "per-individual daily series leaked to an out-of-scope viewer"
+    # The numeric aggregates the client derives its rollups from must survive.
+    assert "spend_total" in scoped["users"][0]
+
+    # An admin still gets it, or the chart is empty for everyone.
+    admin = server_mod.AeufUser(
+        email="admin@example.com", name="Admin", oid=None, roles={ROLE_ADMIN},
+    )
+    full = server_mod.build_bootstrap_data(viewer=admin, include_user_daily=True)
+    assert full["users"][0]["daily"], "admin must still receive the series"
+
+
+def test_user_daily_series_absent_on_pages_that_do_not_chart_it(app_with_isolated_db):
+    """~3 KB per user goes into EVERY page's bootstrap payload via _render_page, so the
+    series must be built only for the page that renders it."""
+    from datetime import UTC, datetime, timedelta
+
+    from design_app import server as server_mod
+
+    today = datetime.now(UTC).date()
+    conn = server_mod._get_rw_conn()
+    try:
+        _insert_event(conn, (today - timedelta(days=3)).isoformat(), "copilot")
+    finally:
+        conn.close()
+    default = server_mod.build_bootstrap_data()
+    assert default["users"], "fixture must materialise a user"
+    assert "daily" not in default["users"][0], "daily must be opt-in per page"
+    assert default["daily_window"] is None
+    opted_in = server_mod.build_bootstrap_data(include_user_daily=True)
+    assert opted_in["users"][0]["daily"]
+    # Default view is the rolling last30 window, so the chart matches the page.
+    assert opted_in["daily_window"]["days"] == 30
+
+
+def test_backfill_loop_skips_good_days_and_always_clears_running(app_with_isolated_db, monkeypatch):
+    """The sweep must (a) skip days already truly ingested, (b) still run partial and
+    zero-row days, and (c) clear `running` even when a day blows up, or the endpoint
+    is wedged at 409 until the process restarts."""
+    import asyncio
+    from datetime import date, datetime
+
+    from design_app import server as server_mod
+
+    base = datetime(2026, 7, 22, 17, 0, 0)
+    _seed_billing_log([
+        (base, "ent", "2026-07-01", 44, 85, 85, "success", None),        # skip
+        (base, "ent", "2026-07-02", 40, 70, 70, "partial", "4 errors"),  # re-run
+        (base, "ent", "2026-07-03", 0, 0, 0, "success", None),           # re-run (empty)
+    ])
+    monkeypatch.setattr(server_mod, "_BACKFILL_DAY_PACE_S", 0)
+    ran: list[str] = []
+
+    def fake_day(*, token, enterprise, day, pace_seconds=0.0, sync_licence_count=False,
+                 skip_normalise=False):
+        # The sweep MUST defer normalisation: doing it per day rewrites the whole
+        # events table once per day for no benefit.
+        assert skip_normalise is True, "sweep must not normalise per day"
+        ran.append(day.isoformat())
+        if day == date(2026, 7, 4):
+            raise RuntimeError("boom")
+        return {"status": "success", "users": 44, "new_rows": 85, "error": None}
+
+    normalised: list[int] = []
+    monkeypatch.setattr(server_mod, "_run_copilot_billing_sync", fake_day)
+    monkeypatch.setattr(server_mod, "_normalise_after_backfill",
+                        lambda: normalised.append(1))
+    server_mod._backfill.update(running=True, total=0, done=0, skipped=0, results=[], error=None)
+    asyncio.run(server_mod._run_backfill_range(
+        token="t", enterprise="ent",
+        start=date(2026, 7, 1), end=date(2026, 7, 4), force=False,
+    ))
+
+    assert "2026-07-01" not in ran, "a genuinely ingested day should not be re-fetched"
+    assert ran == ["2026-07-02", "2026-07-03", "2026-07-04"]
+    assert server_mod._backfill["skipped"] == 1
+    assert server_mod._backfill["running"] is False, "a crash must not wedge the flag"
+    assert "boom" in (server_mod._backfill["error"] or "")
+    # The crash aborted the sweep before the final pass; nothing half-normalised.
+    assert normalised == []
+
+
+def test_backfill_loop_force_reruns_everything(app_with_isolated_db, monkeypatch):
+    import asyncio
+    from datetime import date, datetime
+
+    from design_app import server as server_mod
+
+    _seed_billing_log([
+        (datetime(2026, 7, 22, 17, 0, 0), "ent", "2026-07-01", 44, 85, 85, "success", None),
+    ])
+    monkeypatch.setattr(server_mod, "_BACKFILL_DAY_PACE_S", 0)
+    ran: list[str] = []
+    normalised: list[int] = []
+    monkeypatch.setattr(server_mod, "_run_copilot_billing_sync",
+                        lambda *, token, enterprise, day, pace_seconds=0.0,
+                        sync_licence_count=False, skip_normalise=False: (
+                            ran.append(day.isoformat()),
+                            {"status": "success", "users": 1, "new_rows": 7, "error": None})[1])
+    monkeypatch.setattr(server_mod, "_normalise_after_backfill",
+                        lambda: normalised.append(1))
+    server_mod._backfill.update(running=True, total=0, done=0, skipped=0, results=[], error=None)
+    asyncio.run(server_mod._run_backfill_range(
+        token="t", enterprise="ent",
+        start=date(2026, 7, 1), end=date(2026, 7, 2), force=True,
+    ))
+    assert ran == ["2026-07-01", "2026-07-02"]
+    assert server_mod._backfill["skipped"] == 0
+    assert server_mod._backfill["done"] == 2
+    # Exactly one normalise pass for the whole sweep, not one per day.
+    assert normalised == [1]

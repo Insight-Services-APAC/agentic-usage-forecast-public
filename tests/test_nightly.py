@@ -62,3 +62,39 @@ def test_nightly_enabled_and_hour_from_env(monkeypatch):
     assert nightly_hour_utc() == 3
     monkeypatch.setenv("AEUF_NIGHTLY_SYNC_HOUR_UTC", "bogus")
     assert nightly_hour_utc() == 17  # falls back on a bad value
+
+
+# ── last_expected_day ───────────────────────────────────────────────────────
+# The coverage view's false-alarm guard: the nightly fires at `hour` UTC and syncs
+# yesterday, so a day is only "due" once that hour has passed the following day.
+# Without this, the newest cell reads `missing` for 17 hours of every day.
+def test_last_expected_day_before_sync_hour_excludes_yesterday():
+    from datetime import UTC, date, datetime
+
+    from aeuf.core.nightly import last_expected_day
+
+    # 09:00 UTC, nightly at 17:00: yesterday has NOT been synced yet.
+    now = datetime(2026, 7, 31, 9, 0, tzinfo=UTC)
+    assert last_expected_day(now, 17) == date(2026, 7, 29)
+
+
+def test_last_expected_day_after_sync_hour_includes_yesterday():
+    from datetime import UTC, date, datetime
+
+    from aeuf.core.nightly import last_expected_day
+
+    now = datetime(2026, 7, 31, 17, 30, tzinfo=UTC)
+    assert last_expected_day(now, 17) == date(2026, 7, 30)
+
+
+def test_last_expected_day_boundary_and_wrapping_hour():
+    from datetime import UTC, date, datetime
+
+    from aeuf.core.nightly import last_expected_day
+
+    # Exactly at the sync hour counts as due.
+    assert last_expected_day(datetime(2026, 7, 31, 17, 0, tzinfo=UTC), 17) == date(2026, 7, 30)
+    # Hour is taken modulo 24, matching nightly_hour_utc's own normalisation.
+    assert last_expected_day(datetime(2026, 7, 31, 2, 0, tzinfo=UTC), 25) == date(2026, 7, 30)
+    # Month boundary.
+    assert last_expected_day(datetime(2026, 8, 1, 3, 0, tzinfo=UTC), 17) == date(2026, 7, 30)

@@ -32,6 +32,18 @@ def seconds_until_hour(hour: int, now: datetime) -> float:
     return (target - now).total_seconds()
 
 
+def last_expected_day(now: datetime, hour: int) -> date:
+    """Newest day the nightly should already have ingested.
+
+    The loop fires at `hour` UTC and syncs *yesterday*, so a given day D is only due
+    once `hour` has passed on D+1. Before that, D has legitimately not been synced and
+    reporting it as a gap is a false alarm: a coverage view that flags it every morning
+    trains the operator to ignore the view, which is how a real gap survives.
+    """
+    today = now.date()
+    return today - timedelta(days=1 if now.hour >= hour % 24 else 2)
+
+
 def catchup_days(last_synced: date | None, today: date, *, max_back: int = 7) -> list[date]:
     """Days that still need a sync: from `last_synced + 1` through yesterday, capped to
     the most recent `max_back` days. Never-synced → just [yesterday]. Empty if already

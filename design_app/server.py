@@ -77,6 +77,7 @@ from aeuf.core.identity import (
 )
 from aeuf.core.nightly import (
     catchup_days,
+    last_expected_day,
     nightly_enabled,
     nightly_hour_utc,
     seconds_until_hour,
@@ -337,6 +338,7 @@ def build_bootstrap_data(
     practice: str | None = None,
     *,
     viewer: AeufUser | None = None,
+    include_user_daily: bool = False,
 ) -> dict[str, Any]:
     """Produce the shape that window.AEUF_BOOT needs to satisfy the bundle's JS.
 
@@ -687,6 +689,69 @@ def build_bootstrap_data(
                 u["variance_cv"] = statistics.stdev(arr) / statistics.mean(arr)
             else:
                 u["variance_cv"] = 0.0
+
+        # Real per-user daily spend for the users-page area chart. This replaces
+        # data.js's `makeDaily`, which spread a user's 60-day total across 60 days
+        # with Math.random(). That was indistinguishable from real data and drew an
+        # unbroken series straight through an 11-day ingest outage in Jul 2026.
+        #
+        # DENSE and zero-filled on purpose: a stacked area chart joins consecutive
+        # points, so emitting only days that have events would interpolate across a
+        # gap and hide it, which is the same failure the synthetic version had. A day
+        # with no ingested events must plot as zero.
+        #
+        # Built ONLY for the page that renders it. `_render_page` injects this whole
+        # payload into every page, and a 60-point array per user is ~3 KB each: at
+        # ~130 users that is ~400 KB of inline JSON on the Forecaster, Admin, Upload
+        # and every other page that never reads it.
+        daily_window: dict[str, str] | None = None
+        if include_user_daily:
+            # Follow the page's period filter. Every other number on the users page
+            # is period-scoped, so a fixed trailing window would put two different
+            # clocks in one view (April headline figures over a July chart).
+            # Anchor to the selected period's data window; otherwise to today, so the
+            # default view still shows a stalled ingest as trailing zeros rather than
+            # quietly ending the chart at the last day that happened to have data.
+            # Capped at 60 days either way: `d0`/`d1` span ALL data when no period is
+            # selected, which would be years of points per user.
+            # Use the RESOLVED period bounds (p_start/p_end), not the observed data
+            # range (d0/d1): anchoring to the data would silently shrink the window to
+            # whatever happens to have rows and hide a stalled ingest as a shorter
+            # chart. Capped at 60 days so "all" cannot emit years of points per user.
+            if p_start and p_end:
+                chart_end = p_end
+                chart_start = max(p_start, p_end - timedelta(days=59))
+            else:
+                chart_end = datetime.now(UTC).date()
+                chart_start = chart_end - timedelta(days=59)
+            span = (chart_end - chart_start).days + 1
+            daily_series_rows = conn.execute(
+                """
+                SELECT canonical_user_key, event_date, vendor,
+                       COALESCE(SUM(native_cost_usd), 0) AS spend
+                FROM unified_user_costs
+                WHERE event_date >= ? AND event_date <= ?
+                GROUP BY 1, 2, 3
+                """, [chart_start, chart_end],
+            ).fetchall()
+            by_user_day: dict[str, dict[str, dict[str, float]]] = {}
+            for uk, ed, vendor, spend in daily_series_rows:
+                key = ed.isoformat() if hasattr(ed, "isoformat") else str(ed)
+                slot = by_user_day.setdefault(uk, {}).setdefault(key, {"copilot": 0.0, "cc": 0.0})
+                slot["cc" if vendor == "claude-code" else "copilot"] += float(spend or 0)
+            window = [(chart_start + timedelta(days=i)).isoformat() for i in range(span)]
+            for u in users:
+                seen = by_user_day.get(u["user_key"], {})
+                u["daily"] = [{
+                    "date": d,
+                    "copilot": round(seen.get(d, {}).get("copilot", 0.0), 4),
+                    "cc":      round(seen.get(d, {}).get("cc", 0.0), 4),
+                } for d in window]
+            daily_window = {
+                "start": chart_start.isoformat(), "end": chart_end.isoformat(),
+                "days": span,
+            }
+
         users.sort(key=lambda u: -u["spend_total"])
 
         # Recent uploads (real ingest history if any)
@@ -1081,7 +1146,11 @@ def build_bootstrap_data(
         # derived from these arrays keep working.
         users = _redact_individuals(
             users, viewer, key_field="user_key", name_fields=("display_name",),
-            practice_field="practice_slug", drop_fields=("model_split", "agent_split"),
+            practice_field="practice_slug",
+            # `daily` is a per-individual behavioural time series (when this person
+            # works, and how hard), so it belongs with model/agent split on the
+            # drop list, not with the numeric aggregates that are kept.
+            drop_fields=("model_split", "agent_split", "daily"),
         )
         # Org-wide top-spender leaderboard names: a bu_owner must not see the
         # cross-practice leaderboard by name, so no practice_field here (only the
@@ -1124,6 +1193,8 @@ def build_bootstrap_data(
             # Re-homed from the retired Streamlit upload page: warn (in the UI)
             # when the events store predates the current identity hash scheme.
             "hash_scheme_warning": check_events_hash_scheme(conn),
+            # None on pages that do not render the per-user daily chart.
+            "daily_window":     daily_window,
             "vendor_split":     vendor_split,
             "plan_mix":         plan_mix,
             "models":           models,
@@ -1209,7 +1280,12 @@ def _render_page(filename: str, period: str | None = None,
     # fall through to render org data. The 401 propagates to FastAPI verbatim.
     # (request is None only for unit tests calling _render_page directly.)
     user = get_user(request) if request is not None else None
-    boot = build_bootstrap_data(period=period, practice=practice, viewer=user)
+    # The per-user daily series is ~3 KB per user, so it is built only for the page
+    # that charts it rather than inlined into every page's bootstrap payload.
+    boot = build_bootstrap_data(
+        period=period, practice=practice, viewer=user,
+        include_user_daily=(filename == "users.html"),
+    )
     # User identity for client-side role-aware UI (e.g. hide the Admin link from
     # non-admins). Server-side enforcement still lives on the endpoints; this is
     # only so the nav doesn't dangle a link to a 403-laden admin page.
@@ -2507,6 +2583,7 @@ def _resolve_sync_day(day_str: str | None) -> date:
 
 def _run_copilot_billing_sync(
     *, token: str, enterprise: str, day: date, sync_licence_count: bool = False,
+    pace_seconds: float = 0.0, skip_normalise: bool = False,
 ) -> dict:
     """Shared by the admin + cron endpoints: ingest a day of Copilot AI-credit usage
     via the API, optionally refresh the seat count, then pricing + normalise.
@@ -2515,11 +2592,16 @@ def _run_copilot_billing_sync(
     a separate job process must NEVER open it for writing (advisory locks aren't
     reliable over SMB). Both triggers therefore run this in-process."""
     with _rw_conn() as conn:
-        result = ingest_copilot_billing_day(conn, token, enterprise=enterprise, day=day)
+        result = ingest_copilot_billing_day(
+            conn, token, enterprise=enterprise, day=day, pace_seconds=pace_seconds,
+        )
         ok = result.get("status") in ("success", "partial")
         if sync_licence_count and ok:
             result["licence_count"] = sync_copilot_licence_count(conn, token, enterprise=enterprise)
-        if ok and result.get("new_rows", 0) > 0:
+        # `normalise` recomputes normalised_cost_usd across the WHOLE events table, so
+        # doing it per day inside a range backfill rewrites every row once per day for
+        # no benefit. The sweep passes skip_normalise and runs it once at the end.
+        if ok and result.get("new_rows", 0) > 0 and not skip_normalise:
             try:
                 pricing_refresh(conn)
                 normalise(conn)
@@ -2551,6 +2633,160 @@ def admin_sync_copilot_billing(request: Request, req: CopilotBillingSyncRequest)
         token=token, enterprise=enterprise, day=day, sync_licence_count=req.sync_licence_count,
     )
     return _sync_response(result, ok=("success", "partial"))
+
+
+# ── Range backfill ──────────────────────────────────────────────────────────
+# Repairing a multi-week hole one click at a time is impractical, and the nightly
+# catch-up will not do it: `catchup_days` walks forward from the newest success, so
+# any day below that high-water mark is never revisited. A sweep is the only way to
+# close a gap that has already been overtaken.
+#
+# It runs as a background task rather than inside the request: ~45 API calls per day
+# times a month of days is minutes of work, far past the ingress timeout.
+#
+# ⚠️ The single-run guard below is process-local state. It is only sufficient because
+# the app runs ONE uvicorn worker (Dockerfile has no --workers) inside ONE replica
+# (infra/main.bicep `scale: { minReplicas: 1, maxReplicas: 1 }`). Add a worker or a
+# replica and two sweeps can run at once, double-fetching from GitHub and interleaving
+# writes into the same DuckDB. That constraint is currently documented in the bicep for
+# an unrelated reason (the bu_role_mapping cache), so it must not be relaxed without
+# moving this flag into the database. Given one event loop, `running` is set before the
+# first await, which makes check-and-set atomic against a concurrent POST.
+_BACKFILL_MAX_DAYS = 120
+_BACKFILL_DAY_PACE_S = 1.0     # between days
+_BACKFILL_USER_PACE_S = 0.15   # between per-user calls, inside a day
+
+_backfill: dict[str, Any] = {
+    "running": False, "started": None, "finished": None, "error": None,
+    "start": None, "end": None, "total": 0, "done": 0, "skipped": 0, "results": [],
+}
+
+
+def _billing_days_already_good(conn, start: date, end: date) -> set[str]:
+    """Days in [start, end] whose best attempt is a real `success` (rows landed).
+
+    Deliberately excludes `partial` and zero-row `success`: both look done but are
+    under-reported, and skipping them would leave the hole this sweep exists to fix.
+    """
+    try:
+        rows = conn.execute(
+            'SELECT period, status, "rows" FROM billing_sync_log '
+            "WHERE kind = 'ai_credit_day' AND period >= ? AND period <= ?",
+            [start.isoformat(), end.isoformat()],
+        ).fetchall()
+    except duckdb.CatalogException:
+        # Table absent: nothing has ever synced, so nothing is already done. Any
+        # OTHER error must propagate — silently returning an empty set would make
+        # the sweep re-fetch every day, which is wasteful but safe; silently
+        # returning a FULL set would skip everything, which is not.
+        return set()
+    good: set[str] = set()
+    for period, status, rows_n in rows:
+        if _billing_attempt_status(status, int(rows_n or 0)) == "success":
+            good.add(period)
+    return good
+
+
+def _normalise_after_backfill() -> None:
+    """Single pricing + normalise pass once the sweep's rows are all in."""
+    with _rw_conn() as conn:
+        pricing_refresh(conn)
+        normalise(conn)
+
+
+async def _run_backfill_range(
+    *, token: str, enterprise: str, start: date, end: date, force: bool,
+) -> None:
+    try:
+        days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+        if not force:
+            with _ro_conn() as conn:
+                good = _billing_days_already_good(conn, start, end)
+            before = len(days)
+            days = [d for d in days if d.isoformat() not in good]
+            _backfill["skipped"] = before - len(days)
+        _backfill["total"] = len(days)
+        landed = 0
+        for d in days:
+            result = await asyncio.to_thread(
+                _run_copilot_billing_sync, token=token, enterprise=enterprise, day=d,
+                pace_seconds=_BACKFILL_USER_PACE_S, skip_normalise=True,
+            )
+            _backfill["results"].append({
+                "day": d.isoformat(), "status": result.get("status"),
+                "users": result.get("users", 0), "new_rows": result.get("new_rows", 0),
+                "error": result.get("error"),
+            })
+            landed += int(result.get("new_rows", 0) or 0)
+            _backfill["done"] += 1
+            await asyncio.sleep(_BACKFILL_DAY_PACE_S)
+        # One pass for the whole sweep instead of one per day.
+        if landed:
+            await asyncio.to_thread(_normalise_after_backfill)
+    except Exception as e:  # noqa: BLE001 — a crash must not wedge `running` forever
+        log.warning("copilot billing backfill failed: %s", e)
+        _backfill["error"] = str(e)
+    finally:
+        _backfill["running"] = False
+        _backfill["finished"] = datetime.now(UTC).isoformat()
+
+
+class CopilotBillingRangeRequest(BaseModel):
+    enterprise: str | None = None
+    start: str                             # 'YYYY-MM-DD', inclusive
+    end:   str                             # 'YYYY-MM-DD', inclusive
+    force: bool = False                    # also re-run days already recorded success
+    token: SecretStr | None = None
+
+
+@app.post("/api/admin/sync/copilot-billing/range", dependencies=[Depends(require_admin)])
+@limiter.limit("2/minute")
+async def admin_sync_copilot_billing_range(
+    request: Request, req: CopilotBillingRangeRequest,
+) -> JSONResponse:
+    """Start a background sweep over [start, end], skipping days already ingested."""
+    if _backfill["running"]:
+        return JSONResponse(
+            {"error": "a backfill is already running", "progress": _backfill}, status_code=409
+        )
+    enterprise = req.enterprise or os.environ.get("AEUF_GITHUB_ENTERPRISE_SLUG")
+    body_token = req.token.get_secret_value() if req.token else None
+    token = body_token or os.environ.get("AEUF_GITHUB_ADMIN_TOKEN")
+    if not enterprise:
+        return JSONResponse({"error": "no enterprise: supply 'enterprise' or set "
+                                      "AEUF_GITHUB_ENTERPRISE_SLUG"}, status_code=400)
+    if not token:
+        return JSONResponse({"error": "no token: supply 'token' or set "
+                                      "AEUF_GITHUB_ADMIN_TOKEN"}, status_code=400)
+    enterprise = _validate_sync_slug(enterprise)
+    _authorize_sync_target(enterprise, using_env_token=body_token is None)
+    try:
+        start, end = date.fromisoformat(req.start), date.fromisoformat(req.end)
+    except ValueError:
+        return JSONResponse({"error": "bad start/end; expected YYYY-MM-DD"}, status_code=400)
+    if end < start:
+        return JSONResponse({"error": "end is before start"}, status_code=400)
+    span = (end - start).days + 1
+    if span > _BACKFILL_MAX_DAYS:
+        return JSONResponse(
+            {"error": f"range is {span} days; max {_BACKFILL_MAX_DAYS}"}, status_code=400
+        )
+
+    _backfill.update(
+        running=True, started=datetime.now(UTC).isoformat(), finished=None, error=None,
+        start=start.isoformat(), end=end.isoformat(), total=0, done=0, skipped=0, results=[],
+    )
+    task = asyncio.create_task(_run_backfill_range(
+        token=token, enterprise=enterprise, start=start, end=end, force=req.force,
+    ))
+    app.state.backfill_task = task
+    return JSONResponse({"status": "started", "progress": _backfill}, status_code=202)
+
+
+@app.get("/api/admin/sync/copilot-billing/range", dependencies=[Depends(require_admin)])
+def admin_sync_copilot_billing_range_status() -> JSONResponse:
+    """Progress of the current or most recent backfill (the POST returns immediately)."""
+    return JSONResponse(_backfill)
 
 
 # ── In-process nightly Copilot billing sync ─────────────────────────────────
@@ -2654,6 +2890,126 @@ def admin_sync_log(limit: int = 25) -> JSONResponse:
             "fetched": int(r[6] or 0), "matched": int(r[7] or 0),
             "updated": int(r[8] or 0), "status": r[9], "error_msg": r[10],
         } for r in rows]})
+
+
+# Best-outcome precedence when a day was synced more than once (a failed nightly
+# followed by a manual re-run): the day is as good as its best attempt. `empty`
+# outranks `error` (the call worked) but loses to `partial` (which has real rows).
+_BILLING_STATUS_RANK = {"error": 1, "empty": 2, "partial": 3, "success": 4}
+# States that mean "this day's spend is wrong or absent". `pending` and
+# `out-of-range` are deliberately excluded: neither is a defect, and counting them
+# would keep the banner permanently red and train the operator to ignore it.
+_BILLING_BAD_STATES = ("missing", "error", "partial", "empty", "unknown")
+
+
+def _billing_attempt_status(status: str, rows: int) -> str:
+    """Effective per-attempt state.
+
+    A run that raised nothing but wrote no rows is recorded `success` by
+    `ingest_copilot_billing_day` (github_billing.py:248-262) even though the day has no
+    data. Reporting that as green would hide exactly the outage this view exists to
+    catch: a token that silently lost enterprise scope returns empty arrays, not a 403.
+    """
+    if status not in _BILLING_STATUS_RANK and status != "success":
+        return "unknown"
+    if status == "success" and rows <= 0:
+        return "empty"
+    return status
+
+
+@app.get("/api/admin/sync/copilot-billing/log", dependencies=[Depends(require_admin)])
+def admin_billing_sync_log(limit: int = 50, days: int = 60) -> JSONResponse:
+    """Copilot billing sync runs + per-day coverage.
+
+    `billing_sync_log` is the only record of which days actually ingested and why one
+    failed, and nothing surfaced it before. That mattered: `catchup_days` walks forward
+    from the newest success, so a failed or partial day below that high-water mark is
+    never retried and silently under-reports spend.
+
+    Coverage distinguishes four non-defect states from real gaps so the view stays
+    trustworthy: `pending` (not due yet), `out-of-range` (before the first ever sync),
+    against `missing` (due, never ingested) and `empty` (ran, returned nothing).
+    """
+    safe_limit = max(1, min(int(limit), 200))
+    safe_days = max(1, min(int(days), 365))
+    now = datetime.now(UTC)
+    window_end = now.date() - timedelta(days=1)
+    window_start = window_end - timedelta(days=safe_days - 1)
+    last_expected = last_expected_day(now, nightly_hour_utc())
+
+    with _ro_conn() as conn:
+        try:
+            runs = conn.execute(
+                'SELECT synced_at, enterprise, period, "users", "rows", new_rows, status, error '
+                "FROM billing_sync_log WHERE kind = 'ai_credit_day' "
+                # period tiebreaks: a range backfill writes many rows in the same
+                # second, which would otherwise list in arbitrary order.
+                "ORDER BY synced_at DESC, period DESC LIMIT ?",
+                [safe_limit],
+            ).fetchall()
+            # Bounded to the window: the table grows a row per day per run forever,
+            # each carrying an error blob, and we only ever render `safe_days` cells.
+            attempts = conn.execute(
+                'SELECT period, status, error, "rows" FROM billing_sync_log '
+                "WHERE kind = 'ai_credit_day' AND period >= ? ORDER BY synced_at",
+                [window_start.isoformat()],
+            ).fetchall()
+            # Cheap aggregate (no blobs) so a day before the first ever sync can be
+            # told apart from a day that should have ingested and did not.
+            first_ever = conn.execute(
+                "SELECT min(period) FROM billing_sync_log WHERE kind = 'ai_credit_day'"
+            ).fetchone()[0]
+        except duckdb.CatalogException:
+            # Table absent: nothing has ever synced on this DB. Not an error.
+            runs, attempts, first_ever = [], [], None
+        except Exception as e:  # noqa: BLE001 — a broken DB must not read as "no data"
+            log.warning("billing sync log read failed: %s", e)
+            return JSONResponse(
+                {"error": f"could not read billing_sync_log: {e}"}, status_code=503
+            )
+
+    best: dict[str, tuple[int, str, str | None]] = {}
+    for period, status, error, rows in attempts:
+        eff = _billing_attempt_status(status, int(rows or 0))
+        rank = _BILLING_STATUS_RANK.get(eff, 0)
+        if period not in best or rank > best[period][0]:
+            best[period] = (rank, eff, error)
+
+    coverage = []
+    for i in range(safe_days - 1, -1, -1):
+        d = window_end - timedelta(days=i)
+        key = d.isoformat()
+        if key in best:
+            _, status, error = best[key]
+        elif first_ever is None or key < first_ever:
+            status, error = "out-of-range", None   # predates any ingest
+        elif d > last_expected:
+            status, error = "pending", None        # nightly not due yet
+        else:
+            status, error = "missing", None
+        coverage.append({"day": key, "status": status, "error": error})
+
+    counts: dict[str, int] = {}
+    for c in coverage:
+        counts[c["status"]] = counts.get(c["status"], 0) + 1
+    return JSONResponse({
+        "runs": [{
+            "synced_at": str(r[0]) if r[0] else None,
+            "enterprise": r[1], "day": r[2],
+            "users": int(r[3] or 0), "rows": int(r[4] or 0), "new_rows": int(r[5] or 0),
+            "status": _billing_attempt_status(r[6], int(r[4] or 0)), "error": r[7],
+        } for r in runs],
+        "coverage": coverage,
+        "summary": {
+            "days": safe_days,
+            "window_start": window_start.isoformat(),
+            "window_end": window_end.isoformat(),
+            "last_expected": last_expected.isoformat(),
+            # Nested so DB-derived status names can never shadow a window field.
+            "by_status": counts,
+            "needs_attention": sum(counts.get(s, 0) for s in _BILLING_BAD_STATES),
+        },
+    })
 
 
 # ── Member-CSV identity import (no GitHub PAT path) ─────────────────────────

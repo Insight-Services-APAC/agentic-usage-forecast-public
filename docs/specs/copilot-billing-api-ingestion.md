@@ -97,7 +97,7 @@ trigger, no shared secret, no Easy-Auth exclusion.
    was down (bounded). The blocking ingestion runs in a worker thread. Nothing outside the
    app can invoke it. (Safe because `maxReplicas=1` → exactly one scheduler instance.)
 2. **On-demand admin** — `POST /api/admin/sync/copilot-billing` (admin-gated) with optional
-   `{day}`; a button on `admin.html` (Admin → Identity sync). Same in-process ingestion.
+   `{day}`; a button on `admin.html` (Admin → API sync). Same in-process ingestion.
 
 (The `sync_copilot_billing` CLI exists for local/backfill or app-stopped maintenance — it
 opens the DB directly, so it must NOT run against the live prod share.)
@@ -153,5 +153,5 @@ Kept as a backfill/fallback path (historical months, or if the API is unavailabl
    `AEUF_USE_KEY_VAULT=true` which the param defaults now reflect):
    `AEUF_GITHUB_ADMIN_TOKEN=secretref:github-admin-token`, `AEUF_GITHUB_ENTERPRISE_SLUG=acme-enterprise`,
    `AEUF_NIGHTLY_SYNC_ENABLED=true`.
-4. Confirm token-free sync from Admin → Identity sync ("Copilot billing API sync", token field
+4. Confirm token-free sync from Admin → API sync ("Copilot billing API sync", token field
    blank), reconciling one overlapping day to the CSV. The in-process scheduler then runs nightly.

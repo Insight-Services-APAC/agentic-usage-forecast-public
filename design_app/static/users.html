@@ -185,7 +185,7 @@
     <section class="card mb-6">
       <div class="card-head">
         <div>
-          <h2>Daily spend, last 60 days</h2>
+          <h2 id="daily-title">Daily spend, last 60 days</h2>
           <div class="text-xs text-muted mt-2">Stacked by vendor</div>
         </div>
       </div>
@@ -411,9 +411,23 @@
         }
       }
 
-      // Daily area
+      // Daily area. Real events only: an empty series means this viewer cannot see
+      // this person's detail, or nothing was ingested. Say so rather than drawing a
+      // flat line, which reads as "spent nothing" instead of "we do not know".
       const dd = A.userDaily(u);
-      C.dailyArea(document.getElementById("daily-area"), dd);
+      const dailyHost = document.getElementById("daily-area");
+      // Title the window the server actually used: it follows the period filter, so a
+      // hardcoded "last 60 days" would contradict the rest of the page on a scoped view.
+      const win = (window.AEUF_BOOT || {}).daily_window;
+      const dailyTitle = document.getElementById("daily-title");
+      if (dailyTitle && win) {
+        dailyTitle.textContent = `Daily spend, ${win.start} → ${win.end}`;
+      }
+      if (dd.length) {
+        C.dailyArea(dailyHost, dd);
+      } else {
+        dailyHost.innerHTML = '<div class="empty">No daily detail available for this user.</div>';
+      }
 
       // Diagnostic
       const signals = A.diagnose(u);
