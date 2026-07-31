@@ -17,6 +17,13 @@ on:
       - 'design_app/**'
       - 'src/aeuf/**'
       - 'Dockerfile'
+      # Dependency and workflow PRs used to match none of the above, so
+      # Dependabot's bumps arrived with no checks at all and the only
+      # validation happened after they were already on main.
+      - 'pyproject.toml'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/deploy.yml'
   workflow_dispatch:
 
 # Tighten concurrency: only one in-flight deploy per ref so we don't race revisions.
@@ -49,7 +56,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
 
       - name: Validate Bicep (backpressure gate — catches type errors at PR time)
         run: |
@@ -63,7 +70,7 @@ jobs:
           echo "✓ Bicep template compiles cleanly."
 
       - name: Build (no push) to validate Dockerfile
-        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
         with:
           context: .
           file: Dockerfile
@@ -264,7 +271,7 @@ jobs:
         continue-on-error: true
 
       - name: Upload SBOM
-        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: sbom-cyclonedx
           path: sbom.cyclonedx.json
