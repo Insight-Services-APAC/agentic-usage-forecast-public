@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 
 from aeuf.core.nightly import (
-    catchup_days,
+    gap_days,
     nightly_enabled,
     nightly_hour_utc,
     seconds_until_hour,
@@ -27,23 +27,35 @@ def test_seconds_until_hour_exact_match_rolls_a_full_day():
     assert seconds_until_hour(17, _utc(2026, 6, 6, 17)) == 24 * 3600
 
 
-def test_catchup_never_synced_returns_just_yesterday():
-    assert catchup_days(None, date(2026, 6, 6)) == [date(2026, 6, 5)]
-
-
-def test_catchup_already_current_returns_empty():
-    # last synced = yesterday → nothing to do
-    assert catchup_days(date(2026, 6, 5), date(2026, 6, 6)) == []
-
-
-def test_catchup_fills_the_gap():
-    assert catchup_days(date(2026, 6, 1), date(2026, 6, 6)) == [
-        date(2026, 6, 2), date(2026, 6, 3), date(2026, 6, 4), date(2026, 6, 5),
+def test_gap_days_returns_every_uningested_day_in_the_window():
+    ingested = {date(2026, 6, 3), date(2026, 6, 5)}
+    assert gap_days(ingested, last_expected=date(2026, 6, 5), max_back=5) == [
+        date(2026, 6, 1), date(2026, 6, 2), date(2026, 6, 4),
     ]
 
 
-def test_catchup_is_capped_to_max_back():
-    days = catchup_days(date(2026, 5, 1), date(2026, 6, 6), max_back=7)
+def test_gap_days_empty_when_window_fully_ingested():
+    ingested = {date(2026, 6, 3), date(2026, 6, 4), date(2026, 6, 5)}
+    assert gap_days(ingested, last_expected=date(2026, 6, 5), max_back=3) == []
+
+
+def test_gap_days_never_synced_returns_whole_window():
+    assert gap_days(set(), last_expected=date(2026, 6, 5), max_back=3) == [
+        date(2026, 6, 3), date(2026, 6, 4), date(2026, 6, 5),
+    ]
+
+
+def test_gap_days_revisits_a_hole_below_a_later_success():
+    """The regression this replaces. The old high-water-mark walk started after the
+    newest success, so a hole with a later success above it was unreachable and a
+    manual sync of a recent day permanently hid older holes."""
+    ingested = {date(2026, 6, 5)}          # newest day fine, everything before missing
+    days = gap_days(ingested, last_expected=date(2026, 6, 5), max_back=4)
+    assert days == [date(2026, 6, 2), date(2026, 6, 3), date(2026, 6, 4)]
+
+
+def test_gap_days_is_capped_to_max_back():
+    days = gap_days(set(), last_expected=date(2026, 6, 5), max_back=7)
     assert len(days) == 7
     assert days[0] == date(2026, 5, 30) and days[-1] == date(2026, 6, 5)
 

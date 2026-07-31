@@ -76,7 +76,7 @@ from aeuf.core.identity import (
     upsert_user,
 )
 from aeuf.core.nightly import (
-    catchup_days,
+    gap_days,
     last_expected_day,
     nightly_enabled,
     nightly_hour_utc,
@@ -2637,9 +2637,8 @@ def admin_sync_copilot_billing(request: Request, req: CopilotBillingSyncRequest)
 
 # ── Range backfill ──────────────────────────────────────────────────────────
 # Repairing a multi-week hole one click at a time is impractical, and the nightly
-# catch-up will not do it: `catchup_days` walks forward from the newest success, so
-# any day below that high-water mark is never revisited. A sweep is the only way to
-# close a gap that has already been overtaken.
+# catch-up repairs the trailing week unattended, but anything older, or a day that
+# has exhausted its retry budget, needs an explicit sweep.
 #
 # It runs as a background task rather than inside the request: ~45 API calls per day
 # times a month of days is minutes of work, far past the ingress timeout.
@@ -2793,48 +2792,142 @@ def admin_sync_copilot_billing_range_status() -> JSONResponse:
 # No external trigger, no cron secret, no Easy-Auth exclusion: the app is always-on
 # (minReplicas=1), the sole DuckDB writer, and reads the token from Key Vault, so it
 # schedules itself. Gated by AEUF_NIGHTLY_SYNC_ENABLED.
-def _last_synced_day(conn: duckdb.DuckDBPyConnection) -> date | None:
-    """Most recent day with a successful/partial ai_credit sync (from billing_sync_log)."""
-    try:
-        row = conn.execute(
-            "SELECT max(CAST(period AS DATE)) FROM billing_sync_log "
-            "WHERE kind = 'ai_credit_day' AND status IN ('success', 'partial')"
-        ).fetchone()
-        return row[0] if row and row[0] else None
-    except Exception:  # noqa: BLE001 — table may not exist on a fresh DB
-        return None
+# NOTE: the old `_last_synced_day` high-water-mark helper is deliberately gone.
+# Selecting max(period) WHERE status IN ('success','partial') is what made a failed
+# day unrecoverable: the catch-up started after the newest success, so a hole below
+# it was never revisited, and 'partial' counted as done while under-reporting spend.
+# Gap detection is now a set difference; see `_billing_day_state` + `gap_days`.
 
 
-def _nightly_sync_one(day: date) -> dict:
+def _nightly_sync_one(
+    day: date, skip_normalise: bool = False, pace_seconds: float = 0.0,
+) -> dict:
     """Run one day's sync in-process (the app is the sole writer)."""
     enterprise = os.environ.get("AEUF_GITHUB_ENTERPRISE_SLUG")
     token = os.environ.get("AEUF_GITHUB_ADMIN_TOKEN")
     if not enterprise or not token:
         return {"status": "error", "day": day.isoformat(),
                 "error": "AEUF_GITHUB_ENTERPRISE_SLUG / AEUF_GITHUB_ADMIN_TOKEN not set"}
-    return _run_copilot_billing_sync(token=token, enterprise=enterprise, day=day)
+    return _run_copilot_billing_sync(
+        token=token, enterprise=enterprise, day=day, skip_normalise=skip_normalise,
+        pace_seconds=pace_seconds,
+    )
+
+
+# Trailing window the nightly repairs unattended. Deliberately much shorter than the
+# manual sweep's _BACKFILL_MAX_DAYS (120): this runs every night without supervision,
+# so it stays cheap, and anything older is an explicit human decision.
+_CATCHUP_MAX_BACK = 7
+_CATCHUP_MAX_ATTEMPTS = 3  # attempt-DAYS, not raw attempts; see _billing_day_state
+
+
+def _billing_day_state(conn, start: date, end: date) -> tuple[set[date], dict[str, int]]:
+    """(days that genuinely ingested, attempt-days per day) over [start, end].
+
+    The budget counts DISTINCT CALENDAR DAYS on which an attempt was made, not raw
+    attempts. Counting rows would let a handful of replica restarts inside one deploy
+    window burn the whole budget for a merely transient failure within minutes, and
+    would let an operator re-running a day by hand silently exhaust the nightly's
+    budget as a side effect. Distinct days means "we have tried on N separate days",
+    which is what the budget is actually trying to express.
+    """
+    try:
+        rows = conn.execute(
+            'SELECT period, status, "rows", synced_at FROM billing_sync_log '
+            "WHERE kind = 'ai_credit_day' AND period >= ? AND period <= ?",
+            [start.isoformat(), end.isoformat()],
+        ).fetchall()
+    except duckdb.CatalogException:
+        return set(), {}
+    good: set[date] = set()
+    tried_on: dict[str, set[date]] = {}
+    for period, status, n_rows, synced_at in rows:
+        if synced_at is not None:
+            when = synced_at.date() if hasattr(synced_at, "date") else None
+            if when is not None:
+                tried_on.setdefault(period, set()).add(when)
+        if _billing_attempt_status(status, int(n_rows or 0)) == "success":
+            good.add(date.fromisoformat(period))
+    return good, {p: len(days) for p, days in tried_on.items()}
+
+
+async def _catch_up_gaps(reason: str) -> None:
+    """Re-run every un-ingested day in the trailing window.
+
+    Runs at startup AND after each nightly tick, because a hole on a stable
+    deployment would otherwise wait for the next restart, which can be weeks.
+
+    Days that keep failing are abandoned after `_CATCHUP_MAX_ATTEMPTS`: a day failing
+    for a permanent reason (a 403 on one seat, say) would otherwise re-fetch every
+    seat every night forever. Abandoned days stay visible on the coverage board and
+    are repairable with the range backfill, which ignores this cap because a human
+    asked for it explicitly.
+    """
+    # Claim the same flag the manual backfill uses, so exclusion is symmetric: the
+    # POST at /api/admin/sync/copilot-billing/range checks this too and will 409
+    # rather than fetch the same days and interleave writes on top of a live sweep.
+    if _backfill["running"]:
+        log.info("%s: skipped, another sync is running", reason)
+        return
+    _backfill["running"] = True
+    try:
+        last_expected = last_expected_day(datetime.now(UTC), nightly_hour_utc())
+        start = last_expected - timedelta(days=_CATCHUP_MAX_BACK - 1)
+        with _ro_conn() as conn:
+            ingested, tried_on = _billing_day_state(conn, start, last_expected)
+        candidates = gap_days(ingested, last_expected=last_expected,
+                              max_back=_CATCHUP_MAX_BACK)
+        days, abandoned = [], []
+        for d in candidates:
+            (abandoned if tried_on.get(d.isoformat(), 0) >= _CATCHUP_MAX_ATTEMPTS
+             else days).append(d)
+        if abandoned:
+            # Loud, because the board cannot yet distinguish "still being retried"
+            # from "automation gave up"; these need a forced range backfill.
+            log.warning(
+                "%s: giving up on %d day(s) after %d attempt-days, manual backfill "
+                "required: %s", reason, len(abandoned), _CATCHUP_MAX_ATTEMPTS,
+                ", ".join(d.isoformat() for d in abandoned),
+            )
+        if not days:
+            log.info("%s: no repairable gaps in the last %d days", reason, _CATCHUP_MAX_BACK)
+            return
+        log.info("%s: repairing %d day(s): %s", reason, len(days),
+                 ", ".join(d.isoformat() for d in days))
+        landed = 0
+        for d in days:
+            # Paced like the manual backfill. Bursts of authenticated requests are
+            # what trip GitHub's secondary rate limit, and an unpaced sweep is ~45
+            # calls per day across the window: the repair would risk causing the
+            # very failure it exists to fix.
+            result = await asyncio.to_thread(
+                _nightly_sync_one, d, True, _BACKFILL_USER_PACE_S,
+            )
+            landed += int(result.get("new_rows", 0) or 0)
+            log.info("%s %s: %s", reason, d, result)
+            await asyncio.sleep(_BACKFILL_DAY_PACE_S)
+        # One pass for the sweep rather than one per day: normalise rewrites the
+        # whole events table.
+        if landed:
+            await asyncio.to_thread(_normalise_after_backfill)
+        log.info("%s: done, %d day(s) run, %d new row(s)", reason, len(days), landed)
+    except Exception as e:  # noqa: BLE001 — a bad sweep must never kill the loop
+        log.warning("%s failed: %s", reason, e)
+    finally:
+        _backfill["running"] = False
 
 
 async def _nightly_scheduler_loop() -> None:
-    """Daily at AEUF_NIGHTLY_SYNC_HOUR_UTC: sync yesterday, after catching up any days
-    missed while the app was down. The blocking ingestion runs in a thread so the event
+    """Daily at AEUF_NIGHTLY_SYNC_HOUR_UTC, repair every un-ingested day in the
+    trailing window. Yesterday is simply the newest such day, so the routine sync and
+    the gap repair are one code path. Blocking ingestion runs in a thread so the event
     loop stays free."""
     hour = nightly_hour_utc()
     log.info("nightly copilot sync scheduler started (fires %02d:00 UTC)", hour)
-    try:  # startup catch-up (bounded)
-        with _ro_conn() as conn:
-            last = _last_synced_day(conn)
-        for day in catchup_days(last, datetime.now(UTC).date()):
-            log.info("nightly catch-up %s: %s", day, await asyncio.to_thread(_nightly_sync_one, day))
-    except Exception as e:  # noqa: BLE001 — never let catch-up kill the loop
-        log.warning("nightly catch-up failed: %s", e)
+    await _catch_up_gaps("startup catch-up")
     while True:
         await asyncio.sleep(seconds_until_hour(hour, datetime.now(UTC)))
-        day = datetime.now(UTC).date() - timedelta(days=1)
-        try:
-            log.info("nightly sync %s: %s", day, await asyncio.to_thread(_nightly_sync_one, day))
-        except Exception as e:  # noqa: BLE001
-            log.warning("nightly sync %s failed: %s", day, e)
+        await _catch_up_gaps("nightly sync")
 
 
 def _log_scheduler_exit(task: asyncio.Task) -> None:
@@ -2922,9 +3015,9 @@ def admin_billing_sync_log(limit: int = 50, days: int = 60) -> JSONResponse:
     """Copilot billing sync runs + per-day coverage.
 
     `billing_sync_log` is the only record of which days actually ingested and why one
-    failed, and nothing surfaced it before. That mattered: `catchup_days` walks forward
-    from the newest success, so a failed or partial day below that high-water mark is
-    never retried and silently under-reports spend.
+    failed, and nothing surfaced it before. The nightly now repairs gaps in the trailing
+    week automatically, but a day that keeps failing is abandoned after a few attempts
+    and anything older is never revisited, so this stays the way to spot both.
 
     Coverage distinguishes four non-defect states from real gaps so the view stays
     trustworthy: `pending` (not due yet), `out-of-range` (before the first ever sync),

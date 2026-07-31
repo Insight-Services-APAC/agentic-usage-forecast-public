@@ -1665,8 +1665,8 @@ def test_practices_crud_requires_admin(app_with_isolated_db):
 # ── billing_sync_log visibility ─────────────────────────────────────────────
 # The Copilot billing ingest recorded per-day status + error since day one, but
 # nothing surfaced it, so a failed or partial night was invisible — and
-# `catchup_days` only walks forward from the newest success, so such a day is
-# never retried. These pin the read path that makes the hole visible.
+# gap detection is a set difference over the trailing window, so a failed day is
+# retried until it lands or exhausts its attempt budget. These pin the read path that makes the hole visible.
 def _seed_billing_log(rows: list[tuple]) -> None:
     from aeuf.core.github_billing import ensure_billing_sync_log
     from aeuf.core.store import connect
@@ -1872,8 +1872,8 @@ def test_backfill_skips_only_real_successes(app_with_isolated_db):
     under-reported, and skipping them leaves exactly the hole the sweep is for."""
     from datetime import date, datetime
 
-    from design_app import server as server_mod
     from aeuf.core.store import connect
+    from design_app import server as server_mod
 
     base = datetime(2026, 7, 22, 17, 0, 0)
     _seed_billing_log([
@@ -2073,3 +2073,189 @@ def test_backfill_loop_force_reruns_everything(app_with_isolated_db, monkeypatch
     assert server_mod._backfill["done"] == 2
     # Exactly one normalise pass for the whole sweep, not one per day.
     assert normalised == [1]
+
+
+# ── Gap-aware nightly catch-up ──────────────────────────────────────────────
+def test_catch_up_repairs_holes_below_a_later_success(app_with_isolated_db, monkeypatch):
+    """The core regression: a day that failed keeps getting retried even when a LATER
+    day succeeded. The old high-water-mark walk could not reach it."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from design_app import server as server_mod
+
+    last_expected = server_mod.last_expected_day(datetime.now(UTC), 17)
+    hole = last_expected - timedelta(days=3)
+    newer = last_expected - timedelta(days=1)
+    base = datetime(2026, 7, 22, 17, 0, 0)
+    _seed_billing_log([
+        (base, "ent", hole.isoformat(), 0, 0, 0, "error", "GitHub HTTP 502"),
+        (base, "ent", newer.isoformat(), 44, 85, 85, "success", None),
+    ])
+
+    ran: list[str] = []
+    def _stub(day, skip_normalise=False, pace_seconds=0.0):
+        assert skip_normalise is True, "sweep must defer normalise to a single pass"
+        assert pace_seconds > 0, "sweep must pace calls; bursts trip the rate limit"
+        ran.append(day.isoformat())
+        return {"status": "success", "new_rows": 5}
+
+    monkeypatch.setattr(server_mod, "_nightly_sync_one", _stub)
+    monkeypatch.setattr(server_mod, "_BACKFILL_DAY_PACE_S", 0)
+    monkeypatch.setattr(server_mod, "_normalise_after_backfill", lambda: None)
+    asyncio.run(server_mod._catch_up_gaps("test"))
+
+    assert hole.isoformat() in ran, "a hole below a later success must be repaired"
+    assert newer.isoformat() not in ran, "an already-ingested day must not be re-fetched"
+
+
+def test_catch_up_retries_partial_and_empty_days(app_with_isolated_db, monkeypatch):
+    """`partial` and zero-row `success` both look done and under-report spend, so the
+    sweep must treat them as gaps."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from design_app import server as server_mod
+
+    last_expected = server_mod.last_expected_day(datetime.now(UTC), 17)
+    part = last_expected - timedelta(days=2)
+    empty = last_expected - timedelta(days=1)
+    base = datetime(2026, 7, 22, 17, 0, 0)
+    _seed_billing_log([
+        (base, "ent", part.isoformat(), 40, 70, 70, "partial", "4 per-user errors"),
+        (base, "ent", empty.isoformat(), 0, 0, 0, "success", None),
+    ])
+    ran: list[str] = []
+    monkeypatch.setattr(server_mod, "_nightly_sync_one",
+                        lambda day, skip_normalise=False, pace_seconds=0.0: (
+                            ran.append(day.isoformat()),
+                            {"status": "success", "new_rows": 1})[1])
+    monkeypatch.setattr(server_mod, "_BACKFILL_DAY_PACE_S", 0)
+    monkeypatch.setattr(server_mod, "_normalise_after_backfill", lambda: None)
+    asyncio.run(server_mod._catch_up_gaps("test"))
+    assert part.isoformat() in ran and empty.isoformat() in ran
+
+
+def test_catch_up_abandons_a_day_after_repeated_failures(app_with_isolated_db, monkeypatch):
+    """A day failing for a permanent reason must not re-fetch every seat every night
+    forever. It stays visible on the coverage board for a manual, forced backfill."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from design_app import server as server_mod
+
+    last_expected = server_mod.last_expected_day(datetime.now(UTC), 17)
+    doomed = last_expected - timedelta(days=2)
+    base = datetime(2026, 7, 22, 17, 0, 0)
+    _seed_billing_log([
+        (base + timedelta(days=i), "ent", doomed.isoformat(), 0, 0, 0, "error", "HTTP 403")
+        for i in range(server_mod._CATCHUP_MAX_ATTEMPTS)
+    ])
+    ran: list[str] = []
+    monkeypatch.setattr(server_mod, "_nightly_sync_one",
+                        lambda day, skip_normalise=False, pace_seconds=0.0: (
+                            ran.append(day.isoformat()),
+                            {"status": "error", "new_rows": 0})[1])
+    monkeypatch.setattr(server_mod, "_BACKFILL_DAY_PACE_S", 0)
+    monkeypatch.setattr(server_mod, "_normalise_after_backfill", lambda: None)
+    asyncio.run(server_mod._catch_up_gaps("test"))
+    assert doomed.isoformat() not in ran, "attempt budget must be respected"
+
+
+def test_catch_up_defers_to_a_running_manual_backfill(app_with_isolated_db, monkeypatch):
+    """Both write the same DuckDB and fetch the same days. Overlapping them would
+    double-fetch and interleave writes."""
+    import asyncio
+
+    from design_app import server as server_mod
+
+    ran: list[str] = []
+    monkeypatch.setattr(server_mod, "_nightly_sync_one",
+                        lambda day, skip_normalise=False, pace_seconds=0.0: (
+                            ran.append(day.isoformat()), {})[1])
+    monkeypatch.setitem(server_mod._backfill, "running", True)
+    asyncio.run(server_mod._catch_up_gaps("test"))
+    assert ran == []
+
+
+def test_catch_up_normalises_once_for_the_whole_sweep(app_with_isolated_db, monkeypatch):
+    """normalise rewrites the whole events table; per day it would run N times."""
+    import asyncio
+
+    from design_app import server as server_mod
+
+    passes: list[int] = []
+    monkeypatch.setattr(server_mod, "_nightly_sync_one",
+                        lambda day, skip_normalise=False, pace_seconds=0.0: {
+                            "status": "success", "new_rows": 3})
+    monkeypatch.setattr(server_mod, "_BACKFILL_DAY_PACE_S", 0)
+    monkeypatch.setattr(server_mod, "_normalise_after_backfill",
+                        lambda: passes.append(1))
+    asyncio.run(server_mod._catch_up_gaps("test"))
+    assert passes == [1], "exactly one normalise pass for a multi-day sweep"
+
+
+def test_catch_up_budget_counts_attempt_days_not_raw_attempts(app_with_isolated_db, monkeypatch):
+    """Several restarts inside one deploy window each trigger a startup sweep. Counting
+    raw rows would burn the whole budget for a transient failure in minutes, so the
+    budget counts distinct calendar days on which an attempt was made."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from design_app import server as server_mod
+
+    last_expected = server_mod.last_expected_day(datetime.now(UTC), 17)
+    day = last_expected - timedelta(days=2)
+    same_day = datetime(2026, 7, 22, 9, 0, 0)
+    # Well past the raw-attempt cap, but all on ONE calendar day.
+    _seed_billing_log([
+        (same_day + timedelta(minutes=7 * i), "ent", day.isoformat(), 0, 0, 0,
+         "error", "HTTP 502")
+        for i in range(server_mod._CATCHUP_MAX_ATTEMPTS + 4)
+    ])
+    ran: list[str] = []
+    monkeypatch.setattr(server_mod, "_BACKFILL_DAY_PACE_S", 0)
+    monkeypatch.setattr(server_mod, "_nightly_sync_one",
+                        lambda d, skip_normalise=False, pace_seconds=0.0: (
+                            ran.append(d.isoformat()),
+                            {"status": "success", "new_rows": 2})[1])
+    monkeypatch.setattr(server_mod, "_normalise_after_backfill", lambda: None)
+    asyncio.run(server_mod._catch_up_gaps("test"))
+    assert day.isoformat() in ran, "one bad day of restarts must not abandon the day"
+
+
+def test_catch_up_claims_the_shared_busy_flag(app_with_isolated_db, monkeypatch):
+    """The exclusion must be symmetric. The manual backfill endpoint checks this same
+    flag, so a sweep in flight has to set it or a POST can start on top of it."""
+    import asyncio
+
+    from design_app import server as server_mod
+
+    seen: list[bool] = []
+    monkeypatch.setattr(server_mod, "_BACKFILL_DAY_PACE_S", 0)
+    monkeypatch.setattr(server_mod, "_normalise_after_backfill", lambda: None)
+    monkeypatch.setattr(server_mod, "_nightly_sync_one",
+                        lambda d, skip_normalise=False, pace_seconds=0.0: (
+                            seen.append(server_mod._backfill["running"]),
+                            {"status": "success", "new_rows": 1})[1])
+    server_mod._backfill["running"] = False
+    asyncio.run(server_mod._catch_up_gaps("test"))
+    assert seen and all(seen), "the flag must be held for the duration of the sweep"
+    assert server_mod._backfill["running"] is False, "and released afterwards"
+
+
+def test_catch_up_releases_the_busy_flag_on_error(app_with_isolated_db, monkeypatch):
+    """A crash mid-sweep must not wedge the flag, or every later sweep AND every
+    manual backfill is blocked until the process restarts."""
+    import asyncio
+
+    from design_app import server as server_mod
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(server_mod, "_BACKFILL_DAY_PACE_S", 0)
+    monkeypatch.setattr(server_mod, "_nightly_sync_one", _boom)
+    server_mod._backfill["running"] = False
+    asyncio.run(server_mod._catch_up_gaps("test"))
+    assert server_mod._backfill["running"] is False

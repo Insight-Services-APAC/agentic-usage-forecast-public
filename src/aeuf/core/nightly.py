@@ -44,17 +44,23 @@ def last_expected_day(now: datetime, hour: int) -> date:
     return today - timedelta(days=1 if now.hour >= hour % 24 else 2)
 
 
-def catchup_days(last_synced: date | None, today: date, *, max_back: int = 7) -> list[date]:
-    """Days that still need a sync: from `last_synced + 1` through yesterday, capped to
-    the most recent `max_back` days. Never-synced → just [yesterday]. Empty if already
-    current (last_synced >= yesterday)."""
-    yesterday = today - timedelta(days=1)
-    if last_synced is None:
-        return [yesterday]
-    start = max(last_synced + timedelta(days=1), yesterday - timedelta(days=max_back - 1))
-    out: list[date] = []
-    d = start
-    while d <= yesterday:
-        out.append(d)
-        d += timedelta(days=1)
-    return out
+def gap_days(
+    ingested: set[date], *, last_expected: date, max_back: int = 7,
+) -> list[date]:
+    """Every day in the trailing window that is NOT already ingested, oldest first.
+
+    Replaces the previous high-water-mark walk, which started at `last_success + 1`
+    and so could never revisit a day BELOW the newest success. One failed night left
+    a permanent hole, and a manual sync of a recent day pushed the mark past older
+    holes, hiding them for good. This is a set difference instead: a day is a gap if
+    it is not ingested, regardless of what happened after it.
+
+    `ingested` should contain only days that genuinely landed. A `partial` day (some
+    users errored) and a zero-row `success` both look done and are not.
+    """
+    start = last_expected - timedelta(days=max_back - 1)
+    span = (last_expected - start).days + 1
+    return [
+        d for d in (start + timedelta(days=i) for i in range(span))
+        if d not in ingested
+    ]
